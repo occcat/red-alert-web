@@ -246,16 +246,17 @@ mod tests {
         // 1. Write local resource INI overlay
         assert!(fs::write(res_dir.join("overlay.ini"), b"[General]\nName=RoCTest\n").is_ok());
 
-        // 2. Write Lua 5.4 mod script registering a custom unit
+        // 2. Write Lua 5.4 mod script registering a custom unit via `ra.define_unit`
         let mod_v1 = r#"
-ra.register_unit("CHINAHOVER", {
-    Name = "Dragon Hover Tank",
-    Cost = 1400,
-    Strength = 550,
-    Speed = 8,
-    Armor = "heavy",
-    Primary = "120mm",
-    Owner = "Confederation",
+ra.define_unit({
+    id = "CHINAHOVER",
+    display_name = "Dragon Hover Tank",
+    cost = 1400,
+    strength = 550,
+    speed = 8,
+    armor = "heavy",
+    primary_weapon = "120mm",
+    art_image = "HTNK",
 })
 "#;
         let mod_path = mods_dir.join("dragon.lua");
@@ -263,14 +264,15 @@ ra.register_unit("CHINAHOVER", {
 
         // 3. Build a valid 4-layer CAS pack (`pack.json` + `blobs/<sha256>`)
         let pack_lua = br#"
-ra.register_unit("PACKTANK", {
-    Name = "CAS Verified Tank",
-    Cost = 1600,
-    Strength = 600,
-    Speed = 7,
-    Armor = "heavy",
-    Primary = "120mm",
-    Owner = "Confederation",
+ra.define_unit({
+    id = "PACKTANK",
+    display_name = "CAS Verified Tank",
+    cost = 1600,
+    strength = 600,
+    speed = 7,
+    armor = "heavy",
+    primary_weapon = "120mm",
+    art_image = "MTNK",
 })
 "#;
         let sha = sha256_hex(pack_lua);
@@ -300,7 +302,7 @@ ra.register_unit("PACKTANK", {
         let Ok(manifest_json) = manifest.to_json_pretty() else {
             panic!("to_json_pretty failed");
         };
-        assert!(fs::write(pack_dir.join("pack.json"), manifest_json).is_ok());
+        assert!(fs::write(pack_dir.join("pack.json"), &manifest_json).is_ok());
 
         // Run loader + headless session
         let cfg = DesktopConfig {
@@ -315,8 +317,9 @@ ra.register_unit("PACKTANK", {
             ..DesktopConfig::default()
         };
         let mut app = GameApp::new(cfg.edition, cfg.width, cfg.height);
-        let Ok(loaded) = load_local_resources(&mut app, &cfg) else {
-            panic!("load_local_resources failed");
+        let loaded = match load_local_resources(&mut app, &cfg) {
+            Ok(report) => report,
+            Err(err) => panic!("load_local_resources failed: {err}"),
         };
         assert_eq!(loaded.vfs_files_mounted, 2); // overlay.ini + 1 pack asset
         assert_eq!(loaded.packs_mounted, 1);
@@ -324,8 +327,12 @@ ra.register_unit("PACKTANK", {
         assert!(app.sandbox.registry().units.contains_key("CHINAHOVER"));
         assert!(app.sandbox.registry().units.contains_key("PACKTANK"));
 
+        // Layer-1 CAS security rejects path traversal manifests
+        let evil_json = manifest_json.replace("mods/pack_tank.lua", "../escape.lua");
+        assert!(app.mount_pack_json(evil_json.as_bytes()).is_err());
+
         // 4. Verify tick-boundary Lua hot-reload queue updates cost live
-        let mod_v2 = mod_v1.replace("Cost = 1400", "Cost = 1250");
+        let mod_v2 = mod_v1.replace("cost = 1400", "cost = 1250");
         assert!(fs::write(&mod_path, mod_v2).is_ok());
         let queue = LuaReloadQueue::new();
         let Ok(enqueued) = queue.push_file_from_disk(&mods_dir, &mod_path) else {
@@ -414,14 +421,15 @@ ra.register_unit("PACKTANK", {
 
         let script = tmp.0.join("live_reload.lua");
         let code = r#"
-ra.register_unit("WATCHUNIT", {
-    Name = "Watched Mod Unit",
-    Cost = 900,
-    Strength = 300,
-    Speed = 9,
-    Armor = "light",
-    Primary = "Vulcan",
-    Owner = "Americans",
+ra.define_unit({
+    id = "WATCHUNIT",
+    display_name = "Watched Mod Unit",
+    cost = 900,
+    strength = 300,
+    speed = 9,
+    armor = "light",
+    primary_weapon = "Vulcan",
+    art_image = "MTNK",
 })
 "#;
         assert!(fs::write(&script, code).is_ok());
