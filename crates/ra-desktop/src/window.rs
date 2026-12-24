@@ -15,8 +15,10 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
+use crate::audio_out::NativeAudioOutput;
 use crate::cli::DesktopConfig;
 use crate::gpu::{backends_from_pref, radar_overlay_rect, WgpuRenderer};
+use crate::hot_watcher::ModHotWatcher;
 use crate::loader::load_local_resources;
 
 struct GpuSurfaceState {
@@ -34,6 +36,8 @@ struct DesktopWindowApp {
     config: DesktopConfig,
     app: GameApp,
     gpu: Option<GpuSurfaceState>,
+    audio_out: Option<NativeAudioOutput>,
+    hot_watcher: Option<ModHotWatcher>,
     interp: SubTickInterpolator,
     start_time: Instant,
     last_frame: Instant,
@@ -55,11 +59,18 @@ impl DesktopWindowApp {
             app.start_skirmish(0, 0);
         }
         let _ = app.render_frame_rgba8(65_535);
+        let audio_out = NativeAudioOutput::try_open(!config.no_audio).ok().flatten();
+        let hot_watcher = config
+            .mods_dir
+            .as_deref()
+            .and_then(|dir| ModHotWatcher::start(dir).ok());
         let now = Instant::now();
         Ok(Self {
             config,
             app,
             gpu: None,
+            audio_out,
+            hot_watcher,
             interp: SubTickInterpolator::new(SimTickRate::Hz30),
             start_time: now,
             last_frame: now,
@@ -224,11 +235,23 @@ impl DesktopWindowApp {
             self.interp.set_tick_rate(desired_rate);
         }
 
+        // Drain live `notify 9` Lua hot-reload changes strictly at tick boundaries.
+        if let Some(ref watcher) = self.hot_watcher {
+            if watcher.pending_count() > 0 {
+                let _ = watcher.drain_into_app(&mut self.app);
+            }
+        }
+
         let step = self.interp.advance_frame_us(dt_us);
         if !self.app.paused {
             for _ in 0..step.ticks_to_advance.min(8) {
                 self.app.step_one_tick();
             }
+        }
+
+        // Feed low-latency cpal stereo audio output from the 64-channel spatial mixer.
+        if let Some(ref audio) = self.audio_out {
+            audio.pump_from_app(&mut self.app);
         }
 
         let alpha = if self.app.paused {
