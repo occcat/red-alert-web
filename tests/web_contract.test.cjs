@@ -367,7 +367,205 @@ test('Web shell assets (ra_loader.js, online.js, index.html) parse cleanly and e
     'data-edition="mo"',
     'lastCameoSig',
     'lastSwSig',
+    "assetBaseUrl: '.'",
+    'getCameoDataUrl',
+    'cameo-thumb',
   ]) {
     assert.ok(indexHtml.includes(token), `web/index.html missing expected token: ${token}`);
   }
+});
+
+function buildTestRa2Pack(entries) {
+  const parts = [];
+  const hdr = Buffer.alloc(12);
+  hdr.write('RA2PACK1', 0, 'ascii');
+  hdr.writeUInt32LE(entries.length, 8);
+  parts.push(hdr);
+  for (const e of entries) {
+    const pBuf = Buffer.from(e.path, 'utf8');
+    const meta1 = Buffer.alloc(2);
+    meta1.writeUInt16LE(pBuf.length, 0);
+    const meta2 = Buffer.alloc(5);
+    meta2.writeUInt8(e.codec || 0, 0);
+    meta2.writeUInt32LE(e.payload.length, 1);
+    parts.push(meta1, pBuf, meta2, Buffer.from(e.payload));
+  }
+  return new Uint8Array(Buffer.concat(parts));
+}
+
+function encodePureZstdRleFrame(byteVal, count) {
+  // Single-segment 4-byte FCS + 1 RLE block (is_last=1, type=1, size=count)
+  const hdr = 1 | (1 << 1) | (count << 3);
+  const out = Buffer.alloc(4 + 1 + 4 + 3 + 1);
+  out.set([0x28, 0xb5, 0x2f, 0xfd], 0);
+  out[4] = 0xa0;
+  out.writeUInt32LE(count, 5);
+  out[9] = hdr & 0xff;
+  out[10] = (hdr >> 8) & 0xff;
+  out[11] = (hdr >> 16) & 0xff;
+  out[12] = byteVal & 0xff;
+  return out;
+}
+
+test('RA2PACK1 JS loader parser, ra_vfs_mount_bundle fallback, ra2.edition.v1 manifests, and cameo bridge', async () => {
+  const loaderPath = path.join(REPO_ROOT, 'web', 'ra_loader.js');
+  const loaderSrc = fs.readFileSync(loaderPath, 'utf8');
+
+  const packBytes = buildTestRa2Pack([
+    { path: 'rules.ini', codec: 0, payload: Buffer.from('[General]\nName=PackTest\n', 'utf8') },
+    { path: 'unittem.pal', codec: 1, payload: encodePureZstdRleFrame(0x2a, 768) },
+  ]);
+
+  const fetchLog = [];
+  const rawBlob = Buffer.from('[General]\nName=EditionV1\n', 'utf8');
+  const rawBlobSha = crypto.createHash('sha256').update(rawBlob).digest('hex');
+
+  const sandbox = {
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    TextEncoder,
+    TextDecoder,
+    URL,
+    URLSearchParams,
+    performance,
+    window: {},
+    module: { exports: {} },
+    document: {
+      createElement: () => ({
+        width: 60,
+        height: 48,
+        getContext: () => ({
+          createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+          putImageData: () => {},
+        }),
+        toDataURL: () => 'data:image/png;base64,iVBORw0KGgo=',
+      }),
+    },
+    fetch: async (url) => {
+      fetchLog.push(String(url));
+      if (String(url).endsWith('/manifests/ra2.json')) {
+        return {
+          ok: true,
+          json: async () => ({
+            schema: 'ra2.edition.v1',
+            edition: 'ra2',
+            boot_pack: 'packs/ra2_boot.pack',
+            boot_pack_blake3: 'a'.repeat(64),
+            entries: {},
+          }),
+        };
+      }
+      if (String(url).endsWith('packs/ra2_boot.pack')) {
+        return {
+          ok: true,
+          arrayBuffer: async () => packBytes.buffer.slice(packBytes.byteOffset, packBytes.byteOffset + packBytes.byteLength),
+        };
+      }
+      if (String(url).endsWith('/manifests/yr.json')) {
+        return {
+          ok: true,
+          json: async () => ({
+            schema: 'ra2.edition.v1',
+            edition: 'yr',
+            entries: {
+              'rulesmd.ini': {
+                logical_path: 'rulesmd.ini',
+                blake3: 'b'.repeat(64),
+                sha256: rawBlobSha,
+                codec: 'raw',
+              },
+            },
+          }),
+        };
+      }
+      if (String(url).endsWith(`/cas/${'b'.repeat(64)}`)) {
+        return {
+          ok: true,
+          arrayBuffer: async () => rawBlob.buffer.slice(rawBlob.byteOffset, rawBlob.byteOffset + rawBlob.byteLength),
+        };
+      }
+      return { ok: false, status: 404 };
+    },
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.window = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(loaderSrc, sandbox);
+
+  // 1. Verify RA2PACK1 pure-JS parser decodes both raw (codec=0) and Zstd RLE (codec=1)
+  const parsed = sandbox.RaEngine.parseRa2Pack(packBytes);
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].logicalPath, 'rules.ini');
+  assert.equal(Buffer.from(parsed[0].rawBytes).toString('utf8'), '[General]\nName=PackTest\n');
+  assert.equal(parsed[1].logicalPath, 'unittem.pal');
+  assert.equal(parsed[1].rawBytes.length, 768);
+  assert.equal(parsed[1].rawBytes[0], 0x2a);
+  assert.equal(parsed[1].rawBytes[767], 0x2a);
+
+  // 2. Wire real Wasm instance into runtime to verify JS fallback mount & optional cameo detection
+  const mod = await getCompiledModule();
+  const inst = await WebAssembly.instantiate(mod, {});
+  const rt = sandbox.RaEngine.runtime;
+  rt.exports = inst.exports;
+  rt.memory = inst.exports.memory;
+  rt.exports.ra_init(0, 320, 200);
+  rt.assetBaseUrl = 'http://127.0.0.1:18770';
+
+  // Mount RA2 via boot_pack (works whether ra_vfs_mount_bundle is exported or via JS fallback!)
+  const resRa2 = await sandbox.RaEngine.mountEdition('ra2');
+  assert.equal(resRa2.edition, 'ra2');
+  assert.equal(resRa2.mountedViaBootPack, true);
+  assert.equal(resRa2.bootPackEntries, 2);
+  assert.equal(resRa2.deltaFetched, 1);
+
+  // Second mount of identical boot_pack_blake3 hits CasStore cache with zero extra pack fetch
+  const resRa2Cached = await sandbox.RaEngine.mountEdition('ra2');
+  assert.equal(resRa2Cached.cacheHits, 1);
+  assert.equal(resRa2Cached.deltaFetched, 0);
+
+  // Mount YR via ra2.edition.v1 `entries` object map (resolving ../cas/<blake3>)
+  const resYr = await sandbox.RaEngine.mountEdition('yr');
+  assert.equal(resYr.edition, 'yr');
+  assert.equal(resYr.mountedViaBootPack, false);
+  assert.equal(resYr.deltaFetched, 1);
+  assert.ok(fetchLog.some((u) => u.endsWith(`/cas/${'b'.repeat(64)}`)));
+
+  // 3. Verify optional `ra_cameo_rgba_ptr` bridge graceful absence + active rendering & caching
+  if (typeof rt.exports.ra_cameo_rgba_ptr !== 'function') {
+    assert.equal(sandbox.RaEngine.getCameoDataUrl('MTNK'), null);
+  }
+  const origExports = rt.exports;
+  let cameoCalls = 0;
+  const fakePtr = origExports.ra_alloc(60 * 48 * 4);
+  rt.exports = Object.assign(Object.create(null), origExports, {
+    ra_cameo_rgba_ptr: () => {
+      cameoCalls += 1;
+      return fakePtr;
+    },
+    ra_cameo_width: () => 60,
+    ra_cameo_height: () => 48,
+  });
+  const url1 = sandbox.RaEngine.getCameoDataUrl('MTNK');
+  const url2 = sandbox.RaEngine.getCameoDataUrl('MTNK');
+  assert.equal(url1, 'data:image/png;base64,iVBORw0KGgo=');
+  assert.equal(url2, url1);
+  assert.equal(cameoCalls, 1, 'getCameoDataUrl must cache per edition:id');
+  origExports.ra_dealloc(fakePtr, 60 * 48 * 4);
+  rt.exports = origExports;
+
+  // 4. Verify native `ra_vfs_mount_bundle` fast-path invocation when exported
+  let bundleCalls = 0;
+  rt.exports = Object.assign(Object.create(null), origExports, {
+    ra_vfs_mount_bundle: (_ptr, len) => {
+      bundleCalls += 1;
+      assert.equal(len, packBytes.byteLength);
+      return 42;
+    },
+  });
+  assert.equal(sandbox.RaEngine.mountBootBundle(packBytes), 42);
+  assert.equal(bundleCalls, 1);
+  rt.exports = origExports;
 });

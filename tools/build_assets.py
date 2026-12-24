@@ -17,10 +17,12 @@ blobs (`dist/cas/<blake3>`), optionally transcoding audio/FMV via offline FFmpeg
 from __future__ import annotations
 
 import argparse
+import array
 import hashlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import struct
 import subprocess
@@ -29,6 +31,11 @@ import tempfile
 import zlib
 from dataclasses import dataclass
 from typing import Any
+
+try:
+    import blake3 as _native_blake3  # type: ignore
+except ImportError:
+    _native_blake3 = None
 
 try:
     from tools.console import use_utf8_output
@@ -46,6 +53,8 @@ except ImportError:
     imageio_ffmpeg = None
 
 EDITION_MANIFEST_SCHEMA = "ra2.edition.v1"
+RA2PACK_MAGIC = b"RA2PACK1"
+DEFAULT_BOOT_MAX_RAW_BYTES = 28 * 1024 * 1024
 
 EDITIONS: list[dict[str, Any]] = [
     {
@@ -74,71 +83,205 @@ EDITIONS: list[dict[str, Any]] = [
     },
 ]
 
-KNOWN_RA2_FILENAMES: tuple[str, ...] = (
-    "local mix database.dat",
-    "rules.ini",
-    "rulesmd.ini",
-    "rulesmo.ini",
-    "art.ini",
-    "artmd.ini",
-    "artmo.ini",
-    "sound.ini",
-    "soundmd.ini",
-    "soundmo.ini",
-    "theme.ini",
-    "thememd.ini",
-    "thememo.ini",
-    "ai.ini",
-    "aimd.ini",
-    "aimo.ini",
-    "eva.ini",
-    "evamd.ini",
-    "battle.ini",
-    "battlemd.ini",
-    "ui.ini",
-    "uimd.ini",
-    "keyboard.ini",
-    "keyboardmd.ini",
-    "ra2.csf",
-    "ra2md.csf",
-    "ra2mo.csf",
-    "audio.idx",
-    "audio.bag",
-    "audiomd.idx",
-    "audiomd.bag",
-    "ra2.mix",
-    "ra2md.mix",
-    "language.mix",
-    "langmd.mix",
-    "local.mix",
-    "localmd.mix",
-    "conquer.mix",
-    "conqmd.mix",
-    "cameo.mix",
-    "cameomd.mix",
-    "cache.mix",
-    "cachemd.mix",
-    "audio.mix",
-    "audiomd.mix",
-    "theme.mix",
-    "thememd.mix",
-    "expand01.mix",
-    "expand02.mix",
-    "expandmd01.mix",
-    "expandmd02.mix",
-    "expandmo01.mix",
-    "expandmo99.mix",
-    "unittem.pal",
-    "unitsno.pal",
-    "uniturb.pal",
-    "isotem.pal",
-    "isosno.pal",
-    "isourb.pal",
-    "temperat.pal",
-    "snow.pal",
-    "urban.pal",
-    "palette.pal",
-)
+
+def _build_known_ra2_filenames() -> tuple[str, ...]:
+    names: list[str] = [
+        "local mix database.dat",
+        "pubkey.key",
+        "mouse.sha",
+        "mouse.shp",
+        "grfxtxt.shp",
+        "credits.txt",
+        "creditsmd.txt",
+        "modcd.ini",
+        # Core INIs across RA2 / RoC / YR / MO
+        "rules.ini",
+        "rulesmd.ini",
+        "rulesmo.ini",
+        "art.ini",
+        "artmd.ini",
+        "artmo.ini",
+        "sound.ini",
+        "soundmd.ini",
+        "soundmo.ini",
+        "theme.ini",
+        "thememd.ini",
+        "thememo.ini",
+        "ai.ini",
+        "aimd.ini",
+        "aimo.ini",
+        "eva.ini",
+        "evamd.ini",
+        "evamo.ini",
+        "battle.ini",
+        "battlemd.ini",
+        "battlemo.ini",
+        "ui.ini",
+        "uimd.ini",
+        "uimo.ini",
+        "keyboard.ini",
+        "keyboardmd.ini",
+        "mpmodes.ini",
+        "mpmodesmd.ini",
+        "mpmodesmo.ini",
+        "mpmaps.ini",
+        "mpmapsmd.ini",
+        "ra2.ini",
+        "ra2md.ini",
+        "ra2mo.ini",
+        # Stringtables
+        "ra2.csf",
+        "ra2md.csf",
+        "ra2mo.csf",
+        # Audio bags & indices
+        "audio.idx",
+        "audio.bag",
+        "audiomd.idx",
+        "audiomd.bag",
+        # All Westwood / YR / MO sub-MIX archives
+        "ra2.mix",
+        "ra2md.mix",
+        "language.mix",
+        "langmd.mix",
+        "local.mix",
+        "localmd.mix",
+        "conquer.mix",
+        "conqmd.mix",
+        "cache.mix",
+        "cachemd.mix",
+        "cameo.mix",
+        "cameomd.mix",
+        "audio.mix",
+        "audiomd.mix",
+        "generic.mix",
+        "genermd.mix",
+        "isogen.mix",
+        "isogenmd.mix",
+        "isotem.mix",
+        "isotemp.mix",
+        "isotemmd.mix",
+        "isotempmd.mix",
+        "isosno.mix",
+        "isosnow.mix",
+        "isosnomd.mix",
+        "isosnowmd.mix",
+        "isourb.mix",
+        "isourbmd.mix",
+        "isoubn.mix",
+        "isoubnmd.mix",
+        "isodes.mix",
+        "isodesmd.mix",
+        "isolun.mix",
+        "isolunmd.mix",
+        "tem.mix",
+        "temperat.mix",
+        "tempmd.mix",
+        "temperatmd.mix",
+        "sno.mix",
+        "snow.mix",
+        "snomd.mix",
+        "snowmd.mix",
+        "urb.mix",
+        "urban.mix",
+        "urbmd.mix",
+        "urbanmd.mix",
+        "ubn.mix",
+        "urbann.mix",
+        "ubnmd.mix",
+        "urbannmd.mix",
+        "des.mix",
+        "desert.mix",
+        "desmd.mix",
+        "desertmd.mix",
+        "lun.mix",
+        "lunar.mix",
+        "lunmd.mix",
+        "lunarmd.mix",
+        "load.mix",
+        "loadmd.mix",
+        "neutral.mix",
+        "ntrlmd.mix",
+        "sidec01.mix",
+        "sidec02.mix",
+        "sidec01md.mix",
+        "sidec02md.mix",
+        "sidec03md.mix",
+        "multi.mix",
+        "multimd.mix",
+        "multimo.mix",
+        "maps01.mix",
+        "maps02.mix",
+        "mapsmd03.mix",
+        "mapsmo03.mix",
+        "mov01.mix",
+        "mov02.mix",
+        "movmd03.mix",
+        "movmo03.mix",
+        "theme.mix",
+        "thememd.mix",
+        "thememo.mix",
+        "marble.mix",
+        "wdt.mix",
+        # Palettes
+        "isotem.pal",
+        "isosno.pal",
+        "isourb.pal",
+        "isoubn.pal",
+        "isodes.pal",
+        "isolun.pal",
+        "unittem.pal",
+        "unitsno.pal",
+        "uniturb.pal",
+        "unitubn.pal",
+        "unitdes.pal",
+        "unitlun.pal",
+        "temperat.pal",
+        "snow.pal",
+        "urban.pal",
+        "newurban.pal",
+        "desert.pal",
+        "lunar.pal",
+        "cameo.pal",
+        "anim.pal",
+        "lib.pal",
+        "palette.pal",
+        "city.pal",
+        "mousepal.pal",
+        "grfxtxt.pal",
+        "sidebar.pal",
+        "uibkgd.pal",
+        "modunititem.pal",
+        # Signature campaign maps
+        "all01t.map",
+        "sov01t.map",
+        "all01umd.map",
+        "sov01umd.map",
+    ]
+    for prefix in (
+        "temperat",
+        "snow",
+        "urban",
+        "urbann",
+        "newurban",
+        "desert",
+        "lunar",
+        "mapsel",
+        "mission",
+        "fsbkgd",
+    ):
+        for suffix in ("", "md", "mo"):
+            names.append(f"{prefix}{suffix}.ini")
+    for i in range(100):
+        names.append(f"stringtable{i:02d}.csf")
+    for s in ("", "md", "mo"):
+        for i in range(100):
+            names.append(f"expand{s}{i:02d}.mix")
+        for i in range(30):
+            names.append(f"ecache{s}{i:02d}.mix")
+    return tuple(dict.fromkeys(names))
+
+
+KNOWN_RA2_FILENAMES: tuple[str, ...] = _build_known_ra2_filenames()
 
 AUDIO_EXTENSIONS = {".wav", ".aud", ".mp3", ".ogg"}
 VIDEO_EXTENSIONS = {".bik", ".vqa"}
@@ -232,6 +375,9 @@ def _b3_words(block: bytes) -> list[int]:
 
 def blake3_256(data: bytes) -> bytes:
     """Computes a standard 32-byte BLAKE3-256 digest matching `ra_core::blake3_256`."""
+    if _native_blake3 is not None:
+        return _native_blake3.blake3(data).digest()
+
     cv_stack: list[tuple[int, ...]] = []
     chunk_counter = 0
     pos = 0
@@ -579,10 +725,46 @@ def parse_xcc_local_database(data: bytes) -> list[str]:
     return names
 
 
+def _build_base_mix_id_map() -> dict[int, str]:
+    mapping: dict[int, str] = {}
+    for name in KNOWN_RA2_FILENAMES:
+        low = name.lower()
+        mapping[mix_crc32(name)] = low
+        mapping.setdefault(classic_td_mix_hash(name), low)
+    return mapping
+
+
+_BASE_MIX_ID_MAP: dict[int, str] = _build_base_mix_id_map()
+_LMD_IDS: frozenset[int] = frozenset(
+    {
+        mix_crc32("local mix database.dat"),
+        classic_td_mix_hash("local mix database.dat"),
+    }
+)
+
+
+def _submix_priority_key(name: str) -> tuple[int, str]:
+    low = name.lower()
+    if low in ("generic.mix", "isogen.mix", "genermd.mix", "isogenmd.mix"):
+        return (10, low)
+    if low.startswith(("iso", "tem", "sno", "urb", "ubn", "des", "lun")):
+        return (20, low)
+    if low in ("neutral.mix", "ntrlmd.mix", "load.mix", "loadmd.mix", "sidec01.mix", "sidec02.mix", "sidec01md.mix", "sidec02md.mix", "sidec03md.mix"):
+        return (30, low)
+    if low in ("conquer.mix", "conqmd.mix", "cameo.mix", "cameomd.mix", "audio.mix", "audiomd.mix"):
+        return (40, low)
+    if low in ("cache.mix", "cachemd.mix"):
+        return (50, low)
+    if low in ("local.mix", "localmd.mix"):
+        return (60, low)
+    return (35, low)
+
+
 @dataclass
 class MixUnpackResult:
     files: dict[str, bytes]
     quarantined_poison_entries: int = 0
+    has_classic_header: bool = False
 
 
 def unpack_mix_bytes(
@@ -590,13 +772,15 @@ def unpack_mix_bytes(
     source_name: str = "archive.mix",
     depth: int = 0,
     max_depth: int = 4,
+    extra_id_map: dict[int, str] | None = None,
 ) -> MixUnpackResult:
     """Unpacks a Classic TD, Extended Plain, or Extended Encrypted `.MIX` buffer.
 
-    Quarantines Mental Omega `0xFFFFFFFF` (`u32::MAX`) anti-XCC poisoned entries and
-    any out-of-bounds index entries without aborting valid assets.
+    Uses the globally precomputed `_BASE_MIX_ID_MAP` for O(1) lookup, quarantines
+    Mental Omega `0xFFFFFFFF` (`u32::MAX`) anti-XCC poisoned entries and any
+    out-of-bounds index entries without aborting valid assets.
     """
-    result = MixUnpackResult(files={}, quarantined_poison_entries=0)
+    result = MixUnpackResult(files={}, quarantined_poison_entries=0, has_classic_header=False)
     if len(data) < 6 or depth > max_depth:
         return result
 
@@ -605,6 +789,7 @@ def unpack_mix_bytes(
 
     if first_u16 != 0:
         # Classic TD/RA1/RoC format (6-byte header)
+        result.has_classic_header = True
         count = first_u16
         index_end = 6 + count * 12
         if index_end > len(data):
@@ -647,96 +832,165 @@ def unpack_mix_bytes(
 
     body_len = len(data) - body_start
     valid_entries: list[tuple[int, int, int]] = []
+    lmd_payloads: list[bytes] = []
     for fid, off, sz in raw_entries:
         # Mandatory Mental Omega u32::MAX (0xFFFFFFFF) anti-XCC poison sentinel quarantine!
         if fid == 0xFFFFFFFF or off > body_len or sz > body_len - off:
             result.quarantined_poison_entries += 1
             continue
-        valid_entries.append((fid, off, sz))
+        if fid in _LMD_IDS:
+            lmd_payloads.append(data[body_start + off : body_start + off + sz])
+        else:
+            valid_entries.append((fid, off, sz))
 
-    # Build lookup dictionary from known RA2 filenames + embedded XCC local mix database.dat
-    id_to_name: dict[int, str] = {}
-    for name in KNOWN_RA2_FILENAMES:
-        id_to_name[mix_crc32(name)] = name.lower()
-        id_to_name.setdefault(classic_td_mix_hash(name), name.lower())
-
-    lmd_ids = {
-        mix_crc32("local mix database.dat"),
-        classic_td_mix_hash("local mix database.dat"),
-    }
-    for fid, off, sz in valid_entries:
-        if fid in lmd_ids:
-            lmd_bytes = data[body_start + off : body_start + off + sz]
+    # Fast path: borrow global precomputed map unless LMD or extra_id_map adds entries
+    if lmd_payloads or extra_id_map:
+        id_to_name: dict[int, str] = dict(_BASE_MIX_ID_MAP)
+        if extra_id_map:
+            id_to_name.update(extra_id_map)
+        for lmd_bytes in lmd_payloads:
             for discovered in parse_xcc_local_database(lmd_bytes):
                 low = discovered.lower()
                 id_to_name[mix_crc32(discovered)] = low
-                id_to_name.setdefault(classic_td_mix_hash(discovered), low)
+                if result.has_classic_header:
+                    id_to_name.setdefault(classic_td_mix_hash(discovered), low)
+    else:
+        id_to_name = _BASE_MIX_ID_MAP
 
+    nested_mixes: list[tuple[tuple[int, str], str, bytes]] = []
+    direct_files: list[tuple[str, bytes]] = []
     for fid, off, sz in valid_entries:
-        if fid in lmd_ids:
-            continue
+        resolved = id_to_name.get(fid)
+        if resolved is None:
+            resolved = f"unknown_{fid:08x}.bin"
         payload = data[body_start + off : body_start + off + sz]
-        resolved = id_to_name.get(fid, f"unknown_{fid:08x}.bin")
         if resolved.endswith(".mix") and depth < max_depth:
-            nested = unpack_mix_bytes(
-                payload,
-                source_name=f"{source_name}/{resolved}",
-                depth=depth + 1,
-                max_depth=max_depth,
-            )
-            result.quarantined_poison_entries += nested.quarantined_poison_entries
-            for n_name, n_bytes in nested.files.items():
-                result.files[n_name] = n_bytes
+            nested_mixes.append((_submix_priority_key(resolved), resolved, payload))
         else:
-            result.files[resolved] = payload
+            direct_files.append((resolved, payload))
+
+    nested_mixes.sort(key=lambda item: item[0])
+    for _, resolved, payload in nested_mixes:
+        nested = unpack_mix_bytes(
+            payload,
+            source_name=f"{source_name}/{resolved}",
+            depth=depth + 1,
+            max_depth=max_depth,
+            extra_id_map=extra_id_map,
+        )
+        result.quarantined_poison_entries += nested.quarantined_poison_entries
+        result.has_classic_header = result.has_classic_header or nested.has_classic_header
+        for n_name, n_bytes in nested.files.items():
+            result.files[n_name] = n_bytes
+
+    for resolved, payload in direct_files:
+        result.files[resolved] = payload
 
     return result
 
 
 # =============================================================================
-# Compression (native zstandard / pure-Python RFC 8878 Zstd RLE-Raw / Zlib)
+# Compression (native zstandard / C-regex accelerated pure-Python RFC 8878 Zstd)
 # =============================================================================
 
+_ZERO_RUN_8 = b"\x00" * 8
+
+
 def compress_zstd_pure(raw: bytes) -> bytes:
-    """Pure-Python RFC 8878 Zstd frame encoder (RLE + Raw blocks) compatible with `ruzstd`."""
+    """Pure-Python RFC 8878 Zstd frame encoder (RLE + Raw blocks) compatible with `ruzstd`.
+
+    Uses C-accelerated `bytes.find` for dominant zero-runs (SHP/TMP/VXL transparent spans)
+    so compressing 28 MiB takes milliseconds without native `zstandard`.
+    """
     max_block = 128 * 1024
     out = bytearray(b"\x28\xb5\x2f\xfd")
-    if len(raw) <= 0xFFFFFFFF:
+    total = len(raw)
+    if total <= 0xFFFFFFFF:
         out.append(0xA0)
-        out.extend(struct.pack("<I", len(raw)))
+        out.extend(struct.pack("<I", total))
     else:
         out.append(0xE0)
-        out.extend(struct.pack("<Q", len(raw)))
+        out.extend(struct.pack("<Q", total))
 
-    if not raw:
+    if not total:
         out.extend(b"\x01\x00\x00")
         return bytes(out)
 
+    mv = memoryview(raw)
     pos = 0
-    total = len(raw)
+    find = raw.find
     while pos < total:
-        b = raw[pos]
-        run = 1
-        while pos + run < total and run < max_block and raw[pos + run] == b:
-            run += 1
-        if run >= 4:
-            is_last = 1 if (pos + run >= total) else 0
-            header = is_last | (1 << 1) | (run << 3)
-            out.extend(struct.pack("<I", header)[:3])
-            out.append(b)
-            pos += run
-        else:
-            start = pos
+        r_start = find(_ZERO_RUN_8, pos)
+        if r_start == -1:
+            while pos < total:
+                end = min(total, pos + max_block)
+                blk_len = end - pos
+                is_last = 1 if end >= total else 0
+                header = is_last | (blk_len << 3)
+                out.extend((header & 0xFF, (header >> 8) & 0xFF, (header >> 16) & 0xFF))
+                out.extend(mv[pos:end])
+                pos = end
+            break
+
+        while pos < r_start:
+            end = min(r_start, pos + max_block)
+            blk_len = end - pos
+            is_last = 1 if end >= total else 0
+            header = is_last | (blk_len << 3)
+            out.extend((header & 0xFF, (header >> 8) & 0xFF, (header >> 16) & 0xFF))
+            out.extend(mv[pos:end])
+            pos = end
+
+        # Expand zero-run greedily in 64-byte / 8-byte C-slice strides
+        r_end = r_start + 8
+        while r_end + 64 <= total and raw[r_end : r_end + 64] == b"\x00" * 64:
+            r_end += 64
+        while r_end + 8 <= total and raw[r_end : r_end + 8] == _ZERO_RUN_8:
+            r_end += 8
+        while r_end < total and raw[r_end] == 0:
+            r_end += 1
+
+        while pos < r_end:
+            end = min(r_end, pos + max_block)
+            run = end - pos
+            is_last = 1 if end >= total else 0
+            header = is_last | 2 | (run << 3)
+            out.extend((header & 0xFF, (header >> 8) & 0xFF, (header >> 16) & 0xFF, 0))
+            pos = end
+    return bytes(out)
+
+
+def decompress_zstd_pure_rle_raw(frame: bytes) -> bytes:
+    """Decodes an RFC 8878 Zstd frame composed of Raw / RLE blocks (or via `zstandard`)."""
+    if zstd is not None:
+        return zstd.ZstdDecompressor().decompress(frame)
+    if len(frame) < 8 or frame[:4] != b"\x28\xb5\x2f\xfd":
+        raise ValueError("invalid zstd magic")
+    fhd = frame[4]
+    fcs_flag = (fhd >> 6) & 0x03
+    single_segment = (fhd >> 5) & 0x01
+    pos = 5
+    if not single_segment:
+        pos += 1
+    fcs_sizes = (1 if single_segment else 0, 2, 4, 8)
+    pos += fcs_sizes[fcs_flag]
+    out = bytearray()
+    while pos + 3 <= len(frame):
+        hdr = frame[pos] | (frame[pos + 1] << 8) | (frame[pos + 2] << 16)
+        pos += 3
+        is_last = hdr & 1
+        btype = (hdr >> 1) & 0x03
+        bsize = hdr >> 3
+        if btype == 0:
+            out.extend(frame[pos : pos + bsize])
+            pos += bsize
+        elif btype == 1:
+            out.extend(bytes([frame[pos]]) * bsize)
             pos += 1
-            while pos < total and (pos - start) < max_block:
-                if pos + 7 < total and raw[pos : pos + 8] == bytes([raw[pos]]) * 8:
-                    break
-                pos += 1
-            blk = raw[start:pos]
-            is_last = 1 if pos >= total else 0
-            header = is_last | (len(blk) << 3)
-            out.extend(struct.pack("<I", header)[:3])
-            out.extend(blk)
+        else:
+            raise ValueError("compressed zstd block requires native zstandard library")
+        if is_last:
+            break
     return bytes(out)
 
 
@@ -823,7 +1077,7 @@ def classify_media_kind(logical_path: str) -> str:
     ext = pathlib.Path(logical_path).suffix.lower()
     if ext in {".ini"}:
         return "ini"
-    if ext in {".shp", ".pcx", ".tmp"}:
+    if ext in {".shp", ".pcx", ".tmp", ".tem", ".sno", ".urb", ".ubn", ".des", ".lun"}:
         return "sprite"
     if ext in {".vxl", ".hva"}:
         return "voxel"
@@ -852,39 +1106,1577 @@ def sanitize_logical_path(raw: str) -> str:
     return "/".join(segments)
 
 
-def scan_edition_directory(edition_dir: pathlib.Path) -> tuple[dict[str, tuple[bytes, str]], int]:
+# =============================================================================
+# Westwood `audio.idx` + `audio.bag` & IMA ADPCM WAV -> 16-bit PCM WAV Extractor
+# (bit-exact parity with crates/ra-formats/src/audio.rs)
+# =============================================================================
+
+_IMA_INDEX_TABLE: tuple[int, ...] = (-1, -1, -1, -1, 2, 4, 6, 8)
+_IMA_STEP_TABLE: tuple[int, ...] = (
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
+    494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272,
+    2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+    10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+)
+
+
+@dataclass(frozen=True)
+class AudioIdxEntry:
+    name: str
+    offset: int
+    size: int
+    sample_rate: int
+    flags: int
+    chunk_size: int
+
+
+def parse_audio_idx(data: bytes) -> dict[str, AudioIdxEntry]:
+    """Parses a Westwood RA2/YR `audio.idx` (`"GABA"` v2, 36-byte entries)."""
+    entries: dict[str, AudioIdxEntry] = {}
+    if len(data) < 12 or data[:4] != b"GABA":
+        return entries
+    ver, count = struct.unpack_from("<II", data, 4)
+    if ver != 2 or 12 + count * 36 > len(data):
+        return entries
+    for i in range(count):
+        base = 12 + i * 36
+        name_raw = data[base : base + 16].split(b"\x00", 1)[0]
+        name = name_raw.decode("latin1", errors="ignore").strip().lower()
+        offset, size, sample_rate, flags, chunk_size = struct.unpack_from("<IIIII", data, base + 16)
+        if name:
+            entries[name] = AudioIdxEntry(
+                name=name,
+                offset=offset,
+                size=size,
+                sample_rate=sample_rate or 22050,
+                flags=flags,
+                chunk_size=chunk_size,
+            )
+    return entries
+
+
+def decode_ima_adpcm_blocks(raw: bytes, channels: int, block_align: int) -> bytes:
+    """Decodes mono/stereo IMA ADPCM blocks to little-endian signed 16-bit PCM bytes."""
+    step_tbl = _IMA_STEP_TABLE
+    idx_tbl = _IMA_INDEX_TABLE
+    blk_sz = block_align if block_align > 4 else 512
+    samples = array.array("h")
+    total = len(raw)
+
+    if channels == 1:
+        for off in range(0, total, blk_sz):
+            block = raw[off : off + blk_sz]
+            if len(block) < 4:
+                break
+            pred = struct.unpack_from("<h", block, 0)[0]
+            sidx = block[2]
+            if sidx > 88:
+                sidx = 88
+            samples.append(pred)
+            for b in block[4:]:
+                # Low nibble
+                nib = b & 0x0F
+                mag = nib & 7
+                step = step_tbl[sidx]
+                delta = (step * mag) // 4 + (step >> 3)
+                if nib & 8:
+                    pred -= delta
+                else:
+                    pred += delta
+                if pred > 32767:
+                    pred = 32767
+                elif pred < -32768:
+                    pred = -32768
+                sidx += idx_tbl[mag]
+                if sidx < 0:
+                    sidx = 0
+                elif sidx > 88:
+                    sidx = 88
+                samples.append(pred)
+                # High nibble
+                nib = (b >> 4) & 0x0F
+                mag = nib & 7
+                step = step_tbl[sidx]
+                delta = (step * mag) // 4 + (step >> 3)
+                if nib & 8:
+                    pred -= delta
+                else:
+                    pred += delta
+                if pred > 32767:
+                    pred = 32767
+                elif pred < -32768:
+                    pred = -32768
+                sidx += idx_tbl[mag]
+                if sidx < 0:
+                    sidx = 0
+                elif sidx > 88:
+                    sidx = 88
+                samples.append(pred)
+    else:
+        for off in range(0, total, blk_sz):
+            block = raw[off : off + blk_sz]
+            if len(block) < 8:
+                break
+            pred_l = struct.unpack_from("<h", block, 0)[0]
+            idx_l = min(block[2], 88)
+            pred_r = struct.unpack_from("<h", block, 4)[0]
+            idx_r = min(block[6], 88)
+            samples.append(pred_l)
+            samples.append(pred_r)
+            body = block[8:]
+            n_pairs = len(body) // 8
+            for p in range(n_pairs):
+                pb = body[p * 8 : p * 8 + 8]
+                l8 = [0] * 8
+                r8 = [0] * 8
+                for i in range(4):
+                    bl = pb[i]
+                    for k, nib in ((i * 2, bl & 0x0F), (i * 2 + 1, (bl >> 4) & 0x0F)):
+                        mag = nib & 7
+                        step = step_tbl[idx_l]
+                        delta = (step * mag) // 4 + (step >> 3)
+                        pred_l = pred_l - delta if (nib & 8) else pred_l + delta
+                        pred_l = 32767 if pred_l > 32767 else (-32768 if pred_l < -32768 else pred_l)
+                        idx_l = max(0, min(88, idx_l + idx_tbl[mag]))
+                        l8[k] = pred_l
+                    br = pb[4 + i]
+                    for k, nib in ((i * 2, br & 0x0F), (i * 2 + 1, (br >> 4) & 0x0F)):
+                        mag = nib & 7
+                        step = step_tbl[idx_r]
+                        delta = (step * mag) // 4 + (step >> 3)
+                        pred_r = pred_r - delta if (nib & 8) else pred_r + delta
+                        pred_r = 32767 if pred_r > 32767 else (-32768 if pred_r < -32768 else pred_r)
+                        idx_r = max(0, min(88, idx_r + idx_tbl[mag]))
+                        r8[k] = pred_r
+                for i in range(8):
+                    samples.append(l8[i])
+                    samples.append(r8[i])
+
+    if sys.byteorder != "little":
+        samples.byteswap()
+    return samples.tobytes()
+
+
+def encode_pcm16_wav(sample_rate: int, channels: int, pcm_bytes: bytes) -> bytes:
+    """Wraps signed 16-bit LE PCM bytes into a canonical 44-byte header RIFF/WAVE file."""
+    ch = 2 if channels == 2 else 1
+    sr = max(8000, int(sample_rate))
+    block_align = ch * 2
+    byte_rate = sr * block_align
+    data_len = len(pcm_bytes)
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + data_len,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,  # PCM
+        ch,
+        sr,
+        byte_rate,
+        block_align,
+        16,
+        b"data",
+        data_len,
+    )
+    return header + pcm_bytes
+
+
+def decode_audio_bag_entry(entry: AudioIdxEntry, bag_bytes: bytes) -> bytes | None:
+    """Decodes one `AudioIdxEntry` from `audio.bag` into a standard 16-bit PCM RIFF/WAV."""
+    start = entry.offset
+    end = start + entry.size
+    if end > len(bag_bytes) or entry.size == 0:
+        return None
+    raw = bag_bytes[start:end]
+    channels = 2 if (entry.flags & 0x01) != 0 else 1
+    is_adpcm = (entry.flags & 0x08) != 0
+    if not is_adpcm:
+        is_16bit = (entry.flags & 0x02) != 0
+        if is_16bit:
+            pcm_bytes = raw[: len(raw) - (len(raw) & 1)]
+        else:
+            samples = array.array("h", ((b - 128) << 8 for b in raw))
+            if sys.byteorder != "little":
+                samples.byteswap()
+            pcm_bytes = samples.tobytes()
+        return encode_pcm16_wav(entry.sample_rate, channels, pcm_bytes)
+
+    pcm_bytes = decode_ima_adpcm_blocks(raw, channels, entry.chunk_size)
+    if not pcm_bytes:
+        return None
+    return encode_pcm16_wav(entry.sample_rate, channels, pcm_bytes)
+
+
+def normalize_wav_to_pcm16(wav_bytes: bytes) -> bytes | None:
+    """Converts PCM (8/16-bit) or IMA ADPCM (tag `0x0011`) RIFF/WAVE into canonical 16-bit PCM WAV."""
+    if len(wav_bytes) < 12 or wav_bytes[:4] != b"RIFF" or wav_bytes[8:12] != b"WAVE":
+        return None
+    pos = 12
+    fmt_info: tuple[int, int, int, int, int] | None = None
+    pcm_data: bytes | None = None
+    while pos + 8 <= len(wav_bytes):
+        cid = wav_bytes[pos : pos + 4]
+        csz = struct.unpack_from("<I", wav_bytes, pos + 4)[0]
+        body_start = pos + 8
+        body_end = min(len(wav_bytes), body_start + csz)
+        if cid == b"fmt " and body_end - body_start >= 16:
+            tag, ch, sr, _br, block_align, bps = struct.unpack_from("<HHIIHH", wav_bytes, body_start)
+            fmt_info = (tag, ch, sr, block_align, bps)
+        elif cid == b"data":
+            pcm_data = wav_bytes[body_start:body_end]
+        if fmt_info is not None and pcm_data is not None:
+            break
+        nxt = body_start + csz + (csz & 1)
+        if nxt <= pos:
+            break
+        pos = nxt
+
+    if fmt_info is None or pcm_data is None:
+        return None
+    tag, ch, sr, block_align, bps = fmt_info
+    if ch not in (1, 2) or sr == 0:
+        return None
+    if tag == 1:
+        if bps == 16:
+            return encode_pcm16_wav(sr, ch, pcm_data[: len(pcm_data) - (len(pcm_data) & 1)])
+        if bps == 8:
+            samples = array.array("h", ((b - 128) << 8 for b in pcm_data))
+            if sys.byteorder != "little":
+                samples.byteswap()
+            return encode_pcm16_wav(sr, ch, samples.tobytes())
+        return None
+    if tag == 0x0011:  # IMA ADPCM WAV (used by Westwood `ceva*.wav` in audio.mix)
+        decoded = decode_ima_adpcm_blocks(pcm_data, ch, block_align or 512)
+        if not decoded:
+            return None
+        return encode_pcm16_wav(sr, ch, decoded)
+    return None
+
+
+# =============================================================================
+# INI Parsing, Two-Pass Dynamic Filename Harvester, & Tactical Audio Extraction
+# =============================================================================
+
+_INI_LIST_SECTIONS = frozenset(
+    {
+        "buildingtypes",
+        "infantrytypes",
+        "vehicletypes",
+        "aircrafttypes",
+        "overlaytypes",
+        "animations",
+        "voxelanims",
+        "superweapontypes",
+        "smudgetypes",
+        "terraintypes",
+        "projectiles",
+        "weapons",
+        "particles",
+        "particlesystems",
+        "multimaps",
+        "scenariolist",
+    }
+)
+
+_INI_ASSET_KEYS = frozenset(
+    {
+        "image",
+        "cameo",
+        "altcameo",
+        "cameopcx",
+        "altcameopcx",
+        "sidebarimage",
+        "sidebarpcx",
+        "buildup",
+        "bibshape",
+        "alphaimage",
+        "voxelanim",
+        "turretanim",
+        "deployinganim",
+        "underdooranim",
+        "dooranim",
+        "productionanim",
+        "preproductionanim",
+        "startanim",
+        "endanim",
+        "damageanim",
+        "rubble",
+        "anim",
+        "animlist",
+        "weaponanim",
+        "explosion",
+        "cursor",
+        "shp",
+        "vxl",
+        "filename",
+    }
+)
+
+_INI_ANIM_PREFIXES = ("activeanim", "idleanim", "superanim", "specialanim")
+_INI_BOOL_SKIP = frozenset({"yes", "no", "true", "false", "none", "<none>", "null"})
+_VALID_STEM_RE = re.compile(r"^[a-z0-9_.\-$]+$")
+_UNKNOWN_KEY_RE = re.compile(r"^unknown_([0-9a-f]{8})\.bin$")
+
+_HARVEST_INI_PREFIXES = (
+    "rules",
+    "art",
+    "temperat",
+    "snow",
+    "urban",
+    "urbann",
+    "newurban",
+    "desert",
+    "lunar",
+    "sound",
+    "eva",
+    "ui",
+    "battle",
+    "mission",
+    "mapsel",
+    "mpmaps",
+    "mpmodes",
+    "theme",
+)
+
+_BOOT_CORE_INI_PREFIXES = (
+    "rules",
+    "art",
+    "temperat",
+    "snow",
+    "urban",
+    "urbann",
+    "newurban",
+    "desert",
+    "lunar",
+    "sound",
+    "eva",
+    "battle",
+    "ui",
+    "mission",
+    "mapsel",
+    "mpmodes",
+    "modcd",
+)
+
+_THEATER_INI_PREFIXES = ("temperat", "snow", "urban", "urbann", "newurban", "desert", "lunar")
+_THEATER_EXTS = (".tem", ".sno", ".urb", ".ubn", ".des", ".lun")
+
+
+def _parse_ini_sections(raw_bytes: bytes) -> dict[str, dict[str, str]]:
+    """Fast tolerant Westwood/Ares INI parser returning `{section_lower: {key_lower: value}}`."""
+    text = raw_bytes.decode("latin1", errors="ignore")
+    sections: dict[str, dict[str, str]] = {}
+    current: dict[str, str] | None = None
+    for line in text.splitlines():
+        semi = line.find(";")
+        if semi != -1:
+            line = line[:semi]
+        s = line.strip()
+        if not s:
+            continue
+        if s[0] == "[":
+            end_br = s.find("]")
+            if end_br > 1:
+                sec = s[1:end_br].strip().lower()
+                current = sections.setdefault(sec, {})
+                # Capture Ares `[Child]:[Parent]` parent stem as synthetic `_parent`
+                rest = s[end_br + 1 :].strip()
+                if rest.startswith(":[") and "]" in rest:
+                    parent = rest[2 : rest.find("]")].strip().lower()
+                    if parent:
+                        current.setdefault("__parent__", parent)
+            continue
+        if current is None:
+            continue
+        eq = s.find("=")
+        if eq > 0:
+            k = s[:eq].strip().lower()
+            v = s[eq + 1 :].strip()
+            if k and v:
+                current[k] = v
+    return sections
+
+
+def _clean_stem_token(raw: str) -> str | None:
+    tok = raw.strip().strip('"').strip("'").lower()
+    if not tok or len(tok) > 32 or tok in _INI_BOOL_SKIP:
+        return None
+    if tok[0].isdigit() and tok.replace("-", "").replace(".", "").isdigit():
+        return None
+    if not _VALID_STEM_RE.match(tok):
+        return None
+    return tok
+
+
+def _mix_priority_key(rel_posix_lower: str) -> tuple[int, int, str]:
+    """Returns deterministic Westwood/YR/MO MIX load priority (lower loads first, higher overrides)."""
+    if "/" in rel_posix_lower:
+        return (0, 0, rel_posix_lower)
+    m = re.match(r"^(ecache|expand)(md|mo)?(\d+)\.mix$", rel_posix_lower)
+    if m:
+        kind, branch, num_str = m.group(1), m.group(2) or "", m.group(3)
+        num = int(num_str)
+        if branch == "":
+            tier = 30 if kind == "ecache" else 35
+        elif branch == "md":
+            tier = 60 if kind == "ecache" else 65
+        else:
+            tier = 80 if kind == "ecache" else 85
+        return (tier, num, rel_posix_lower)
+
+    if rel_posix_lower in (
+        "wdt.mix",
+        "theme.mix",
+        "mov01.mix",
+        "mov02.mix",
+        "maps01.mix",
+        "maps02.mix",
+        "multi.mix",
+    ):
+        return (10, 0, rel_posix_lower)
+    if rel_posix_lower == "language.mix":
+        return (15, 0, rel_posix_lower)
+    if rel_posix_lower == "ra2.mix":
+        return (20, 0, rel_posix_lower)
+    if rel_posix_lower in ("thememd.mix", "movmd03.mix", "mapsmd03.mix", "multimd.mix"):
+        return (40, 0, rel_posix_lower)
+    if rel_posix_lower == "langmd.mix":
+        return (45, 0, rel_posix_lower)
+    if rel_posix_lower == "ra2md.mix":
+        return (50, 0, rel_posix_lower)
+    if rel_posix_lower in ("thememo.mix", "movmo03.mix", "mapsmo03.mix", "multimo.mix"):
+        return (70, 0, rel_posix_lower)
+    return (25, 0, rel_posix_lower)
+
+
+def _harvest_and_resolve_unknowns(
+    assets: dict[str, tuple[bytes, str, int]],
+    known_resolved_names: set[str],
+    check_classic: bool,
+    resolved_id_cache: dict[int, str] | None = None,
+) -> int:
+    """Pass-2 INI + `audio.idx` dynamic filename harvester resolving `unknown_<8hex>.bin` entries."""
+    unknown_ids: dict[int, str] = {}
+    for key in assets:
+        m = _UNKNOWN_KEY_RE.match(key)
+        if m:
+            unknown_ids[int(m.group(1), 16)] = key
+    if not unknown_ids:
+        return 0
+
+    # Fast-path: resolve any hashes already discovered by an earlier edition in this build
+    resolved_count = 0
+    if resolved_id_cache:
+        for h, unk_key in list(unknown_ids.items()):
+            cached_name = resolved_id_cache.get(h)
+            if cached_name is None:
+                continue
+            unknown_ids.pop(h, None)
+            unk_entry = assets.pop(unk_key, None)
+            if unk_entry is None:
+                continue
+            existing = assets.get(cached_name)
+            if existing is None or unk_entry[2] >= existing[2]:
+                src_prefix = unk_entry[1].rsplit("/", 1)[0]
+                assets[cached_name] = (unk_entry[0], f"{src_prefix}/{cached_name}", unk_entry[2])
+            resolved_count += 1
+        if not unknown_ids:
+            return resolved_count
+
+    general_stems: set[str] = set()
+    building_art_stems: set[str] = set()
+    palette_stems: set[str] = set()
+    audio_stems: set[str] = set()
+    # Map (prefix, theater_ext_bytes) -> max_tiles_in_set so each theater only tests its own ext!
+    tileset_specs: dict[tuple[str, bytes], int] = {}
+    direct_candidates: set[str] = set(known_resolved_names)
+
+    def _theater_ext_for_ini(basename: str) -> bytes | None:
+        if basename.startswith("temperat"):
+            return b".TEM"
+        if basename.startswith("snow"):
+            return b".SNO"
+        if basename.startswith(("urbann", "newurban")):
+            return b".UBN"
+        if basename.startswith("urban"):
+            return b".URB"
+        if basename.startswith("desert"):
+            return b".DES"
+        if basename.startswith("lunar"):
+            return b".LUN"
+        return None
+
+    for key, (payload, _src, _ord) in list(assets.items()):
+        if not key.endswith(".ini"):
+            continue
+        base = key.rsplit("/", 1)[-1]
+        if base.startswith("ai") or key.startswith("ini/game options/"):
+            continue
+        if not (key.startswith("ini/") or base.startswith(_HARVEST_INI_PREFIXES)):
+            continue
+        sections = _parse_ini_sections(payload)
+        theater_ext_b = _theater_ext_for_ini(base)
+        is_art = base.startswith("art")
+        is_eva = base.startswith("eva")
+        is_sound = base.startswith("sound")
+
+        for sec, kv in sections.items():
+            # Skip Westwood/FinalAlert AI GUID sections like `0A1B2C3D-G`
+            if sec.endswith("-g") and len(sec) >= 9:
+                continue
+            s_tok = _clean_stem_token(sec)
+            if s_tok:
+                general_stems.add(s_tok)
+                if is_art and (
+                    "foundation" in kv
+                    or "newtheater" in kv
+                    or "buildup" in kv
+                    or "activeanim" in kv
+                    or "bibshape" in kv
+                ):
+                    building_art_stems.add(s_tok)
+
+            if theater_ext_b is not None and sec.startswith("tileset"):
+                fn = _clean_stem_token(kv.get("filename", ""))
+                if fn:
+                    try:
+                        n_tiles = int(kv.get("tilesinset", "16"))
+                    except ValueError:
+                        n_tiles = 16
+                    tkey = (fn, theater_ext_b)
+                    prev = tileset_specs.get(tkey, 0)
+                    if n_tiles > prev:
+                        tileset_specs[tkey] = min(max(n_tiles, 1), 64)
+
+            if sec in _INI_LIST_SECTIONS:
+                for val in kv.values():
+                    for part in val.split(","):
+                        tok = _clean_stem_token(part)
+                        if tok:
+                            general_stems.add(tok)
+                            if sec == "buildingtypes":
+                                building_art_stems.add(tok)
+
+            for k, val in kv.items():
+                if k == "__parent__":
+                    tok = _clean_stem_token(val)
+                    if tok:
+                        general_stems.add(tok)
+                    continue
+                if k in ("palette", "custompalette"):
+                    tok = _clean_stem_token(val)
+                    if tok:
+                        palette_stems.add(tok)
+                    continue
+                if is_eva and k in ("allied", "russian", "soviet", "yuri", "foehn", "china", "sound"):
+                    tok = _clean_stem_token(val)
+                    if tok:
+                        audio_stems.add(tok)
+                    continue
+                if is_sound and k == "sounds":
+                    for part in re.split(r"[\s,]+", val):
+                        tok = _clean_stem_token(part)
+                        if tok:
+                            audio_stems.add(tok.lstrip("$"))
+                    continue
+                is_anim_key = any(k.startswith(p) for p in _INI_ANIM_PREFIXES)
+                if k in _INI_ASSET_KEYS or is_anim_key:
+                    if is_anim_key and (
+                        k.endswith(("x", "y", "z", "zadjust", "ysort", "powered", "delay", "loop"))
+                    ):
+                        continue
+                    for part in val.split(","):
+                        tok = _clean_stem_token(part)
+                        if not tok:
+                            continue
+                        if "." in tok:
+                            direct_candidates.add(tok)
+                            base_tok = tok.rsplit(".", 1)[0]
+                            if base_tok:
+                                general_stems.add(base_tok)
+                        else:
+                            general_stems.add(tok)
+                            if (
+                                k in ("buildup", "bibshape")
+                                or is_anim_key
+                                or (k == "image" and len(tok) >= 4 and len(tok) <= 8 and tok[1] in ("a", "g", "t"))
+                            ):
+                                building_art_stems.add(tok)
+
+    # Also harvest audio stems directly from audio.idx / audiomd.idx if present
+    for idx_name in ("audio.idx", "audiomd.idx"):
+        if idx_name in assets:
+            for clip_name in parse_audio_idx(assets[idx_name][0]):
+                audio_stems.add(clip_name)
+
+    _crc32 = zlib.crc32
+    _mask = _MASK32
+    _unk_get = unknown_ids.get
+
+    def _commit_match(h: int, unk_key: str, cand_lower: str) -> None:
+        nonlocal resolved_count
+        unknown_ids.pop(h, None)
+        unk_entry = assets.pop(unk_key, None)
+        if unk_entry is None:
+            return
+        clean_target = sanitize_logical_path(cand_lower)
+        if resolved_id_cache is not None:
+            resolved_id_cache[h] = clean_target
+        existing = assets.get(clean_target)
+        if existing is None or unk_entry[2] >= existing[2]:
+            src_prefix = unk_entry[1].rsplit("/", 1)[0]
+            assets[clean_target] = (unk_entry[0], f"{src_prefix}/{clean_target}", unk_entry[2])
+        resolved_count += 1
+
+    def try_bytes_crc(upper_bytes: bytes) -> None:
+        n = len(upper_bytes)
+        rem = n & 3
+        if rem:
+            b0 = upper_bytes[n - rem]
+            if rem == 1:
+                padded = upper_bytes + bytes((1, b0, b0))
+            elif rem == 2:
+                padded = upper_bytes + bytes((2, b0))
+            else:
+                padded = upper_bytes + b"\x03"
+            h = _crc32(padded) & _mask
+        else:
+            h = _crc32(upper_bytes) & _mask
+        unk_key = _unk_get(h)
+        if unk_key is not None:
+            _commit_match(h, unk_key, upper_bytes.decode("ascii").lower())
+
+    def try_candidate(cand: str, allow_classic: bool = False) -> None:
+        if not unknown_ids:
+            return
+        raw_up = cand.upper().encode("ascii", errors="ignore")
+        n = len(raw_up)
+        rem = n & 3
+        if rem:
+            b0 = raw_up[n - rem]
+            if rem == 1:
+                padded = raw_up + bytes((1, b0, b0))
+            elif rem == 2:
+                padded = raw_up + bytes((2, b0))
+            else:
+                padded = raw_up + b"\x03"
+            h = _crc32(padded) & _mask
+        else:
+            h = _crc32(raw_up) & _mask
+        unk_key = _unk_get(h)
+        if unk_key is not None:
+            _commit_match(h, unk_key, cand)
+            return
+        if allow_classic and check_classic:
+            h2 = classic_td_mix_hash(cand)
+            unk_key2 = _unk_get(h2)
+            if unk_key2 is not None:
+                _commit_match(h2, unk_key2, cand)
+
+    # 1. Direct filenames (already carrying extensions or discovered via LMD/loose files)
+    for cand in direct_candidates:
+        try_candidate(cand, allow_classic=True)
+
+    # 2. Audio stems (.wav, .aud)
+    for astem in audio_stems:
+        if not unknown_ids:
+            break
+        try_candidate(f"{astem}.wav", allow_classic=True)
+        try_candidate(f"{astem}.aud", allow_classic=True)
+
+    # 3. Palette stems
+    for pstem in palette_stems:
+        if not unknown_ids:
+            break
+        base_p = pstem[:-4] if pstem.endswith(".pal") else pstem
+        try_candidate(f"{base_p}.pal", allow_classic=True)
+        bp_up = base_p.upper().encode("ascii", errors="ignore")
+        for th in (b"TEM.PAL", b"SNO.PAL", b"URB.PAL", b"UBN.PAL", b"DES.PAL", b"LUN.PAL"):
+            try_bytes_crc(bp_up + th)
+
+    # 4. General stems: direct extensions + voxel turret/barrel + cameos (fast uppercase bytes!)
+    direct_exts_b = (
+        b".SHP", b".VXL", b".HVA", b".TEM", b".SNO", b".URB", b".UBN", b".DES", b".LUN",
+        b".PAL", b".WAV", b".AUD", b".MAP", b".MPR", b".PCX", b".CSF",
+        b"TUR.VXL", b"TUR.HVA", b"BARL.VXL", b"BARL.HVA",
+        b"ICON.SHP", b"ICO.SHP", b"UICO.SHP", b"ICON.PCX", b"UICO.PCX", b"ICO.PCX",
+    )
+    classic_exts = (".shp", ".pal", ".wav", ".aud")
+    for stem in general_stems:
+        if not unknown_ids:
+            break
+        s = stem.lstrip("$")
+        if not s:
+            continue
+        if "." in s:
+            try_candidate(s, allow_classic=True)
+            s = s.rsplit(".", 1)[0]
+            if not s:
+                continue
+        s_up = s.upper().encode("ascii", errors="ignore")
+        if not s_up:
+            continue
+        for ext_b in direct_exts_b:
+            try_bytes_crc(s_up + ext_b)
+        if check_classic and len(s) <= 8:
+            for ce in classic_exts:
+                h2 = classic_td_mix_hash(f"{s}{ce}")
+                uk2 = _unk_get(h2)
+                if uk2 is not None:
+                    _commit_match(h2, uk2, f"{s}{ce}")
+
+    # 5. Building `NewTheater` 2nd-letter swaps (RA2/TS CRC-32 only — deduplicated pure bytes!)
+    theater_swap_b = (b"G", b"A", b"T", b"S", b"U", b"N", b"D", b"L")
+    bldg_core_sufs_b = (b"", b"MK", b"_A", b"_B", b"_AD", b"_BD")
+    bldg_extra_sufs_b = (
+        b"_C", b"_D", b"_E", b"_F", b"_CD", b"_DD", b"_ED", b"_FD",
+        b"L1", b"L2", b"L3", b"L4", b"BB", b"DP", b"S",
+    )
+    bldg_exts_all_b = (b".SHP", b".TEM", b".SNO", b".URB", b".UBN", b".DES", b".LUN")
+    bldg_exts_short_b = (b".SHP", b".TEM")
+    seen_swapped_full: set[bytes] = set()
+    seen_swapped_bare: set[bytes] = set()
+    for stem in building_art_stems:
+        if not unknown_ids:
+            break
+        s = stem.rsplit(".", 1)[0] if "." in stem else stem
+        if len(s) < 3 or len(s) > 10 or "-" in s:
+            continue
+        s_up = s.upper().encode("ascii", errors="ignore")
+        if len(s_up) < 3:
+            continue
+        # Stems that already carry an anim/buildup suffix (`_A`, `_AD`, `MK`) only need 2nd-letter swaps, not re-suffixing!
+        already_suffixed = (b"_" in s_up) or s_up.endswith((b"MK", b"BB", b"DP"))
+        if s_up[1] in (65, 71, 84):  # 'A', 'G', 'T'
+            p0 = s_up[:1]
+            tail = s_up[2:]
+            canon_key = p0 + tail
+            if already_suffixed:
+                if canon_key in seen_swapped_bare:
+                    continue
+                seen_swapped_bare.add(canon_key)
+                for ch_b in theater_swap_b:
+                    swapped = p0 + ch_b + tail
+                    for ext_b in bldg_exts_all_b:
+                        try_bytes_crc(swapped + ext_b)
+            else:
+                if canon_key in seen_swapped_full:
+                    continue
+                seen_swapped_full.add(canon_key)
+                for ch_b in theater_swap_b:
+                    swapped = p0 + ch_b + tail
+                    for suf_b in bldg_core_sufs_b:
+                        base_b = swapped + suf_b
+                        for ext_b in bldg_exts_all_b:
+                            try_bytes_crc(base_b + ext_b)
+                    for suf_b in bldg_extra_sufs_b:
+                        base_b = swapped + suf_b
+                        for ext_b in bldg_exts_short_b:
+                            try_bytes_crc(base_b + ext_b)
+        elif not already_suffixed:
+            if s_up in seen_swapped_full:
+                continue
+            seen_swapped_full.add(s_up)
+            for suf_b in bldg_core_sufs_b:
+                base_b = s_up + suf_b
+                for ext_b in bldg_exts_short_b:
+                    try_bytes_crc(base_b + ext_b)
+
+    # 6. `[TileSetXXXX]` terrain tiles (scoped to each INI's own theater ext!) + core prefixes
+    core_tile_prefixes = (
+        "clear",
+        "clat",
+        "water",
+        "shore",
+        "cliff",
+        "road",
+        "bridge",
+        "bridges",
+        "slope",
+        "ramp",
+        "rough",
+        "sand",
+        "pave",
+        "tib",
+        "gem",
+        "rip",
+        "cru",
+        "glat",
+        "dlat",
+        "rlat",
+        "plat",
+        "slat",
+    )
+    theater_exts_b = (b".TEM", b".SNO", b".URB", b".UBN", b".DES", b".LUN")
+    for prefix in core_tile_prefixes:
+        for ext_b in theater_exts_b:
+            tileset_specs.setdefault((prefix, ext_b), 24)
+    tile_variants_b = (b"", b"A", b"B", b"C", b"D", b"E", b"F", b"G")
+    seen_shp_prefixes: set[str] = set()
+    for (prefix, ext_b), count in tileset_specs.items():
+        if not unknown_ids:
+            break
+        p_up = prefix.upper().encode("ascii", errors="ignore")
+        max_idx = max(count + 1, 25)
+        do_shp = prefix not in seen_shp_prefixes
+        if do_shp:
+            seen_shp_prefixes.add(prefix)
+        for idx in range(1, max_idx + 1):
+            base_idx = p_up + f"{idx:02d}".encode("ascii")
+            for var_b in tile_variants_b:
+                try_bytes_crc(base_idx + var_b + ext_b)
+            if do_shp:
+                try_bytes_crc(base_idx + b".SHP")
+
+    return resolved_count
+
+
+def extract_tactical_audio_clips(
+    assets: dict[str, tuple[bytes, str, int]],
+    edition_slug: str = "ra2",
+) -> int:
+    """Extracts essential EVA voice & tactical SFX clips into canonical 16-bit PCM `audio/*.wav`."""
+    # Load audio.idx + audio.bag pairs (audiomd overrides audio when both exist)
+    bag_sources: list[tuple[dict[str, AudioIdxEntry], bytes, str]] = []
+    for idx_key, bag_key in (("audiomd.idx", "audiomd.bag"), ("audio.idx", "audio.bag")):
+        if idx_key in assets and bag_key in assets:
+            parsed = parse_audio_idx(assets[idx_key][0])
+            if parsed:
+                bag_sources.append((parsed, assets[bag_key][0], bag_key))
+
+    # Parse eva*.ini and sound*.ini in priority order
+    eva_sections: dict[str, dict[str, str]] = {}
+    for ini_name in ("eva.ini", "evamd.ini", "evamo.ini"):
+        if ini_name in assets:
+            for sec, kv in _parse_ini_sections(assets[ini_name][0]).items():
+                eva_sections.setdefault(sec, {}).update(kv)
+
+    sound_sections: dict[str, dict[str, str]] = {}
+    for ini_name in ("sound.ini", "soundmd.ini", "soundmo.ini"):
+        if ini_name in assets:
+            for sec, kv in _parse_ini_sections(assets[ini_name][0]).items():
+                sound_sections.setdefault(sec, {}).update(kv)
+
+    faction_key_order = {
+        "ra2": ("allied", "russian", "soviet"),
+        "roc": ("allied", "russian", "soviet"),
+        "yr": ("yuri", "allied", "russian", "soviet"),
+        "mo": ("foehn", "allied", "yuri", "russian", "soviet"),
+    }.get(edition_slug, ("allied", "russian", "yuri", "foehn"))
+
+    max_clip_bytes = 512 * 1024
+
+    def resolve_clip_wav(stems: list[str]) -> tuple[bytes, str] | None:
+        seen: set[str] = set()
+        for raw_stem in stems:
+            stem = raw_stem.strip().lstrip("$").lower()
+            if not stem or stem in seen:
+                continue
+            seen.add(stem)
+            wav_key = stem if stem.endswith(".wav") else f"{stem}.wav"
+            # Prefer loose/MIX `.wav` (e.g. MO Foehn PCM WAV or RA2/YR `ceva*.wav` IMA ADPCM)
+            if wav_key in assets:
+                pcm_wav = normalize_wav_to_pcm16(assets[wav_key][0])
+                if pcm_wav is not None and 44 < len(pcm_wav) <= max_clip_bytes:
+                    return pcm_wav, wav_key
+            # Search audio.bag / audiomd.bag via audio.idx
+            idx_stem = stem[:-4] if stem.endswith(".wav") else stem
+            for idx_map, bag_bytes, bag_label in bag_sources:
+                entry = idx_map.get(idx_stem)
+                if entry is not None:
+                    pcm_wav = decode_audio_bag_entry(entry, bag_bytes)
+                    if pcm_wav is not None and 44 < len(pcm_wav) <= max_clip_bytes:
+                        return pcm_wav, f"{bag_label}:{idx_stem}"
+        return None
+
+    def eva_candidates(section_names: tuple[str, ...], fallbacks: tuple[str, ...]) -> list[str]:
+        out: list[str] = []
+        for sec in section_names:
+            kv = eva_sections.get(sec.lower())
+            if not kv:
+                continue
+            for fk in faction_key_order:
+                if fk in kv:
+                    out.append(kv[fk])
+        out.extend(fallbacks)
+        return out
+
+    def sound_candidates(section_names: tuple[str, ...], fallbacks: tuple[str, ...]) -> list[str]:
+        out: list[str] = []
+        for sec in section_names:
+            kv = sound_sections.get(sec.lower())
+            if not kv:
+                continue
+            sounds_val = kv.get("sounds", "")
+            for tok in re.split(r"[\s,]+", sounds_val):
+                if tok:
+                    out.append(tok.lstrip("$"))
+        out.extend(fallbacks)
+        return out
+
+    targets: list[tuple[str, list[str]]] = [
+        (
+            "audio/eva_online.wav",
+            eva_candidates(
+                ("EVA_BattleControlOnline", "EVA_BattlefieldControlOnline", "EVA_EstablishingBattlefieldControl"),
+                ("cfoe120", "ceva120", "ceva001", "csof120", "csof001", "cyur120"),
+            ),
+        ),
+        (
+            "audio/eva_unit_ready.wav",
+            eva_candidates(
+                ("EVA_UnitReady",),
+                ("cfoe062", "ceva062", "csof062", "cyur062", "ceva052"),
+            ),
+        ),
+        (
+            "audio/eva_construction.wav",
+            eva_candidates(
+                ("EVA_ConstructionComplete",),
+                ("cfoe048", "ceva048", "csof048", "cyur048"),
+            ),
+        ),
+        (
+            "audio/eva_reinforcements.wav",
+            eva_candidates(
+                ("EVA_ReinforcementsHaveArrived",),
+                ("cfoe038", "ceva038", "csof038", "cyur038"),
+            ),
+        ),
+        (
+            "audio/eva_sw_ready.wav",
+            eva_candidates(
+                (
+                    "EVA_NuclearMissileReady",
+                    "EVA_IronCurtainReady",
+                    "EVA_ChronosphereReady",
+                    "EVA_LightningStormReady",
+                    "EVA_PsychicDominatorReady",
+                ),
+                ("cfoe003", "ceva003", "ceva006", "ceva009", "csof003"),
+            ),
+        ),
+        (
+            "audio/eva_low_power.wav",
+            eva_candidates(
+                ("EVA_LowPower",),
+                ("cfoe053", "ceva053", "csof053", "cyur053"),
+            ),
+        ),
+        (
+            "audio/eva_victory.wav",
+            eva_candidates(
+                ("EVA_MissionAccomplished",),
+                ("cfoe013", "ceva013", "csof013", "cyur013"),
+            ),
+        ),
+        (
+            "audio/eva_defeat.wav",
+            eva_candidates(
+                ("EVA_MissionFailed",),
+                ("cfoe014", "ceva014", "csof014", "cyur014"),
+            ),
+        ),
+        (
+            "audio/click.wav",
+            sound_candidates(
+                ("PlaceBuilding", "ButtonClick", "GenericClick", "MenuClick"),
+                ("uplace", "umoplace", "utab", "umenucl1", "ubutton", "gclick1"),
+            ),
+        ),
+        (
+            "audio/select.wav",
+            sound_candidates(
+                ("GISelect", "GrizzlyTankSelect", "ConscriptSelect", "RhinoTankSelect"),
+                ("igisea", "vgrasea", "vgrisel", "vconsel", "idogsela"),
+            ),
+        ),
+        (
+            "audio/move.wav",
+            sound_candidates(
+                ("GIMove", "GrizzlyTankMove", "ConscriptMove", "RhinoTankMove"),
+                ("igimoa", "vgramoa", "vgrimova", "vconmova", "idogmova"),
+            ),
+        ),
+        (
+            "audio/cannon.wav",
+            sound_candidates(
+                ("GrizzlyTankAttack", "RhinoTankAttack", "ApocalypseAttack"),
+                ("vgriatta", "vrhiatta", "bgriatta", "vturrwea", "vrhinoata"),
+            ),
+        ),
+        (
+            "audio/explode.wav",
+            sound_candidates(
+                ("BuildingDie", "TankDie", "Explosion"),
+                ("gexp01a", "gexp05a", "gexp06a", "gexp10a", "bexp01a"),
+            ),
+        ),
+    ]
+
+    extracted = 0
+    for target_path, candidates in targets:
+        if target_path in assets:
+            continue
+        found = resolve_clip_wav(candidates)
+        if found is not None:
+            wav_bytes, src_desc = found
+            assets[target_path] = (wav_bytes, f"extracted:{src_desc}", 900_000)
+            extracted += 1
+    return extracted
+
+
+_BOOT_SKIP_MIXES = frozenset(
+    {
+        "mov01.mix",
+        "mov02.mix",
+        "movmd03.mix",
+        "movmo03.mix",
+        "theme.mix",
+        "thememd.mix",
+        "thememo.mix",
+        "wdt.mix",
+    }
+)
+_BOOT_SKIP_LOOSE_EXTS = frozenset(
+    {".exe", ".dll", ".sys", ".bik", ".vqa", ".bmp", ".tlb", ".lcf", ".dat", ".pdb", ".log", ".pdf", ".mp3", ".ogg"}
+)
+_MAP_EXTS = frozenset({".map", ".mpr", ".mmx", ".yro", ".yrm"})
+
+
+def scan_edition_directory(
+    edition_dir: pathlib.Path,
+    edition_slug: str = "ra2",
+    boot_only: bool = False,
+    mix_cache: dict[tuple[int, bytes], MixUnpackResult] | None = None,
+    resolved_id_cache: dict[int, str] | None = None,
+) -> tuple[dict[str, tuple[bytes, str]], int]:
     """Collects MIX-unpacked assets and loose file overlays from one edition directory.
 
-    Loose files take precedence over MIX entries, matching Westwood's RA2/YR search order.
+    Performs:
+    - Pass 1: Priority-ordered `.mix` unpacking (base -> expansion -> YR -> MO) + loose overlays.
+    - Pass 2: Dynamic INI + `audio.idx` filename harvester resolving `unknown_<8hex>.bin` IDs.
+    - Pass 3: Essential EVA & tactical SFX extraction from `audio.idx`+`audio.bag` / IMA WAVs.
     """
-    assets: dict[str, tuple[bytes, str]] = {}
+    ordered_assets: dict[str, tuple[bytes, str, int]] = {}
+    known_resolved_names: set[str] = set()
     quarantined_poison = 0
+    has_classic_mix = False
+    order_seq = 0
 
     if not edition_dir.is_dir():
-        return assets, quarantined_poison
+        return {}, quarantined_poison
 
     all_files = sorted(p for p in edition_dir.rglob("*") if p.is_file() and not p.name.startswith("."))
 
-    # Pass 1: Unpack `.mix` archives in deterministic order
+    # Pass 1a: Unpack `.mix` archives in authentic Westwood/YR/MO precedence order
+    mix_files: list[tuple[tuple[int, int, str], str, pathlib.Path]] = []
+    loose_files: list[tuple[str, pathlib.Path]] = []
+    loose_maps: list[tuple[int, str, pathlib.Path]] = []
     for fp in all_files:
-        if fp.suffix.lower() != ".mix":
-            continue
-        rel = fp.relative_to(edition_dir).as_posix().lower()
-        unpacked = unpack_mix_bytes(fp.read_bytes(), source_name=rel)
+        rel = fp.relative_to(edition_dir).as_posix()
+        rel_low = rel.lower()
+        suffix = fp.suffix.lower()
+        if suffix == ".mix":
+            if boot_only and (rel_low in _BOOT_SKIP_MIXES or "/" in rel_low):
+                continue
+            mix_files.append((_mix_priority_key(rel_low), rel_low, fp))
+        else:
+            if boot_only:
+                if rel_low.startswith("map editor/") or suffix in _BOOT_SKIP_LOOSE_EXTS:
+                    continue
+                if suffix in _MAP_EXTS:
+                    sz = fp.stat().st_size
+                    if 4096 <= sz <= 400 * 1024:
+                        loose_maps.append((sz, rel, fp))
+                    continue
+            loose_files.append((rel, fp))
+
+    if boot_only and loose_maps:
+        # Only read up to 6 smallest valid loose maps in boot-only mode (avoids 700+ MO maps I/O)
+        loose_maps.sort(key=lambda item: (0 if item[1].lower().startswith(("all01", "sov01")) else 1, item[0], item[1]))
+        for _, rel, fp in loose_maps[:6]:
+            loose_files.append((rel, fp))
+
+    mix_files.sort(key=lambda item: item[0])
+    for _, rel_low, fp in mix_files:
+        order_seq += 1
+        unpacked: MixUnpackResult | None = None
+        if mix_cache is not None:
+            st_size = fp.stat().st_size
+            with fp.open("rb") as fh:
+                head = fh.read(65536)
+                mid = b""
+                tail = b""
+                if st_size > 131072:
+                    fh.seek(st_size // 2)
+                    mid = fh.read(65536)
+                    fh.seek(max(0, st_size - 65536))
+                    tail = fh.read(65536)
+            cache_key = (st_size, hashlib.blake2b(head + mid + tail, digest_size=16).digest())
+            unpacked = mix_cache.get(cache_key)
+            if unpacked is None:
+                unpacked = unpack_mix_bytes(fp.read_bytes(), source_name=rel_low)
+                mix_cache[cache_key] = unpacked
+        else:
+            unpacked = unpack_mix_bytes(fp.read_bytes(), source_name=rel_low)
         quarantined_poison += unpacked.quarantined_poison_entries
+        has_classic_mix = has_classic_mix or unpacked.has_classic_header
         for inner_name, payload in sorted(unpacked.files.items()):
             key = sanitize_logical_path(inner_name)
-            assets[key] = (payload, f"{rel}/{inner_name}")
+            ordered_assets[key] = (payload, f"{rel_low}/{inner_name}", order_seq)
+            if not _UNKNOWN_KEY_RE.match(key):
+                known_resolved_names.add(key.rsplit("/", 1)[-1])
 
-    # Pass 2: Overlay loose files (higher priority than MIX entries)
-    for fp in all_files:
-        if fp.suffix.lower() == ".mix":
-            continue
-        rel = fp.relative_to(edition_dir).as_posix()
+    # Pass 1b: Overlay loose files (highest priority, matching Westwood search order)
+    for rel, fp in loose_files:
         key = sanitize_logical_path(rel)
-        assets[key] = (fp.read_bytes(), f"loose:{key}")
+        ordered_assets[key] = (fp.read_bytes(), f"loose:{key}", 1_000_000)
+        known_resolved_names.add(key.rsplit("/", 1)[-1])
 
-    return assets, quarantined_poison
+    # Pass 2: Two-Pass INI + `audio.idx` Dynamic Filename Harvester
+    _harvest_and_resolve_unknowns(
+        ordered_assets,
+        known_resolved_names=known_resolved_names,
+        check_classic=has_classic_mix,
+        resolved_id_cache=resolved_id_cache,
+    )
+
+    # Pass 3: Extract essential EVA & tactical SFX clips into canonical `audio/*.wav`
+    extract_tactical_audio_clips(ordered_assets, edition_slug=edition_slug)
+
+    return {k: (v[0], v[1]) for k, v in ordered_assets.items()}, quarantined_poison
+
+
+# =============================================================================
+# Single-Request Fast Web Boot Bundle (`RA2PACK1`) & Curated Asset Selection
+# =============================================================================
+
+_CORE_SIGNATURE_TECHNOS: tuple[str, ...] = (
+    # Core base & tech buildings across RA2 / RoC / YR / MO
+    "gacnst", "nacnst", "cacnst", "yacnst", "facnst",
+    "gapowr", "napowr", "yapowr", "fapowr", "naapwr", "nanrct",
+    "garefn", "narefn", "yarefn", "farefn",
+    "gapile", "nahand", "yahand", "fapile", "yabrck",
+    "gaweap", "naweap", "yaweap", "faweap",
+    "garada", "naradr", "gaairc", "amrad", "gayard", "nayard", "yayard",
+    "gatech", "natech", "yatech", "fatech", "gaorep", "naclno", "naidrn", "yagrnd",
+    "gapill", "nasam", "nalasr", "gacsam", "gaprism", "atesla", "gacan", "gtgcan", "yaggat", "yapsyt",
+    "gacspc", "gaweat", "nairon", "namisl", "yappd", "yagntk", "napost", "gawall", "nawall",
+    # Core infantry
+    "e1", "e2", "gi", "ggi", "cons", "pla", "yuri", "init", "brute", "slav", "dog", "adog",
+    "cleg", "sniper", "deso", "shk", "ivan", "flakt", "engineer", "sengineer", "yengineer",
+    "seal", "tanya", "spy", "boris", "virus", "lunr",
+    # Core vehicles & naval
+    "mtnk", "gtnk", "htnk", "apoc", "sref", "amcv", "smcv", "cmcv", "ymcv", "fmcv",
+    "cmin", "harv", "smin", "mind", "bfrt", "fv", "ifv", "mgtk", "tnkd", "ttnk",
+    "dron", "v3", "flak", "ltnk", "tele", "caos", "dest", "sub", "aegis", "dlph", "sqd",
+    "dred", "carrier", "boomer", "cfv", "cdrone", "foehntnk", "ptitan",
+    # Core aircraft
+    "zep", "orca", "shad", "hornet", "beag", "pdplane", "spyp", "disk", "asw", "v3rock",
+)
+
+_CORE_FX_PREFIXES: tuple[str, ...] = (
+    "twlt", "vtexpl", "s_bang", "s_brnl", "s_clsn", "s_tumu", "piff", "muzzle",
+    "wake", "ring", "nuke", "chronobm", "ironfx", "ionbeam", "fire", "flame", "expl",
+)
+
+_CORE_PALETTES: frozenset[str] = frozenset(
+    {
+        "isotem.pal", "unittem.pal", "cameo.pal", "anim.pal",
+        "isosno.pal", "unitsno.pal", "isourb.pal", "uniturb.pal",
+        "isoubn.pal", "unitubn.pal", "isodes.pal", "unitdes.pal",
+        "isolun.pal", "unitlun.pal", "palette.pal", "temperat.pal",
+        "snow.pal", "urban.pal", "newurban.pal", "desert.pal", "lunar.pal",
+        "modunititem.pal", "lib.pal", "city.pal", "mousepal.pal", "sidebar.pal",
+    }
+)
+
+
+def _primary_ini_name(assets: dict[str, tuple[bytes, str]], candidates: tuple[str, ...]) -> str | None:
+    for c in candidates:
+        if c in assets:
+            return c
+    return None
+
+
+def select_boot_bundle_entries(
+    raw_assets: dict[str, tuple[bytes, str]],
+    edition_slug: str,
+    max_raw_bytes: int = DEFAULT_BOOT_MAX_RAW_BYTES,
+) -> list[tuple[str, bytes]]:
+    """Selects curated authentic assets for single-request `*_boot.pack` within `max_raw_bytes`."""
+    selected: dict[str, bytes] = {}
+    used_raw = 0
+
+    def try_add(path: str, force: bool = False) -> bool:
+        nonlocal used_raw
+        if path in selected or path not in raw_assets:
+            return False
+        payload = raw_assets[path][0]
+        sz = len(payload)
+        if not force and used_raw + sz > max_raw_bytes:
+            return False
+        selected[path] = payload
+        used_raw += sz
+        return True
+
+    # Parse edition primary rules*.ini & art*.ini for targeted techno/cameo/art discovery
+    rules_order = {
+        "mo": ("rulesmo.ini", "rulesmd.ini", "rules.ini"),
+        "yr": ("rulesmd.ini", "rules.ini"),
+    }.get(edition_slug, ("rules.ini", "rulesmd.ini"))
+    art_order = {
+        "mo": ("artmo.ini", "artmd.ini", "art.ini"),
+        "yr": ("artmd.ini", "art.ini"),
+    }.get(edition_slug, ("art.ini", "artmd.ini"))
+
+    rules_key = _primary_ini_name(raw_assets, rules_order)
+    art_key = _primary_ini_name(raw_assets, art_order)
+    rules_secs = _parse_ini_sections(raw_assets[rules_key][0]) if rules_key else {}
+    art_secs = _parse_ini_sections(raw_assets[art_key][0]) if art_key else {}
+
+    # -------------------------------------------------------------------------
+    # Tier 0: Mandatory Core INIs (edition-scoped), CSF stringtables, Palettes, & Audio
+    # -------------------------------------------------------------------------
+    if rules_key:
+        try_add(rules_key, force=True)
+    if art_key:
+        try_add(art_key, force=True)
+
+    # Active-edition INI suffix preference avoids bundling obsolete base rules/art/ai in YR/MO
+    ed_ini_skip = {
+        "mo": {"rules.ini", "rulesmd.ini", "art.ini", "artmd.ini", "sound.ini", "soundmd.ini", "eva.ini", "evamd.ini"},
+        "yr": {"rules.ini", "art.ini", "sound.ini", "eva.ini"},
+    }.get(edition_slug, set())
+
+    for key in sorted(raw_assets):
+        base = key.rsplit("/", 1)[-1]
+        sz = len(raw_assets[key][0])
+        if key.endswith(".ini") and sz <= 4 * 1024 * 1024:
+            if base in ed_ini_skip or base.startswith("ai") or key.startswith("ini/game options/"):
+                continue
+            if base.startswith(_BOOT_CORE_INI_PREFIXES):
+                try_add(key, force=True)
+        elif key.endswith(".csf") and not key.startswith("map editor/"):
+            if base in ("ra2.csf", "ra2md.csf", "ra2mo.csf") or base.startswith("stringtable"):
+                try_add(key, force=True)
+        elif key.endswith(".pal") and (base in _CORE_PALETTES or sz <= 1024):
+            try_add(key, force=True)
+        elif key.startswith("audio/") and key.endswith(".wav"):
+            try_add(key, force=True)
+
+    # Also add any Palette= / CustomPalette= referenced in active art*.ini
+    for kv in art_secs.values():
+        for pk in ("palette", "custompalette"):
+            val = _clean_stem_token(kv.get(pk, ""))
+            if not val:
+                continue
+            b = val[:-4] if val.endswith(".pal") else val
+            for cand in (f"{b}.pal", f"{b}tem.pal", f"{b}sno.pal", f"{b}urb.pal"):
+                try_add(cand, force=True)
+
+    # -------------------------------------------------------------------------
+    # Tier 1: Core Temperate & Secondary Theater Terrain Tiles + Ore/Gem Overlays + 1-2 Maps
+    # -------------------------------------------------------------------------
+    tile_priority_keys: list[str] = []
+    # Signature temperate tiles & ore/gem overlays first
+    for idx in range(1, 21):
+        tile_priority_keys.append(f"clear{idx:02d}.tem")
+        tile_priority_keys.append(f"clat{idx:02d}.tem")
+        tile_priority_keys.append(f"clat{idx:02d}a.tem")
+        tile_priority_keys.append(f"tib{idx:02d}.tem")
+        tile_priority_keys.append(f"gem{idx:02d}.tem")
+    for prefix, limit in (
+        ("water", 6),
+        ("shore", 14),
+        ("cliff", 14),
+        ("road", 20),
+        ("bridge", 12),
+        ("bridges", 12),
+        ("pave", 12),
+        ("rough", 12),
+        ("slope", 16),
+    ):
+        for idx in range(1, limit + 1):
+            tile_priority_keys.append(f"{prefix}{idx:02d}.tem")
+            tile_priority_keys.append(f"{prefix}{idx:02d}a.tem")
+    for th in (".sno", ".urb", ".ubn", ".des", ".lun"):
+        for base_t in ("clear01", "clear02", "water01", "clat01", "road01", "tib01", "tib02", "tib03", "tib04", "gem01", "gem02"):
+            tile_priority_keys.append(f"{base_t}{th}")
+    for tk in tile_priority_keys:
+        try_add(tk)
+
+    # Reserve 1-2 small authentic campaign/skirmish maps (< 400 KiB) BEFORE sprite budget fills up
+    map_candidates: list[tuple[int, int, str]] = []
+    for key, (payload, _src) in raw_assets.items():
+        if key in selected or key.startswith("map editor/"):
+            continue
+        ext = pathlib.Path(key).suffix.lower()
+        sz = len(payload)
+        if ext in _MAP_EXTS and 2048 <= sz <= 400 * 1024:
+            base = key.rsplit("/", 1)[-1]
+            prio = 0 if base in ("all01t.map", "sov01t.map", "all01umd.map", "sov01umd.map") else 1
+            map_candidates.append((prio, sz, key))
+    map_candidates.sort()
+    added_maps = 0
+    for _, _, mkey in map_candidates:
+        if added_maps >= 2:
+            break
+        if try_add(mkey):
+            added_maps += 1
+
+    # -------------------------------------------------------------------------
+    # Collect Playable Buildable Technos + Superweapons (Signature First!)
+    # -------------------------------------------------------------------------
+    priority_technos: list[str] = list(_CORE_SIGNATURE_TECHNOS)
+    secondary_technos: list[str] = []
+    seen_tech: set[str] = set(priority_technos)
+
+    for list_sec in ("buildingtypes", "infantrytypes", "vehicletypes", "aircrafttypes", "superweapontypes"):
+        for val in rules_secs.get(list_sec, {}).values():
+            tid = val.strip().lower()
+            if not tid or tid in seen_tech:
+                continue
+            kv = rules_secs.get(tid, {})
+            if list_sec == "superweapontypes":
+                seen_tech.add(tid)
+                priority_technos.append(tid)
+                continue
+            tl_raw = kv.get("techlevel", "")
+            try:
+                tl = int(tl_raw)
+            except ValueError:
+                tl = -1
+            if 1 <= tl <= 10:
+                seen_tech.add(tid)
+                secondary_technos.append(tid)
+
+    all_playable_technos = priority_technos + secondary_technos
+
+    def techno_image_stem(tid: str) -> str:
+        kv = rules_secs.get(tid, {})
+        img = kv.get("image", "").strip().lower()
+        return img if img else tid
+
+    # -------------------------------------------------------------------------
+    # Tier 2: 100% Cameo Icon Coverage (*icon.shp / *ico.shp / *uico.shp / *.pcx)
+    # -------------------------------------------------------------------------
+    cameo_candidates: list[str] = ["gtnkicon.shp", "mtnkicon.shp", "powricon.shp", "plaicon.shp", "pluicon.shp", "xunlicon.shp"]
+    for tid in all_playable_technos:
+        img = techno_image_stem(tid)
+        for sec_id in (tid, img):
+            for table in (art_secs, rules_secs):
+                kv = table.get(sec_id, {})
+                for ck in ("cameo", "altcameo", "cameopcx", "altcameopcx", "sidebarimage", "sidebarpcx"):
+                    val = _clean_stem_token(kv.get(ck, ""))
+                    if not val:
+                        continue
+                    if "." in val:
+                        cameo_candidates.append(val)
+                    else:
+                        cameo_candidates.append(f"{val}.shp")
+                        cameo_candidates.append(f"{val}.pcx")
+        for base_id in (tid, img):
+            cameo_candidates.extend(
+                (
+                    f"{base_id}icon.shp",
+                    f"{base_id}ico.shp",
+                    f"{base_id}uico.shp",
+                    f"{base_id}icon.pcx",
+                    f"{base_id}uico.pcx",
+                )
+            )
+    for ck in cameo_candidates:
+        try_add(ck)
+
+    # Also include any remaining small `*icon.shp` / `*ico.shp` / `*icon.pcx` cameos (<= 32 KiB)
+    for key in sorted(raw_assets):
+        if key in selected:
+            continue
+        base = key.rsplit("/", 1)[-1]
+        if (
+            base.endswith(("icon.shp", "ico.shp", "uico.shp", "icon.pcx", "uico.pcx"))
+            and len(raw_assets[key][0]) <= 32 * 1024
+        ):
+            try_add(key)
+
+    # -------------------------------------------------------------------------
+    # Tier 3: Playable Unit/Building Sprites, Voxels + HVAs, Active Anims, & FX
+    # -------------------------------------------------------------------------
+    def collect_techno_primary_and_anims(tid: str) -> tuple[list[str], list[str]]:
+        primary: list[str] = []
+        anims: list[str] = []
+        img = techno_image_stem(tid)
+        art_kv = art_secs.get(img) or art_secs.get(tid) or {}
+        stems: list[str] = [img]
+        if tid != img:
+            stems.append(tid)
+        art_img = _clean_stem_token(art_kv.get("image", ""))
+        if art_img and art_img not in stems:
+            stems.insert(0, art_img)
+
+        is_voxel = art_kv.get("voxel", "").strip().lower() in ("yes", "true", "1")
+        for s in stems:
+            primary.extend(
+                (
+                    f"{s}.vxl",
+                    f"{s}.hva",
+                    f"{s}tur.vxl",
+                    f"{s}tur.hva",
+                    f"{s}barl.vxl",
+                    f"{s}barl.hva",
+                )
+            )
+            if not is_voxel:
+                if len(s) >= 3 and s[1] in ("a", "g", "t"):
+                    g_swap = f"{s[0]}g{s[2:]}"
+                    t_swap = f"{s[0]}t{s[2:]}"
+                    primary.extend((f"{g_swap}.shp", f"{g_swap}.tem", f"{t_swap}.shp", f"{t_swap}.tem"))
+                primary.extend((f"{s}.shp", f"{s}.tem"))
+
+        for k, v in art_kv.items():
+            if k in (
+                "activeanim",
+                "activeanimtwo",
+                "activeanimthree",
+                "idleanim",
+                "superanim",
+                "specialanim",
+                "deployinganim",
+                "underdooranim",
+                "bibshape",
+            ):
+                anim = _clean_stem_token(v)
+                if not anim:
+                    continue
+                if len(anim) >= 3 and anim[1] in ("a", "g", "t"):
+                    anims.append(f"{anim[0]}g{anim[2:]}.shp")
+                anims.append(f"{anim}.shp")
+        return primary, anims
+
+    # Pass 3a-1: Guaranteed core vanguard/signature bodies (buildings + infantry + tanks + aircraft)
+    for must_visual in (
+        "ggcnst.shp", "ngcnst.shp", "ygcnst.shp",
+        "gi.shp", "e2.shp", "cons.shp", "pla.shp", "init.shp", "brute.shp", "yuri.shp",
+        "gtnk.vxl", "gtnk.hva", "gtnktur.vxl", "gtnktur.hva", "gtnkbarl.vxl", "gtnkbarl.hva",
+        "mtnk.vxl", "mtnk.hva", "mtnktur.vxl", "mtnktur.hva", "mtnkbarl.vxl", "mtnkbarl.hva",
+        "htnk.vxl", "htnk.hva", "htnktur.vxl", "htnktur.hva", "htnkbarl.vxl", "htnkbarl.hva",
+        "apoc.vxl", "apoc.hva", "sref.vxl", "sref.hva", "zep.vxl", "zep.hva",
+        "cmin.vxl", "cmin.hva", "harv.vxl", "harv.hva", "smin.vxl", "smin.hva",
+        "bfrt.vxl", "bfrt.hva", "mind.vxl", "mind.hva", "amcv.vxl", "smcv.vxl",
+    ):
+        try_add(must_visual)
+
+    priority_anims: list[str] = []
+    for tid in priority_technos:
+        prim, an = collect_techno_primary_and_anims(tid)
+        priority_anims.extend(an)
+        for path in prim:
+            try_add(path)
+
+    # Pass 3a-2: Secondary playable units/vehicles/infantry primary sprites & voxels (compact first!)
+    secondary_anims: list[str] = []
+    for tid in secondary_technos:
+        if used_raw >= max_raw_bytes - 2 * 1024 * 1024:
+            break
+        prim, an = collect_techno_primary_and_anims(tid)
+        secondary_anims.extend(an)
+        for path in prim:
+            if path in raw_assets and len(raw_assets[path][0]) <= 384 * 1024:
+                try_add(path)
+
+    # Pass 3b: Signature building active/idle animations & core explosion/muzzle FX SHPs
+    for path in priority_anims:
+        if path in raw_assets and len(raw_assets[path][0]) <= 512 * 1024:
+            try_add(path)
+
+    for key in sorted(raw_assets):
+        if key in selected or not key.endswith(".shp"):
+            continue
+        base = key.rsplit("/", 1)[-1]
+        if base.startswith(_CORE_FX_PREFIXES) and len(raw_assets[key][0]) <= 256 * 1024:
+            try_add(key)
+
+    # Pass 3c: Fill remaining budget with secondary building animations
+    for path in secondary_anims:
+        if used_raw >= max_raw_bytes - 256 * 1024:
+            break
+        if path in raw_assets and len(raw_assets[path][0]) <= 384 * 1024:
+            try_add(path)
+
+    return sorted(selected.items(), key=lambda kv: kv[0])
+
+
+def build_ra2pack_bundle(
+    entries: list[tuple[str, bytes]],
+    compress_mode: str = "zstd",
+) -> bytes:
+    """Encodes `(logical_path, raw_bytes)` entries into an `RA2PACK1` binary boot bundle.
+
+    Format:
+    - `0..8`: ASCII `b"RA2PACK1"`
+    - `8..12`: `<I` entry_count
+    - Repeated `entry_count` times:
+      - `<H` path_len + UTF-8 lowercase logical_path
+      - `<B` codec (`0` = raw, `1` = RFC 8878 Zstd frame)
+      - `<I` stored_len + payload bytes
+    """
+    ordered = sorted(entries, key=lambda kv: kv[0])
+    out = bytearray(RA2PACK_MAGIC)
+    out.extend(struct.pack("<I", len(ordered)))
+    for logical_path, raw_bytes in ordered:
+        clean_path = sanitize_logical_path(logical_path)
+        path_bytes = clean_path.encode("utf-8")
+        if len(path_bytes) > 0xFFFF:
+            raise ValueError(f"path exceeds u16 length: {clean_path}")
+        codec = 0
+        payload = raw_bytes
+        if compress_mode == "zstd" and raw_bytes:
+            _, comp = compress_blob(raw_bytes, "zstd")
+            if len(comp) < len(raw_bytes):
+                codec = 1
+                payload = comp
+        out.extend(struct.pack("<H", len(path_bytes)))
+        out.extend(path_bytes)
+        out.extend(struct.pack("<BI", codec, len(payload)))
+        out.extend(payload)
+    return bytes(out)
+
+
+def parse_ra2pack_bundle(bundle: bytes) -> list[tuple[str, int, bytes]]:
+    """Parses an `RA2PACK1` binary container into `(logical_path, codec, raw_bytes)` tuples."""
+    if len(bundle) < 12 or bundle[:8] != RA2PACK_MAGIC:
+        raise ValueError("invalid RA2PACK1 magic or truncated header")
+    count = struct.unpack_from("<I", bundle, 8)[0]
+    pos = 12
+    items: list[tuple[str, int, bytes]] = []
+    for _ in range(count):
+        if pos + 2 > len(bundle):
+            raise ValueError("truncated RA2PACK1 entry path_len")
+        plen = struct.unpack_from("<H", bundle, pos)[0]
+        pos += 2
+        if pos + plen + 5 > len(bundle):
+            raise ValueError("truncated RA2PACK1 entry header")
+        path = bundle[pos : pos + plen].decode("utf-8")
+        pos += plen
+        codec, stored_len = struct.unpack_from("<BI", bundle, pos)
+        pos += 5
+        if pos + stored_len > len(bundle):
+            raise ValueError(f"truncated RA2PACK1 entry payload for {path}")
+        payload = bundle[pos : pos + stored_len]
+        pos += stored_len
+        if codec == 0:
+            raw = payload
+        elif codec == 1:
+            raw = decompress_zstd_pure_rle_raw(payload)
+        else:
+            raise ValueError(f"unsupported RA2PACK1 codec {codec} for {path}")
+        items.append((path, codec, raw))
+    return items
 
 
 def build_assets(
@@ -894,15 +2686,23 @@ def build_assets(
     audio_format: str = "opus",
     video_format: str = "webm",
     disable_ffmpeg: bool = False,
+    boot_only: bool = False,
+    max_boot_raw_bytes: int = DEFAULT_BOOT_MAX_RAW_BYTES,
 ) -> dict[str, Any]:
-    """Builds deduplicated CAS blobs, 4-edition manifests, and `asset_report.json`."""
+    """Builds deduplicated CAS blobs, `RA2PACK1` boot bundles, 4-edition manifests, and report."""
     cas_dir = dist_dir / "cas"
     manifests_dir = dist_dir / "manifests"
-    cas_dir.mkdir(parents=True, exist_ok=True)
+    packs_dir = dist_dir / "packs"
     manifests_dir.mkdir(parents=True, exist_ok=True)
+    packs_dir.mkdir(parents=True, exist_ok=True)
+    if not boot_only:
+        cas_dir.mkdir(parents=True, exist_ok=True)
 
-    ffmpeg_exe = resolve_ffmpeg_exe(disable_ffmpeg=disable_ffmpeg)
+    ffmpeg_exe = None if boot_only else resolve_ffmpeg_exe(disable_ffmpeg=disable_ffmpeg)
     written_blobs: dict[str, tuple[int, int]] = {}  # blake3 -> (raw_bytes, stored_bytes)
+    b3_cache_by_sha256: dict[str, str] = {}
+    mix_cache: dict[tuple[int, bytes], MixUnpackResult] = {}
+    resolved_id_cache: dict[int, str] = {}
     per_edition_blobs: dict[str, dict[str, int]] = {}
     edition_summaries: list[dict[str, Any]] = []
     total_quarantined_poison = 0
@@ -910,60 +2710,140 @@ def build_assets(
     total_transcoded_video = 0
     combined_raw_bytes = 0
 
+    def fast_digest_hex(data: bytes, sha256_hex: str, allow_sha256_fast_path: bool) -> str:
+        cached = b3_cache_by_sha256.get(sha256_hex)
+        if cached is not None:
+            return cached
+        if _native_blake3 is not None or not allow_sha256_fast_path:
+            digest = blake3_hex(data)
+        else:
+            digest = sha256_hex
+        b3_cache_by_sha256[sha256_hex] = digest
+        return digest
+
     for ed in EDITIONS:
         slug = ed["slug"]
         ed_dir = resources_dir / ed["dir_name"]
-        raw_assets, poison_count = scan_edition_directory(ed_dir)
+        raw_assets, poison_count = scan_edition_directory(
+            ed_dir,
+            edition_slug=slug,
+            boot_only=boot_only,
+            mix_cache=mix_cache,
+            resolved_id_cache=resolved_id_cache,
+        )
         total_quarantined_poison += poison_count
+
+        # Build single-request `RA2PACK1` fast web boot bundle
+        boot_entries = select_boot_bundle_entries(
+            raw_assets,
+            edition_slug=slug,
+            max_raw_bytes=max_boot_raw_bytes,
+        )
+        pack_codec_mode = "zstd" if compress_mode != "none" else "none"
+        pack_bytes = build_ra2pack_bundle(
+            boot_entries,
+            compress_mode=pack_codec_mode,
+        )
+        pack_rel = f"packs/{slug}_boot.pack"
+        (packs_dir / f"{slug}_boot.pack").write_bytes(pack_bytes)
+        boot_pack_sha256 = hashlib.sha256(pack_bytes).hexdigest()
+        boot_pack_fast_hash = boot_only and _native_blake3 is None and len(pack_bytes) > 512 * 1024
+        boot_pack_blake3 = (
+            blake3_hex(boot_pack_sha256.encode("ascii"))
+            if boot_pack_fast_hash
+            else blake3_hex(pack_bytes)
+        )
 
         entries: dict[str, dict[str, Any]] = {}
         ed_unique: dict[str, int] = {}
         ed_total_raw = 0
         ed_total_stored = 0
 
-        for logical_path, (raw_bytes, source_ref) in sorted(raw_assets.items()):
-            final_path, final_raw, did_transcode = transcode_media_bytes(
-                logical_path,
-                raw_bytes,
-                ffmpeg_exe=ffmpeg_exe,
-                audio_format=audio_format,
-                video_format=video_format,
-            )
-            if did_transcode:
-                if pathlib.Path(logical_path).suffix.lower() in AUDIO_EXTENSIONS:
-                    total_transcoded_audio += 1
-                else:
-                    total_transcoded_video += 1
+        if boot_only:
+            # Read stored_len & codec directly from the encoded RA2PACK1 stream (zero double-compress!)
+            pack_stored_meta: dict[str, tuple[str, int]] = {}
+            pos = 12
+            cnt = struct.unpack_from("<I", pack_bytes, 8)[0]
+            for _ in range(cnt):
+                plen = struct.unpack_from("<H", pack_bytes, pos)[0]
+                pos += 2
+                pstr = pack_bytes[pos : pos + plen].decode("utf-8")
+                pos += plen
+                c_id, slen = struct.unpack_from("<BI", pack_bytes, pos)
+                pos += 5 + slen
+                pack_stored_meta[pstr] = ("zstd" if c_id == 1 else "raw", slen)
 
-            b3 = blake3_hex(final_raw)
-            s256 = hashlib.sha256(final_raw).hexdigest()
-            codec, stored_bytes = compress_blob(final_raw, compress_mode)
+            boot_total_raw = sum(len(b) for _, b in boot_entries)
+            use_fast_entry_hash = _native_blake3 is None and boot_total_raw > 1024 * 1024
+            for logical_path, final_raw in boot_entries:
+                source_ref = raw_assets[logical_path][1]
+                s256 = hashlib.sha256(final_raw).hexdigest()
+                b3 = fast_digest_hex(final_raw, s256, allow_sha256_fast_path=use_fast_entry_hash)
+                codec, stored_len = pack_stored_meta.get(logical_path, ("raw", len(final_raw)))
+                if b3 not in written_blobs:
+                    written_blobs[b3] = (len(final_raw), stored_len)
+                ed_unique[b3] = len(final_raw)
+                ed_total_raw += len(final_raw)
+                ed_total_stored += stored_len
+                entries[logical_path] = {
+                    "logical_path": logical_path,
+                    "blake3": b3,
+                    "sha256": s256,
+                    "raw_bytes": len(final_raw),
+                    "stored_bytes": stored_len,
+                    "codec": codec,
+                    "source": source_ref,
+                    "media_kind": classify_media_kind(logical_path),
+                }
+        else:
+            for logical_path, (raw_bytes, source_ref) in sorted(raw_assets.items()):
+                final_path, final_raw, did_transcode = transcode_media_bytes(
+                    logical_path,
+                    raw_bytes,
+                    ffmpeg_exe=ffmpeg_exe,
+                    audio_format=audio_format,
+                    video_format=video_format,
+                )
+                if did_transcode:
+                    if pathlib.Path(logical_path).suffix.lower() in AUDIO_EXTENSIONS:
+                        total_transcoded_audio += 1
+                    else:
+                        total_transcoded_video += 1
 
-            blob_path = cas_dir / b3
-            if b3 not in written_blobs:
-                blob_path.write_bytes(stored_bytes)
-                written_blobs[b3] = (len(final_raw), len(stored_bytes))
+                s256 = hashlib.sha256(final_raw).hexdigest()
+                b3 = fast_digest_hex(final_raw, s256, allow_sha256_fast_path=False)
+                codec, stored_bytes = compress_blob(final_raw, compress_mode)
 
-            ed_unique[b3] = len(final_raw)
-            ed_total_raw += len(final_raw)
-            ed_total_stored += len(stored_bytes)
+                blob_path = cas_dir / b3
+                if b3 not in written_blobs:
+                    blob_path.write_bytes(stored_bytes)
+                    written_blobs[b3] = (len(final_raw), len(stored_bytes))
 
-            entries[final_path] = {
-                "logical_path": final_path,
-                "blake3": b3,
-                "sha256": s256,
-                "raw_bytes": len(final_raw),
-                "stored_bytes": len(stored_bytes),
-                "codec": codec,
-                "source": source_ref,
-                "media_kind": classify_media_kind(final_path),
-            }
+                ed_unique[b3] = len(final_raw)
+                ed_total_raw += len(final_raw)
+                ed_total_stored += len(stored_bytes)
+
+                entries[final_path] = {
+                    "logical_path": final_path,
+                    "blake3": b3,
+                    "sha256": s256,
+                    "raw_bytes": len(final_raw),
+                    "stored_bytes": len(stored_bytes),
+                    "codec": codec,
+                    "source": source_ref,
+                    "media_kind": classify_media_kind(final_path),
+                }
 
         manifest = {
             "schema": EDITION_MANIFEST_SCHEMA,
             "edition": slug,
             "version": ed["version"],
             "fallback_chain": ed["fallback_chain"],
+            "boot_pack": pack_rel,
+            "boot_pack_blake3": boot_pack_blake3,
+            "boot_pack_sha256": boot_pack_sha256,
+            "boot_pack_bytes": len(pack_bytes),
+            "boot_pack_entries": len(boot_entries),
             "entries": dict(sorted(entries.items())),
         }
         (manifests_dir / f"{slug}.json").write_text(
@@ -973,12 +2853,20 @@ def build_assets(
 
         combined_raw_bytes += ed_total_raw
         per_edition_blobs[slug] = ed_unique
+        resolved_total = sum(1 for k in raw_assets if not _UNKNOWN_KEY_RE.match(k))
+        unresolved_total = len(raw_assets) - resolved_total
         edition_summaries.append(
             {
                 "edition": slug,
                 "dir_name": ed["dir_name"],
                 "present": ed_dir.is_dir(),
                 "logical_files": len(entries),
+                "scanned_resolved_files": resolved_total,
+                "scanned_unresolved_files": unresolved_total,
+                "boot_pack": pack_rel,
+                "boot_pack_entries": len(boot_entries),
+                "boot_pack_bytes": len(pack_bytes),
+                "boot_pack_blake3": boot_pack_blake3,
                 "unique_blobs": len(ed_unique),
                 "total_raw_bytes": ed_total_raw,
                 "unique_raw_bytes": sum(ed_unique.values()),
@@ -1008,6 +2896,7 @@ def build_assets(
 
     report = {
         "schema": "ra2.asset_report.v1",
+        "boot_only": boot_only,
         "compress_mode": compress_mode,
         "ffmpeg_available": ffmpeg_exe is not None,
         "transcoded_audio_count": total_transcoded_audio,
@@ -1033,7 +2922,7 @@ def main(argv: list[str] | None = None) -> int:
     use_utf8_output()
     default_resources = pathlib.Path(os.environ.get("RA_RESOURCES", "resources"))
     parser = argparse.ArgumentParser(
-        description="Build 4-edition deduplicated CAS assets, manifests, and transcoding report."
+        description="Build 4-edition deduplicated CAS assets, RA2PACK1 boot bundles, and report."
     )
     parser.add_argument(
         "--resources",
@@ -1045,13 +2934,13 @@ def main(argv: list[str] | None = None) -> int:
         "--dist",
         type=pathlib.Path,
         default=pathlib.Path("dist"),
-        help="Output directory for cas/, manifests/, and asset_report.json",
+        help="Output directory for cas/, packs/, manifests/, and asset_report.json",
     )
     parser.add_argument(
         "--compress",
         choices=("none", "zstd", "zlib"),
         default="zstd",
-        help="CAS blob compression codec (default: zstd)",
+        help="CAS blob / RA2PACK1 compression codec (default: zstd)",
     )
     parser.add_argument(
         "--transcode-audio",
@@ -1070,6 +2959,17 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Disable FFmpeg media transcoding and preserve original bytes",
     )
+    parser.add_argument(
+        "--boot-only",
+        action="store_true",
+        help="Skip individual dist/cas/ blobs & FFmpeg transcoding; emit fast dist/packs/*_boot.pack + manifests",
+    )
+    parser.add_argument(
+        "--max-boot-mb",
+        type=int,
+        default=28,
+        help="Maximum raw uncompressed asset budget per edition boot pack in MiB (default: 28)",
+    )
     args = parser.parse_args(argv)
 
     report = build_assets(
@@ -1079,13 +2979,22 @@ def main(argv: list[str] | None = None) -> int:
         audio_format=args.transcode_audio,
         video_format=args.transcode_video,
         disable_ffmpeg=args.no_ffmpeg,
+        boot_only=args.boot_only,
+        max_boot_raw_bytes=max(1, args.max_boot_mb) * 1024 * 1024,
     )
     print(
-        f"[build_assets] unique_blobs={report['deduplicated_unique_blobs']} "
+        f"[build_assets] boot_only={report['boot_only']} unique_blobs={report['deduplicated_unique_blobs']} "
         f"raw={report['deduplicated_raw_bytes']}B stored={report['deduplicated_stored_bytes']}B "
         f"saved={report['saved_bytes']}B ({report['savings_ratio'] * 100:.1f}%) "
         f"quarantined_poison={report['quarantined_poison_entries']}"
     )
+    for es in report["editions"]:
+        print(
+            f"  [{es['edition']}] resolved={es['scanned_resolved_files']} "
+            f"unresolved={es['scanned_unresolved_files']} "
+            f"boot_entries={es['boot_pack_entries']} "
+            f"boot_pack={es['boot_pack_bytes'] / (1024 * 1024):.2f}MiB"
+        )
     return 0
 
 
