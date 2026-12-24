@@ -21,8 +21,9 @@ pub use grid::{
     SUBCELL_NW, SUBCELL_SE, SUBCELL_SW,
 };
 pub use pathfind::{
-    AStarPath, BoundedAStar, FlowField, FlowFieldCache, FlowFieldKey, HpaMacroGraph, PathNode,
-    PathfindingEngine, SteeringStep, DIRS8, FLOW_REACHED, FLOW_UNREACHABLE,
+    chebyshev_distance, AStarPath, BoundedAStar, FlowField, FlowFieldCache, FlowFieldKey,
+    HpaMacroGraph, PathNode, PathfindingEngine, SteeringStep, DIRS8, FLOW_REACHED,
+    FLOW_UNREACHABLE,
 };
 pub use ra_core::ENGINE_VERSION;
 pub use spatial::{

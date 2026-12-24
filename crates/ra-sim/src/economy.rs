@@ -109,6 +109,18 @@ pub struct ProductionQueue {
 
 impl ProductionQueue {
     pub fn enqueue(&mut self, techno_id: &str, cost: i32, build_speed_permille: i32) {
+        self.enqueue_with_factories(techno_id, cost, build_speed_permille, 1);
+    }
+
+    /// Enqueues a build/train order calibrated for `30 Hz` RA2 skirmish pacing, optionally
+    /// applying Westwood multiple-factory speed bonus (`0.85x` per extra factory, floor `0.5x`).
+    pub fn enqueue_with_factories(
+        &mut self,
+        techno_id: &str,
+        cost: i32,
+        build_speed_permille: i32,
+        factory_count: u32,
+    ) {
         if let Some(existing) = self
             .orders
             .iter_mut()
@@ -118,9 +130,21 @@ impl ProductionQueue {
             return;
         }
         let eff_cost = cost.max(1);
-        let speed = build_speed_permille.max(100);
-        // Deterministic Westwood-style build ticks (~15Hz): cost=800 -> ~60 ticks (4s at fast skirmish pace).
-        let total_ticks = (((eff_cost as i64) * 75) / (speed as i64)).clamp(10, 4500) as u32;
+        let speed = build_speed_permille.clamp(100, 5000);
+        // 30 Hz RA2 skirmish curve (`build_speed_permille = 700..=1000`):
+        // $100 infantry ~80-90 ticks (2.7-3.0s), $200 GI ~130-146 ticks (4.3-4.9s),
+        // $800 Power Plant ~422-477 ticks (14-16s), $2000 War Factory ~830-939 ticks (28-31s).
+        let cost_low = i64::from(eff_cost.min(1000));
+        let cost_high = i64::from((eff_cost - 1000).max(0));
+        let base_ticks = 34 + (cost_low * 530) / 1000 + (cost_high * 336) / 1000;
+        let scaled_ticks = (base_ticks * 2400) / (1600 + i64::from(speed));
+
+        let extra_factories = factory_count.saturating_sub(1).min(8);
+        let mut mult_permille = 1000i64;
+        for _ in 0..extra_factories {
+            mult_permille = ((mult_permille * 850) / 1000).max(500);
+        }
+        let total_ticks = ((scaled_ticks * mult_permille) / 1000).clamp(15, 4500) as u32;
         self.orders.push(ProductionOrder {
             techno_id: techno_id.to_owned(),
             total_cost: eff_cost,
@@ -717,6 +741,46 @@ impl HouseEconomy {
         true
     }
 
+    /// Counts owned live production facilities accelerating `queue_kind` (minimum `1`).
+    pub fn factory_count_for(&self, queue_kind: ProductionQueueKind, rules: &RulesRegistry) -> u32 {
+        let mut total = 0u32;
+        for (id_low, &count) in &self.owned_counts {
+            if count == 0 {
+                continue;
+            }
+            let Some(tr) = rules.techno(id_low) else {
+                continue;
+            };
+            if tr.category != TechnoCategory::Building {
+                continue;
+            }
+            let matches = match queue_kind {
+                ProductionQueueKind::Building | ProductionQueueKind::Defense => {
+                    tr.construction_yard
+                }
+                ProductionQueueKind::Infantry => tr
+                    .factory
+                    .as_deref()
+                    .is_some_and(|f| f.eq_ignore_ascii_case("InfantryType")),
+                ProductionQueueKind::Vehicle => {
+                    tr.factory
+                        .as_deref()
+                        .is_some_and(|f| f.eq_ignore_ascii_case("UnitType"))
+                        && !id_low.contains("yard")
+                }
+                ProductionQueueKind::Aircraft => tr
+                    .factory
+                    .as_deref()
+                    .is_some_and(|f| f.eq_ignore_ascii_case("AircraftType")),
+                ProductionQueueKind::Naval => id_low.contains("yard"),
+            };
+            if matches {
+                total = total.saturating_add(count);
+            }
+        }
+        total.max(1)
+    }
+
     pub fn hash_into(&self, hasher: &mut Blake3Hasher) {
         hasher.update(&[
             self.house_id,
@@ -789,15 +853,27 @@ pub struct AiSkirmishDirector {
     pub decision_interval_ticks: u32,
     pub attack_wave_threshold: usize,
     pub waves_launched: u32,
+    /// Credit reserve floor preserved for buildings/repairs before queuing extra combat units.
+    pub min_credit_reserve: i32,
+    /// Standing mobile combat unit cap to keep skirmish armies paced and realistic.
+    pub max_combat_units: usize,
+    /// Cooldown ticks remaining before the AI starts another combat unit order.
+    pub train_cooldown_ticks: u32,
+    /// Cooldown ticks remaining before dispatching the next attack wave.
+    pub wave_cooldown_ticks: u32,
 }
 
 impl AiSkirmishDirector {
     pub const fn new(house_id: u8) -> Self {
         Self {
             house_id,
-            decision_interval_ticks: 15,
-            attack_wave_threshold: 3,
+            decision_interval_ticks: 60,
+            attack_wave_threshold: 4,
             waves_launched: 0,
+            min_credit_reserve: 1000,
+            max_combat_units: 18,
+            train_cooldown_ticks: 0,
+            wave_cooldown_ticks: 180,
         }
     }
 
@@ -933,6 +1009,10 @@ impl AiSkirmishDirector {
         hasher.update(&self.decision_interval_ticks.to_le_bytes());
         hasher.update(&(self.attack_wave_threshold as u32).to_le_bytes());
         hasher.update(&self.waves_launched.to_le_bytes());
+        hasher.update(&self.min_credit_reserve.to_le_bytes());
+        hasher.update(&(self.max_combat_units as u32).to_le_bytes());
+        hasher.update(&self.train_cooldown_ticks.to_le_bytes());
+        hasher.update(&self.wave_cooldown_ticks.to_le_bytes());
     }
 }
 

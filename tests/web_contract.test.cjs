@@ -569,3 +569,173 @@ test('RA2PACK1 JS loader parser, ra_vfs_mount_bundle fallback, ra2.edition.v1 ma
   assert.equal(bundleCalls, 1);
   rt.exports = origExports;
 });
+
+test('mapContainCoords compensates letterbox/pillarbox/exact-match containers with 0-pixel error', () => {
+  const loaderPath = path.join(REPO_ROOT, 'web', 'ra_loader.js');
+  const loaderSrc = fs.readFileSync(loaderPath, 'utf8');
+
+  const listeners = new Map();
+  const sandbox = {
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    TextEncoder,
+    TextDecoder,
+    URL,
+    URLSearchParams,
+    performance,
+    window: {},
+    module: { exports: {} },
+    addEventListener: (type, fn) => {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.window = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(loaderSrc, sandbox);
+
+  const { mapContainCoords, computeOptimalViewportSize } = sandbox.RaEngine;
+  assert.equal(typeof mapContainCoords, 'function');
+  assert.equal(typeof computeOptimalViewportSize, 'function');
+
+  // 1. Exact reported bug case: letterboxed 744x882 container holding 960x540 canvas (~231.75px top/bottom bars)
+  const letterboxRect = { left: 0, top: 0, width: 744, height: 882 };
+  const centerLb = mapContainCoords(letterboxRect, 960, 540, 372, 441);
+  assert.equal(centerLb.drawLeft, 0);
+  assert.equal(centerLb.drawWidth, 744);
+  assert.equal(centerLb.drawHeight, 418.5);
+  assert.equal(centerLb.drawTop, 231.75);
+  assert.equal(centerLb.x, 480);
+  assert.equal(centerLb.y, 270);
+  assert.equal(centerLb.inBounds, true);
+
+  // Round-trip grid check across the entire active battlefield image: 0-pixel error!
+  for (const px of [0, 120, 240, 480, 720, 959]) {
+    for (const py of [0, 60, 135, 270, 405, 539]) {
+      const clientX = centerLb.drawLeft + (px / 960) * centerLb.drawWidth;
+      const clientY = centerLb.drawTop + (py / 540) * centerLb.drawHeight;
+      const res = mapContainCoords(letterboxRect, 960, 540, clientX, clientY);
+      assert.equal(res.x, px, `letterbox X mismatch for (${px}, ${py})`);
+      assert.equal(res.y, py, `letterbox Y mismatch for (${px}, ${py})`);
+      assert.equal(res.inBounds, true);
+    }
+  }
+
+  // Clicks inside the top and bottom black bars report inBounds=false and clamp cleanly to [0, 539]
+  const topBar = mapContainCoords(letterboxRect, 960, 540, 372, 100);
+  assert.equal(topBar.inBounds, false);
+  assert.equal(topBar.x, 480);
+  assert.equal(topBar.y, 0);
+
+  const bottomBar = mapContainCoords(letterboxRect, 960, 540, 372, 800);
+  assert.equal(bottomBar.inBounds, false);
+  assert.equal(bottomBar.x, 480);
+  assert.equal(bottomBar.y, 539);
+
+  // Non-zero container origin (e.g. below top telemetry bar) preserves exact offset compensation
+  const offsetLb = mapContainCoords({ left: 120, top: 42, width: 744, height: 882 }, 960, 540, 120 + 186, 42 + 231.75 + 418.5 * 0.25);
+  assert.equal(offsetLb.drawLeft, 120);
+  assert.equal(offsetLb.drawTop, 273.75);
+  assert.equal(offsetLb.x, 240);
+  assert.equal(offsetLb.y, 135);
+  assert.equal(offsetLb.inBounds, true);
+
+  // 2. Pillarboxed 1600x540 container holding 960x540 canvas (320px left/right bars)
+  const pillarRect = { left: 10, top: 20, width: 1600, height: 540 };
+  const pillarCenter = mapContainCoords(pillarRect, 960, 540, 810, 290);
+  assert.equal(pillarCenter.drawLeft, 330);
+  assert.equal(pillarCenter.drawTop, 20);
+  assert.equal(pillarCenter.drawWidth, 960);
+  assert.equal(pillarCenter.drawHeight, 540);
+  assert.equal(pillarCenter.x, 480);
+  assert.equal(pillarCenter.y, 270);
+  assert.equal(pillarCenter.inBounds, true);
+
+  const pillarLeftBar = mapContainCoords(pillarRect, 960, 540, 100, 290);
+  assert.equal(pillarLeftBar.inBounds, false);
+  assert.equal(pillarLeftBar.x, 0);
+  assert.equal(pillarLeftBar.y, 270);
+
+  const pillarRightBar = mapContainCoords(pillarRect, 960, 540, 1500, 290);
+  assert.equal(pillarRightBar.inBounds, false);
+  assert.equal(pillarRightBar.x, 959);
+  assert.equal(pillarRightBar.y, 270);
+
+  // 3. Exact-match 960x540 container (0 bars)
+  const exactRect = { left: 0, top: 42, width: 960, height: 540 };
+  const exactPt = mapContainCoords(exactRect, 960, 540, 321, 42 + 198);
+  assert.equal(exactPt.drawLeft, 0);
+  assert.equal(exactPt.drawTop, 42);
+  assert.equal(exactPt.drawWidth, 960);
+  assert.equal(exactPt.drawHeight, 540);
+  assert.equal(exactPt.x, 321);
+  assert.equal(exactPt.y, 198);
+  assert.equal(exactPt.inBounds, true);
+
+  // 4. Optimal viewport resolution sizing (even-aligned, clamped [640..1600] x [360..1080])
+  assert.deepEqual(Object.assign({}, computeOptimalViewportSize(1432, 899)), { width: 1432, height: 900 });
+  assert.deepEqual(Object.assign({}, computeOptimalViewportSize(2400, 1200)), { width: 1600, height: 800 });
+  assert.deepEqual(Object.assign({}, computeOptimalViewportSize(400, 300)), { width: 640, height: 480 });
+
+  // 5. Default keybind preset is conflict-free WASD camera (`grid`), forwarding keydown/keyup & blur release
+  const rt = sandbox.RaEngine.runtime;
+  assert.equal(rt.keybindPreset.id, 'grid');
+  assert.equal(rt.keybindPreset.attackMove, 'KeyQ');
+  assert.equal(rt.keybindPreset.deploy, 'KeyF');
+  assert.equal(rt.keybindPreset.stop, 'KeyX');
+
+  const keyEvents = [];
+  const pointerEvents = [];
+  rt.exports = {
+    ra_input_key: (code, pressed, mods) => keyEvents.push([code, pressed, mods]),
+    ra_input_pointer: (kind, btn, x, y, mods) => pointerEvents.push([kind, btn, x, y, mods]),
+    ra_ui_command: () => 1,
+    ra_render_rgba: () => 0,
+    ra_framebuffer_len: () => 0,
+    ra_state_json_len: () => 0,
+    ra_state_json_ptr: () => 0,
+  };
+  rt._bindKeyboardInput();
+
+  // Hold 'W' (87) and 'S' (83) -> forwarded to Wasm without hijacking S for Stop; blur releases both + resets mask
+  for (const fn of listeners.get('keydown')) {
+    fn({ code: 'KeyW', keyCode: 87, preventDefault() {} });
+    fn({ code: 'KeyS', keyCode: 83, preventDefault() {} });
+    fn({ code: 'Escape', keyCode: 27, preventDefault() {} });
+  }
+  for (const fn of listeners.get('keyup')) {
+    fn({ code: 'KeyW', keyCode: 87 });
+  }
+  for (const fn of listeners.get('blur')) {
+    fn({});
+  }
+  assert.deepEqual(keyEvents, [
+    [87, 1, 0],
+    [83, 1, 0],
+    [27, 1, 0],
+    [87, 0, 0],
+    [83, 0, 0],
+    [0, 0, 0],
+  ]);
+
+  // Canvas pointer binding ignores letterbox pointerdown and forwards hover (buttons === 0)
+  const canvasListeners = new Map();
+  const fakeCanvas = {
+    width: 960,
+    height: 540,
+    getBoundingClientRect: () => letterboxRect,
+    addEventListener: (type, fn) => canvasListeners.set(type, fn),
+  };
+  rt.lastState = { placement_active: true };
+  rt._bindCanvasInput(fakeCanvas);
+  // Black bar right-click must NOT fire
+  canvasListeners.get('pointerdown')({ button: 2, clientX: 372, clientY: 100 });
+  assert.equal(pointerEvents.length, 0);
+  // Active battlefield hover (buttons === 0) forwards immediately during placement_active
+  canvasListeners.get('pointermove')({ button: 0, buttons: 0, clientX: 372, clientY: 441 });
+  assert.deepEqual(pointerEvents, [[0, 0, 480, 270, 0]]);
+});

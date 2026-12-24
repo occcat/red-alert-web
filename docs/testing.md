@@ -16,7 +16,7 @@
 
 ## L0：静态与治理检查
 
-每次提交前在对应 worktree 内必跑。当前项目初始化阶段（尚无 `Cargo.toml` 时）即可独立运行全部治理与安全校验：
+每次提交前在对应 worktree 内必跑。工作区已包含完整 `Cargo.toml`（15 个 Crate）、`web/ra_loader.js` 与 `tools/`，纯文档或治理改动只需运行下面的治理与安全校验：
 
 ```bash
 # 1. 暂存区空白与忽略规则防泄露检查
@@ -70,7 +70,7 @@ print("Markdown link check passed.")
 PY
 ```
 
-当 Rust 工作区建立后，L0 同步增加排版检查：
+涵盖 Rust 代码的提交还需同步执行排版检查：
 
 ```bash
 cargo fmt --all -- --check
@@ -78,12 +78,17 @@ cargo fmt --all -- --check
 
 ## L1：合成单元与双目标静态分析
 
-工作区引入 `Cargo.toml` 后，L1 在零本地版权资产的前提下验证全部纯 Rust 逻辑。所有二进制格式、战役触发器、热重载与远程 CAS 包测试用例均在临时目录或内存中动态合成，确保任意 CI 与新克隆环境开箱可测：
+工作区 `Cargo.toml` 包含 15 个纯 Rust Crate，L1 在零本地版权资产的前提下验证全部纯 Rust 逻辑。所有二进制格式、战役触发器、热重载与远程 CAS 包测试用例均在临时目录或内存中动态合成，确保任意 CI 与新克隆环境开箱可测：
 
 ```bash
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy -p ra-wasm --target wasm32-unknown-unknown --locked -- -D warnings
 cargo test --workspace --locked
+
+# 工具链与 Web 契约（全部合成数据，零版权资产）
+python3 -m compileall -q tools
+python3 -m unittest discover -s tests -p 'test_*.py'
+node --test tests/web_contract.test.cjs   # 需先执行 python3 tools/build_engine.py --release --qa（或 --release）生成 Wasm
 ```
 
 要求全部 `clippy` 零告警，且原生与 `wasm32-unknown-unknown` 双目标共享同一套确定性核心测试。在 Linux 构建桌面端音频后端（`cpal`）时，需预先安装 ALSA 开发头文件（如 Ubuntu 的 `libasound2-dev`）。
@@ -95,7 +100,8 @@ cargo test --workspace --locked
 1. 使用 `--release` 编译 `ra-wasm`（`wasm32-unknown-unknown`）与 `ra-desktop`（64 位原生目标），核对零 C/C++/Emscripten 依赖与 Wasm 导入导出符号表。
 2. 运行 `--release` 性能微基准，核对以下核心红线不发生退化：
    - 256×256 地图、10,000 单位 + 5,000 弹道场景下，确定性 SoA ECS + 分层位图索敌 + HPA*/Flow-Field 寻路每 Tick 耗时保持远优于传统虚函数基线（目标 ≥ 100× 加速）。
-   - GPU 实例缓冲准备（20,000 可见图元）保持微秒级且单帧 Draw Call 数量稳定在常数级。
+   - 20,000 可见图元的 `SpriteInstance` 实例缓冲准备（`ra-render` 无头基准）保持微秒级且单帧 Draw Call 设计值稳定在常数级。该指标不等于 Web 默认软件帧缓冲路径的帧耗时。
+   - Web 默认呈现路径（`ra_render_rgba` 自适应 RGBA8 帧缓冲）在约 `1,260` 个可见精灵的典型遭遇战场景下保持中位数约 `2 ms`、P95 约 `4 ms`，不得退化。
    - 全世界状态 Blake3 校验与 POD 快照克隆耗时满足帧同步/热重载预算。
 
 ## L2.5：本地四版本真资产与战役回归（仅本机）
@@ -110,9 +116,9 @@ cargo test --workspace --locked
 
 涉及页面加载器、四版本切换、WebGPU/WebGL2 渲染、WebAudio、热重载或交互体验时：
 
-1. 启动本地回环静态与开发服务，使用 `ego-browser` 打开本地首页，记录浏览器版本、渲染后端（WebGPU 或 WebGL2 回退）与初始控制台状态（要求零未捕获异常）。
+1. 启动本地回环静态与开发服务（`python3 tools/server.py`，默认端口 `18770`；被占用时用 `python3 tools/server.py <port>` 指定其他端口），使用 `ego-browser` 打开 `http://127.0.0.1:18770/`，记录浏览器版本、呈现后端（WebGL2 或 Canvas2D 回退）与初始控制台状态（要求零未捕获异常）。
 2. 通过左侧栏一键切版及 URL 参数依次验证 **`?edition=ra2`（红警原版）→ `?edition=roc`（共和国之辉）→ `?edition=yr`（尤里的复仇）→ `?edition=mo`（心灵终结）**，确认共享 CAS 资产零重复下载、增量挂载秒级切换至目标版本主界面，并核对配套侧边栏的阵营科技树/单位图鉴速查、快捷键预设、音频混音控制与碰撞/寻路/触发器调试开关工作正常。
-3. 验证战役开局过场/字幕/EVA 语音、框选与微操响应、帧边界修改 Lua 脚本热重载不掉线、以及通过 `pack.json` 动态挂载远程 Mod 单位包。
+3. 验证战役开局过场/字幕/EVA 语音、框选与微操响应、默认 WASD 镜头预设的按住连续推屏与 `X`/`F`/`Q`/`Esc`、建筑绿/红网格放置预览（左键落子、右键/`Esc` 取消）、建筑点选后的集结点/维修/变卖、帧边界修改 Lua 脚本热重载不掉线，以及通过 `pack.json` 动态挂载远程 Mod 单位包。同时核对窗口缩放后鼠标点击位置与画面像素对齐（无黑边偏移）。挂载本地真实资产时确认加载的是真实地图，零资源时确认回退到 `96×96` 合成战场。
 4. 涉及桌面端改动时同步在 64 位原生客户端（macOS Metal 本机、Windows DX12/Vulkan 远程游戏电脑）核对窗口缩放、高刷渲染插值（120/240Hz）与音频设备切换。
 5. 关闭本地服务，仅在 PR 中记录脱敏后的验证结论与必要指标，不上传版权截图原始包或本机敏感路径。
 
@@ -138,16 +144,16 @@ cargo test --workspace --locked
 
 | 输入项 | 默认值 | 作用 | 预估耗时（冷缓存 / 热缓存） |
 | --- | --- | --- | --- |
-| 必跑基线 | 始终开启 | `.gitignore` 安全探针、禁止入库扩展名扫描、工作流仅手动触发检查、Markdown 相对链接校验；存在 `Cargo.toml` 时自动追加 Rust 工作区测试 | 治理阶段约 `15 秒`；引入 Cargo 后约 `80 秒 / 45 秒` |
-| `lint` | `true` | 存在 `Cargo.toml` 时运行 `cargo fmt --check` 与 `cargo clippy -D warnings` | 增加 `10–30 秒` |
-| `desktop` | `true` | 存在 `Cargo.toml` 且开启时，在独立 Ubuntu 作业安装 `libasound2-dev` 并检查测试桌面端 crate | 约 `90 秒 / 45 秒` |
-| `build_wasm` | `false` | 存在 `Cargo.toml` 且开启时，运行 `wasm32-unknown-unknown` 目标 clippy 与 Wasm 产物构建契约校验 | 约 `100 秒 / 50 秒` |
+| 必跑基线 | 始终开启 | `.gitignore` 安全探针、禁止入库扩展名扫描、工作流仅手动触发检查、Markdown 相对链接校验、`tools/` 语法编译与 `cargo test --workspace --locked` | 约 `45–80 秒`（热缓存 / 冷缓存） |
+| `lint` | `true` | 运行 `cargo fmt --check` 与原生、`wasm32` clippy `-D warnings` | 增加 `10–30 秒` |
+| `desktop` | `true` | 在独立 Ubuntu 作业安装 `libasound2-dev` 并检查测试启用 `gui` feature 的桌面端 crate | 约 `90 秒 / 45 秒` |
+| `build_wasm` | `false` | 运行 `tools/build_engine.py --release --qa --desktop-check` 编译 Wasm（生产与 QA）并校验产物契约 | 约 `100 秒 / 50 秒` |
 | `os_matrix` | `false` | 将快速检查扩展至 `ubuntu-24.04`、`macos-15`、`windows-2025` 三平台并行执行，仅在涉及平台差异或工具链升级时开启 | macOS 约 `110 秒`、Windows 约 `170 秒`（并行） |
 
 常用手动触发命令：
 
 ```bash
-# 默认：治理检查 +（若存在 Cargo.toml）lint、快速测试与桌面端检查
+# 默认：治理检查 + lint、快速测试与桌面端检查
 gh workflow run ci.yml --ref main
 
 # 改动 Wasm ABI、渲染或跨端构建脚本时追加 Wasm 作业

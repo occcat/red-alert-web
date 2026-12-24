@@ -13,8 +13,8 @@ use ra_core::{
     blake3_256, normalize_vfs_key, to_hex_lower, world_to_screen_px, CellCoord, EditionId,
     GenerationalId, MemoryVfs, MissionOutcome, SimWorldBridge,
 };
-use ra_formats::{PcxImage, ShpFile};
-use ra_ini::{ArtRegistry, CodexCatalog, RulesRegistry, TechnoCategory};
+use ra_formats::{ParsedMap, PcxImage, ShpFile};
+use ra_ini::{ArtRegistry, CodexCatalog, MissionIr, RulesRegistry, TechnoCategory};
 use ra_lua::{
     CampaignTranspiler, HotReloadManager, HotReloadReport, LuaSandbox, PiccoloLuaPreflight,
     TriggerBucketScheduler,
@@ -26,7 +26,8 @@ use ra_net::{
 use ra_path::{BridgeKind, PassabilityGrid, TerrainKind};
 use ra_render::SpriteInstance;
 use ra_sim::{
-    CrateEffectKind, ProductionQueueKind, SimCommand, SimEvent, SimWorld, UNIT_FLAG_BUILDING,
+    can_place_building_at, CrateEffectKind, ProductionQueueKind, SimCommand, SimEvent, SimWorld,
+    UNIT_FLAG_BUILDING,
 };
 use serde::{Deserialize, Serialize};
 
@@ -37,10 +38,18 @@ use crate::editions::{
     SFX_EVA_SW_READY, SFX_EVA_UNIT_READY, SFX_EVA_VICTORY, SFX_EXPLOSION, SFX_SUPERWEAPON,
     SFX_UI_CLICK, SFX_UNIT_MOVE, SFX_UNIT_SELECT,
 };
-use crate::visuals::{radar_px_to_cell, screen_to_world_lepton, TacticalVisuals};
+use crate::visuals::{
+    building_top_cell_anchor_px, radar_px_to_cell, screen_to_world_lepton, PlacementPreview,
+    TacticalVisuals,
+};
 
-const DEFAULT_MAP_W: u16 = 64;
-const DEFAULT_MAP_H: u16 = 64;
+const DEFAULT_MAP_W: u16 = 96;
+const DEFAULT_MAP_H: u16 = 96;
+const PAN_LEFT: u8 = 1 << 0;
+const PAN_RIGHT: u8 = 1 << 1;
+const PAN_UP: u8 = 1 << 2;
+const PAN_DOWN: u8 = 1 << 3;
+const BUILD_RADIUS_CELLS: u32 = 12;
 const RA2PACK1_MAGIC: &[u8; 8] = b"RA2PACK1";
 const RA2PACK1_MAX_ENTRIES: usize = 65_536;
 const MAX_ZSTD_UNPACK_BYTES: u64 = 64 * 1024 * 1024;
@@ -149,6 +158,12 @@ pub struct AppStateSnapshot {
     pub enemy_count: usize,
     pub selected_count: usize,
     pub selected_types: Vec<String>,
+    pub selected_building_count: usize,
+    pub can_sell_or_repair: bool,
+    pub placement_active: bool,
+    pub placement_queue: i32,
+    pub placement_building_id: String,
+    pub attack_move_armed: bool,
     pub mission_name: String,
     pub mission_subtitle: String,
     pub mission_outcome: String,
@@ -208,12 +223,20 @@ pub struct GameApp {
     enemy_house: u8,
     active_faction_idx: u32,
     active_mission: Option<CampaignMissionInfo>,
+    active_map_name: Option<String>,
+    player_base_center: CellCoord,
+    enemy_base_center: CellCoord,
     selected_units: Vec<GenerationalId>,
     control_groups: [Vec<GenerationalId>; 10],
     pending_commands: Vec<SimCommand>,
     marquee_start: Option<[i32; 2]>,
     marquee_cur: Option<[i32; 2]>,
+    hover_px: Option<[i32; 2]>,
     middle_drag_last: Option<[i32; 2]>,
+    pending_placement: Option<ProductionQueueKind>,
+    held_pan_mask: u8,
+    panned_in_render_since_tick: bool,
+    last_combat_alert_tick: u32,
     attack_move_armed: bool,
 
     pub paused: bool,
@@ -283,12 +306,20 @@ impl GameApp {
             enemy_house: 1,
             active_faction_idx: 0,
             active_mission: None,
+            active_map_name: None,
+            player_base_center: CellCoord::new(22, 22),
+            enemy_base_center: CellCoord::new(72, 72),
             selected_units: Vec::new(),
             control_groups: core::array::from_fn(|_| Vec::new()),
             pending_commands: Vec::new(),
             marquee_start: None,
             marquee_cur: None,
+            hover_px: None,
             middle_drag_last: None,
+            pending_placement: None,
+            held_pan_mask: 0,
+            panned_in_render_since_tick: false,
+            last_combat_alert_tick: 0,
             attack_move_armed: false,
             paused: false,
             debug_overlay: false,
@@ -316,6 +347,14 @@ impl GameApp {
         };
         app.start_skirmish(0, 0);
         app
+    }
+
+    /// Resizes the active viewport & software framebuffer (`320..=1600` × `200..=1080`,
+    /// even-aligned) without resetting the live match.
+    pub fn resize_viewport(&mut self, width: u32, height: u32) {
+        let _ = self.visuals.resize_viewport(width, height);
+        self.sync_audio_listener();
+        self.state_dirty = true;
     }
 
     /// Hot-switches between `ra2` / `roc` / `yr` / `mo` immediately while keeping mounted VFS overlays.
@@ -435,11 +474,14 @@ impl GameApp {
             .map_err(|e| e.to_string())?;
         let _ = self.vfs_reload_assets();
 
-        // On fresh tick-0 Skirmish boot, rebuild the base layout when real rules/art arrive so
-        // authentic Westwood building foundations (`4x4`, `5x3`, `4x3`) and faction rosters apply.
+        // On fresh tick-0 Skirmish boot, rebuild the base layout when real rules/art or real
+        // VFS skirmish maps arrive so authentic foundations, rosters, and maps apply immediately.
+        let has_map_in_bundle = self.vfs.list_paths().iter().any(|p| is_vfs_map_path(p));
         if self.world.tick == 0
             && self.mode == AppMode::Skirmish
-            && (self.rules_hash != prev_rules_hash || (prev_art_empty && !self.art.is_empty()))
+            && (self.rules_hash != prev_rules_hash
+                || (prev_art_empty && !self.art.is_empty())
+                || has_map_in_bundle)
         {
             self.start_skirmish(self.active_faction_idx, 0);
         }
@@ -644,6 +686,9 @@ impl GameApp {
     }
 
     /// Starts a playable Skirmish match (`遭遇战`) against `AiSkirmishDirector` on `edition`.
+    ///
+    /// Automatically loads real `.mpr`/`.mmx`/`.yrm`/multiplayer `.map` files mounted in VFS when
+    /// available, falling back to a spacious `96×96` dual-bridge + resource-island tactical map.
     pub fn start_skirmish(&mut self, faction_idx: u32, map_idx: u32) {
         let info = edition_info(self.edition);
         let p_idx = (faction_idx as usize) % info.factions.len().max(1);
@@ -660,8 +705,45 @@ impl GameApp {
         let p_country = resolve_country_for_rules(self.edition, &self.rules, req_p_country);
         let e_country = resolve_country_for_rules(self.edition, &self.rules, req_e_country);
 
-        let grid = build_skirmish_terrain_grid(self.edition, map_idx);
+        let vfs_map = self.scan_vfs_map(false, map_idx);
+        let (grid, map_w, map_h, theater, map_title, ore_cells, preplaced_ir, p_spawn, e_spawn) =
+            if let Some(loaded) = vfs_map {
+                let gw = loaded.grid.width();
+                let gh = loaded.grid.height();
+                (
+                    loaded.grid,
+                    gw,
+                    gh,
+                    loaded.parsed.theater,
+                    Some(loaded.parsed.name),
+                    Some(loaded.ore_cells),
+                    Some(loaded.ir),
+                    loaded.player_spawn,
+                    loaded.enemy_spawn,
+                )
+            } else {
+                let g = build_skirmish_terrain_grid(self.edition, map_idx);
+                (
+                    g,
+                    DEFAULT_MAP_W,
+                    DEFAULT_MAP_H,
+                    String::from("TEMPERATE"),
+                    None,
+                    None,
+                    None,
+                    CellCoord::new(22, 22),
+                    CellCoord::new(72, 72),
+                )
+            };
+
         self.map_hash = compute_map_hash(self.edition, map_idx, &grid);
+        if self.visuals.map_w != map_w
+            || self.visuals.map_h != map_h
+            || !self.visuals.theater.eq_ignore_ascii_case(&theater)
+        {
+            self.visuals
+                .set_theater(&theater, self.edition, map_w, map_h, &self.vfs);
+        }
 
         let seed = 0x5241_3200u32 ^ ((self.edition as u32) << 16) ^ (faction_idx << 8) ^ map_idx;
         let mut world = SimWorld::with_grid(
@@ -670,7 +752,6 @@ impl GameApp {
             Arc::new(grid),
             seed,
         );
-        seed_ore_and_gems(&mut world);
 
         let h0 = world.add_house(&p_country, 15_000, false);
         let h1 = world.add_house(&e_country, 12_000, true);
@@ -678,70 +759,120 @@ impl GameApp {
         self.enemy_house = h1;
         self.active_faction_idx = p_idx as u32;
         self.active_mission = None;
+        self.active_map_name = map_title.clone();
         self.mode = AppMode::Skirmish;
         self.screen = AppScreen::Battle;
         self.paused = false;
 
-        // Place authentic, generously spaced faction bases inside the 64x64 playable interior
-        // (`(16..=29, 18..=26)` NW base & `(37..=49, 37..=49)` SE base) using real Westwood
-        // building foundations (`4x4` CY, `5x3` War Factory, `4x3` Refinery, `3x2`/`2x2` Power/Barracks/Radar).
         let p_roster =
             faction_skirmish_roster(self.edition, &p_country, &self.rules, player_fac.as_ref());
-        let p_slots: &[(&str, CellCoord)] = &[
-            (&p_roster.cy, CellCoord::new(21, 18)),
-            (&p_roster.power, CellCoord::new(17, 18)),
-            (&p_roster.power, CellCoord::new(17, 21)),
-            (&p_roster.barracks, CellCoord::new(26, 18)),
-            (&p_roster.refinery, CellCoord::new(20, 24)),
-            (&p_roster.war_factory, CellCoord::new(25, 22)),
-            (&p_roster.radar, CellCoord::new(16, 25)),
-        ];
-        for &(b_id, origin) in p_slots {
-            if !b_id.is_empty() {
-                let (fw, fh) = building_foundation_for(&self.art, &self.rules, b_id);
-                let _ = world.place_building_direct(b_id, h0, origin, fw, fh);
-            }
-        }
-        if let Some(ref yard) = p_roster.naval_yard {
-            let (fw, fh) = building_foundation_for(&self.art, &self.rules, yard);
-            let _ = world.place_building_direct(yard, h0, CellCoord::new(14, 30), fw, fh);
-        }
-
-        // Spawn player vanguard units on open grass south of the War Factory and select them.
-        let mut initial_sel = Vec::new();
-        for (k, u_type) in p_roster.vanguard.iter().enumerate() {
-            let c = CellCoord::new(25 + (k as i16 % 3) * 2, 26 + (k as i16 / 3) * 2);
-            let id = world.spawn_unit(u_type, h0, c.to_lepton_center(0));
-            if id.is_valid() {
-                initial_sel.push(id);
-            }
-        }
-
-        // Spawn enemy base + vanguard cleanly across the central river/bridges (SE interior).
         let e_roster =
             faction_skirmish_roster(self.edition, &e_country, &self.rules, enemy_fac.as_ref());
-        let e_slots: &[(&str, CellCoord)] = &[
-            (&e_roster.cy, CellCoord::new(42, 42)),
-            (&e_roster.power, CellCoord::new(38, 42)),
-            (&e_roster.power, CellCoord::new(38, 45)),
-            (&e_roster.barracks, CellCoord::new(47, 42)),
-            (&e_roster.refinery, CellCoord::new(42, 47)),
-            (&e_roster.war_factory, CellCoord::new(42, 37)),
-        ];
-        for &(b_id, origin) in e_slots {
-            if !b_id.is_empty() {
-                let (fw, fh) = building_foundation_for(&self.art, &self.rules, b_id);
-                let _ = world.place_building_direct(b_id, h1, origin, fw, fh);
-            }
-        }
-        for (k, u_type) in e_roster.vanguard.iter().enumerate() {
-            let c = CellCoord::new(35 + (k as i16 % 3) * 2, 36 + (k as i16 / 3) * 2);
-            let _ = world.spawn_unit(u_type, h1, c.to_lepton_center(0));
-        }
 
-        // Spawn two bonus goodie crates along the contested central bridge corridor.
-        let _ = world.spawn_crate(CellCoord::new(29, 29), CrateEffectKind::Money(2000));
-        let _ = world.spawn_crate(CellCoord::new(33, 35), CrateEffectKind::Veteran);
+        if let Some(ref cells) = ore_cells {
+            for &(cell, amt, is_gem) in cells {
+                world.ore.set_ore(cell, amt, is_gem);
+            }
+            if cells.is_empty() {
+                seed_ore_near_spawn(&mut world, p_spawn, false);
+                seed_ore_near_spawn(&mut world, e_spawn, false);
+            }
+            if let Some(ref ir) = preplaced_ir {
+                let h_neutral = if ir.structures.is_empty() && ir.units.is_empty() {
+                    None
+                } else {
+                    let hn = world.add_house("Neutral", 0, false);
+                    world.set_allied(h0, hn, true);
+                    world.set_allied(h1, hn, true);
+                    Some(hn)
+                };
+                spawn_map_preplaced_objects(
+                    &mut world,
+                    ir,
+                    &self.art,
+                    &self.rules,
+                    h0,
+                    h1,
+                    h_neutral,
+                    &ir.basic.player_house,
+                );
+            }
+            if world.house_unit_count(h0) == 0 {
+                spawn_skirmish_base_near_waypoint(
+                    &mut world,
+                    &self.art,
+                    &self.rules,
+                    h0,
+                    p_spawn,
+                    &p_roster,
+                    false,
+                );
+            }
+            if world.house_unit_count(h1) == 0 {
+                spawn_skirmish_base_near_waypoint(
+                    &mut world,
+                    &self.art,
+                    &self.rules,
+                    h1,
+                    e_spawn,
+                    &e_roster,
+                    false,
+                );
+            }
+        } else {
+            seed_ore_and_gems_96(&mut world);
+
+            // Spacious 96x96 NW player base (`(15..=30, 18..=27)`) using authentic foundations.
+            let p_slots: &[(&str, CellCoord)] = &[
+                (&p_roster.cy, CellCoord::new(20, 18)),
+                (&p_roster.power, CellCoord::new(16, 18)),
+                (&p_roster.power, CellCoord::new(16, 21)),
+                (&p_roster.barracks, CellCoord::new(25, 18)),
+                (&p_roster.refinery, CellCoord::new(19, 24)),
+                (&p_roster.war_factory, CellCoord::new(25, 22)),
+                (&p_roster.radar, CellCoord::new(15, 25)),
+            ];
+            for &(b_id, origin) in p_slots {
+                if !b_id.is_empty() {
+                    let (fw, fh) = building_foundation_for(&self.art, &self.rules, b_id);
+                    let _ = world.place_building_direct(b_id, h0, origin, fw, fh);
+                }
+            }
+            if let Some(ref yard) = p_roster.naval_yard {
+                let (fw, fh) = building_foundation_for(&self.art, &self.rules, yard);
+                let _ = world.place_building_direct(yard, h0, CellCoord::new(16, 38), fw, fh);
+            }
+
+            // Player vanguard on open grass south-east of War Factory (well clear of enemy range).
+            for (k, u_type) in p_roster.vanguard.iter().enumerate() {
+                let c = CellCoord::new(25 + (k as i16 % 3) * 2, 27 + (k as i16 / 3) * 2);
+                let _ = world.spawn_unit(u_type, h0, c.to_lepton_center(0));
+            }
+
+            // Spacious 96x96 SE enemy base (`(66..=79, 65..=78)`), ~70 cells across wide river & bridges.
+            let e_slots: &[(&str, CellCoord)] = &[
+                (&e_roster.cy, CellCoord::new(70, 70)),
+                (&e_roster.power, CellCoord::new(66, 70)),
+                (&e_roster.power, CellCoord::new(66, 73)),
+                (&e_roster.barracks, CellCoord::new(75, 70)),
+                (&e_roster.refinery, CellCoord::new(70, 75)),
+                (&e_roster.war_factory, CellCoord::new(70, 65)),
+            ];
+            for &(b_id, origin) in e_slots {
+                if !b_id.is_empty() {
+                    let (fw, fh) = building_foundation_for(&self.art, &self.rules, b_id);
+                    let _ = world.place_building_direct(b_id, h1, origin, fw, fh);
+                }
+            }
+            for (k, u_type) in e_roster.vanguard.iter().enumerate() {
+                let c = CellCoord::new(62 + (k as i16 % 3) * 2, 60 + (k as i16 / 3) * 2);
+                let _ = world.spawn_unit(u_type, h1, c.to_lepton_center(0));
+            }
+
+            // Contested goodie crates on the middle resource island between the highway bridges.
+            let _ = world.spawn_crate(CellCoord::new(44, 46), CrateEffectKind::Money(2000));
+            let _ = world.spawn_crate(CellCoord::new(51, 49), CrateEffectKind::Veteran);
+        }
 
         // Grant edition-signature superweapons to the player house so the SW bar is live.
         grant_edition_superweapons(&mut world, h0, self.edition);
@@ -756,13 +887,22 @@ impl GameApp {
         // Sync existing Lua Mod definitions into the fresh SimWorld.
         self.sandbox.registry().sync_defs_to_world(&mut world);
 
+        self.player_base_center = first_house_anchor(&world, h0).unwrap_or(p_spawn);
+        self.enemy_base_center = first_house_anchor(&world, h1).unwrap_or(e_spawn);
+
         self.world = world;
         self.scheduler = TriggerBucketScheduler::new();
-        self.selected_units = initial_sel;
+        self.selected_units.clear();
         self.pending_commands.clear();
+        self.pending_placement = None;
+        self.attack_move_armed = false;
+        self.marquee_start = None;
+        self.marquee_cur = None;
+        self.held_pan_mask = 0;
+        self.last_combat_alert_tick = 0;
         self.lockstep = None;
 
-        // Configure house colors & center camera inside playable 64x64 interior (zero black void).
+        // Configure house colors & center camera on player base interior.
         let p_color = player_fac.as_ref().map_or(3, |f| f.color_slot);
         let e_color = enemy_fac.as_ref().map_or(2, |f| f.color_slot);
         self.visuals.configure_house_color(h0, p_color);
@@ -771,27 +911,205 @@ impl GameApp {
         self.visuals.invalidate_radar();
         self.visuals
             .camera
-            .center_on_world(CellCoord::new(23, 23).to_lepton_center(0));
+            .center_on_world(self.player_base_center.to_lepton_center(0));
         self.visuals.camera.snap_to_target();
         self.sync_audio_listener();
 
         self.queue_eva_cue(SFX_EVA_ONLINE, EvaPriority::Normal, "EVA_ONLINE");
-        self.set_subtitle(
-            "TXT_MISSION_START",
-            format!(
-                "{} 遭遇战已就绪：左键框选部队，右键移动/进攻，右侧面板建造与发射超武。",
+        let start_desc = match map_title {
+            Some(ref name) => format!(
+                "{} 遭遇战 [{name}] 已加载：WASD/方向键推屏，左键点选/框选，右键移动进攻。",
                 self.edition.display_name()
             ),
-            180,
-        );
+            None => format!(
+                "{} 遭遇战已就绪：WASD/方向键推屏，左键框选部队，右键移动/进攻，右侧面板建造与发射超武。",
+                self.edition.display_name()
+            ),
+        };
+        self.set_subtitle("TXT_MISSION_START", start_desc, 180);
         self.state_dirty = true;
         self.hash_dirty = true;
         self.build_items_dirty = true;
     }
 
-    /// Starts a Campaign Mission (`闯关`) by transpiling its `MissionIr` into Lua 5.4 chunks
-    /// and attaching `TriggerBucketScheduler` to `SimWorld`.
+    /// Starts a Campaign Mission (`闯关`) by loading a real VFS `.map` mission when mounted
+    /// (falling back to the built-in 96×96 campaign `MissionIr`), transpiling its triggers into
+    /// Lua 5.4 chunks, and attaching `TriggerBucketScheduler` to `SimWorld`.
     pub fn start_campaign(&mut self, mission_idx: u32) {
+        if let Some(loaded) = self.scan_vfs_map(true, mission_idx) {
+            let gw = loaded.grid.width();
+            let gh = loaded.grid.height();
+            let theater = loaded.parsed.theater.clone();
+            let map_name = loaded.parsed.name.clone();
+            let mission_id = format!(
+                "vfs_{}_{}",
+                self.edition.slug(),
+                loaded
+                    .vfs_path
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .collect::<String>()
+            );
+
+            self.visuals
+                .set_theater(&theater, self.edition, gw, gh, &self.vfs);
+            self.map_hash = compute_map_hash(self.edition, mission_idx + 100, &loaded.grid);
+
+            let info = edition_info(self.edition);
+            let p_country =
+                resolve_country_for_rules(self.edition, &self.rules, &loaded.ir.basic.player_house);
+            let e_req = find_enemy_house_in_mission(&loaded.ir, &loaded.ir.basic.player_house)
+                .unwrap_or_else(|| {
+                    info.factions
+                        .get(1)
+                        .map_or("Russians", |f| f.country_id.as_str())
+                        .to_owned()
+                });
+            let e_country = resolve_country_for_rules(self.edition, &self.rules, &e_req);
+
+            let seed =
+                0x4341_4D50u32 ^ ((self.edition as u32) << 16) ^ mission_idx.saturating_add(1);
+            let mut world = SimWorld::with_grid(
+                self.edition,
+                Arc::new(self.rules.clone()),
+                Arc::new(loaded.grid),
+                seed,
+            );
+            for &(cell, amt, is_gem) in &loaded.ore_cells {
+                world.ore.set_ore(cell, amt, is_gem);
+            }
+
+            let h0 = world.add_house(&p_country, 12_000, false);
+            let h1 = world.add_house(&e_country, 12_000, true);
+            let h_neutral = world.add_house("Neutral", 0, false);
+            world.set_allied(h0, h_neutral, true);
+            world.set_allied(h1, h_neutral, true);
+
+            self.player_house = h0;
+            self.enemy_house = h1;
+            self.active_faction_idx = 0;
+            self.mode = AppMode::Campaign;
+            self.screen = AppScreen::Battle;
+            self.paused = false;
+
+            spawn_map_preplaced_objects(
+                &mut world,
+                &loaded.ir,
+                &self.art,
+                &self.rules,
+                h0,
+                h1,
+                Some(h_neutral),
+                &loaded.ir.basic.player_house,
+            );
+
+            // Guarantee playable forces if the `.map` omitted preplaced player/enemy units.
+            if world.house_unit_count(h0) == 0 {
+                let p_roster = faction_skirmish_roster(
+                    self.edition,
+                    &p_country,
+                    &self.rules,
+                    info.factions.first(),
+                );
+                spawn_skirmish_base_near_waypoint(
+                    &mut world,
+                    &self.art,
+                    &self.rules,
+                    h0,
+                    loaded.player_spawn,
+                    &p_roster,
+                    true,
+                );
+            }
+            if world.house_unit_count(h1) == 0 {
+                let e_roster = faction_skirmish_roster(
+                    self.edition,
+                    &e_country,
+                    &self.rules,
+                    info.factions.get(1),
+                );
+                spawn_skirmish_base_near_waypoint(
+                    &mut world,
+                    &self.art,
+                    &self.rules,
+                    h1,
+                    loaded.enemy_spawn,
+                    &e_roster,
+                    true,
+                );
+            }
+
+            grant_edition_superweapons(&mut world, h0, self.edition);
+            if self.shroud_revealed {
+                if let Some(house) = world.house_mut(h0) {
+                    house.shroud_explored.reveal_all();
+                    house.fog_visible.reveal_all();
+                }
+            }
+            self.sandbox.registry().sync_defs_to_world(&mut world);
+
+            let ir_arc = Arc::new(loaded.ir);
+            world.mission = Some(Arc::clone(&ir_arc));
+
+            self.player_base_center = first_house_anchor(&world, h0).unwrap_or(loaded.player_spawn);
+            self.enemy_base_center = first_house_anchor(&world, h1).unwrap_or(loaded.enemy_spawn);
+            self.world = world;
+            self.scheduler = TriggerBucketScheduler::new();
+            self.selected_units.clear();
+            self.pending_commands.clear();
+            self.pending_placement = None;
+            self.attack_move_armed = false;
+            self.marquee_start = None;
+            self.marquee_cur = None;
+            self.held_pan_mask = 0;
+            self.last_combat_alert_tick = 0;
+            self.lockstep = None;
+
+            let transpiled = CampaignTranspiler::transpile(&mission_id, &ir_arc);
+            if self
+                .sandbox
+                .load_mission_chunks(&mission_id, &transpiled.chunks)
+                .is_ok()
+            {
+                let _ = self
+                    .scheduler
+                    .attach_mission(&self.sandbox, &mission_id, &mut self.world);
+            }
+
+            let mission_info = CampaignMissionInfo {
+                index: mission_idx,
+                id: mission_id,
+                title: map_name.clone(),
+                subtitle: format!("已加载真实地图 {} ({gw}×{gh}, {theater})", loaded.vfs_path),
+                player_country: p_country,
+                enemy_country: e_country,
+                theater,
+            };
+            self.active_mission = Some(mission_info.clone());
+            self.active_map_name = Some(map_name);
+
+            let p_color = info.factions.first().map_or(3, |f| f.color_slot);
+            let e_color = info.factions.get(1).map_or(2, |f| f.color_slot);
+            self.visuals.configure_house_color(h0, p_color);
+            self.visuals.configure_house_color(h1, e_color);
+            self.visuals.configure_house_color(h_neutral, 0);
+            self.visuals.terrain_chunks.mark_all_dirty();
+            self.visuals.invalidate_radar();
+            self.visuals
+                .camera
+                .center_on_world(self.player_base_center.to_lepton_center(0));
+            self.visuals.camera.snap_to_target();
+            self.sync_audio_listener();
+
+            self.queue_eva_cue(SFX_EVA_ONLINE, EvaPriority::Normal, "EVA_ONLINE");
+            self.push_eva_log(format!("真实战役地图启动：{}", mission_info.title));
+            self.set_subtitle(&mission_info.id, mission_info.subtitle.clone(), 240);
+            self.state_dirty = true;
+            self.hash_dirty = true;
+            self.build_items_dirty = true;
+            return;
+        }
+
         let (mission_info, ir) = build_builtin_campaign_ir(self.edition, mission_idx);
         self.visuals.set_theater(
             &mission_info.theater,
@@ -848,11 +1166,18 @@ impl GameApp {
             }
             // Pointer Down
             1 => {
+                self.hover_px = Some([x, y]);
                 if button == 0 {
-                    if self.attack_move_armed && !self.selected_units.is_empty() {
+                    if let Some(queue) = self.pending_placement {
+                        self.try_place_pending_building_at_px(queue, x, y);
+                        self.state_dirty = true;
+                        return;
+                    }
+                    if self.attack_move_armed && self.has_selected_friendly_mobile_units() {
                         let dest = screen_to_world_lepton(&self.visuals.camera, x, y);
+                        let mobile = self.selected_friendly_mobile_units();
                         self.pending_commands.push(SimCommand::AttackMove {
-                            units: self.selected_units.clone(),
+                            units: mobile,
                             dest,
                         });
                         self.attack_move_armed = false;
@@ -864,13 +1189,29 @@ impl GameApp {
                 } else if button == 1 {
                     self.middle_drag_last = Some([x, y]);
                 } else if button == 2 {
-                    self.issue_right_click_order(x, y, shift);
+                    if self.pending_placement.is_some() {
+                        self.pending_placement = None;
+                        let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
+                        self.set_subtitle(
+                            "TXT_PLACE_CANCEL",
+                            String::from("已取消建筑选址模式。"),
+                            90,
+                        );
+                    } else if self.attack_move_armed {
+                        self.attack_move_armed = false;
+                        let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
+                    } else {
+                        self.issue_right_click_order(x, y, shift);
+                    }
                 }
+                self.state_dirty = true;
             }
-            // Pointer Move
+            // Pointer Move (also tracks hover cursor even when `button == 0`)
             0 => {
+                self.hover_px = Some([x, y]);
                 if self.marquee_start.is_some() {
                     self.marquee_cur = Some([x, y]);
+                    self.state_dirty = true;
                 }
                 if let Some(prev) = self.middle_drag_last {
                     let dx = prev[0] - x;
@@ -879,10 +1220,12 @@ impl GameApp {
                     self.visuals.camera.snap_to_target();
                     self.middle_drag_last = Some([x, y]);
                     self.sync_audio_listener();
+                    self.state_dirty = true;
                 }
             }
             // Pointer Up
             2 => {
+                self.hover_px = Some([x, y]);
                 if button == 0 {
                     if let Some(start) = self.marquee_start.take() {
                         let end = self.marquee_cur.take().unwrap_or([x, y]);
@@ -891,58 +1234,111 @@ impl GameApp {
                 } else if button == 1 {
                     self.middle_drag_last = None;
                 }
+                self.state_dirty = true;
             }
             // Wheel -> vertical camera nudge
             3 => {
                 self.visuals.camera.pan_delta_px(0, y.clamp(-120, 120));
                 self.visuals.camera.snap_to_target();
                 self.sync_audio_listener();
+                self.state_dirty = true;
             }
             _ => {}
         }
-        self.state_dirty = true;
     }
 
-    /// Handles keyboard input (`code` = ASCII/VK keycode, `pressed`, `mods`: 1=Shift, 2=Ctrl).
+    /// Handles keyboard input (`code` = ASCII/VK keycode, `pressed`, `mods`: 1=Shift, 2=Ctrl, 4=Alt).
+    ///
+    /// Maintains a held-key camera pan mask (`W/A/S/D` & Arrow keys) without ever hijacking
+    /// `W`/`A`/`S`/`D` for unit commands unless modified (`Alt+A`), alongside dedicated
+    /// non-conflicting command keys (`Q`=Attack-Move, `X`=Stop, `F`=Deploy, `Esc`=Cancel).
     pub fn handle_key(&mut self, code: u32, pressed: bool, mods: u32) {
+        // Explicit blur / release-all signal (`code == 0, pressed == false`).
+        if code == 0 && !pressed {
+            self.held_pan_mask = 0;
+            return;
+        }
+
+        // Camera pan keys (Arrows + WASD) handle BOTH `pressed == true` and `pressed == false`.
+        let pan_bit = match code {
+            37 => Some(PAN_LEFT),
+            38 | 87 => Some(PAN_UP),
+            39 | 68 => Some(PAN_RIGHT),
+            40 | 83 => Some(PAN_DOWN),
+            65 => {
+                if (mods & 4) != 0 {
+                    if pressed && self.has_selected_friendly_mobile_units() {
+                        self.attack_move_armed = true;
+                        self.pending_placement = None;
+                        self.state_dirty = true;
+                    } else if !pressed {
+                        self.held_pan_mask &= !PAN_LEFT;
+                    }
+                    return;
+                }
+                Some(PAN_LEFT)
+            }
+            _ => None,
+        };
+        if let Some(bit) = pan_bit {
+            if pressed {
+                let was_held = (self.held_pan_mask & bit) != 0;
+                self.held_pan_mask |= bit;
+                if !was_held {
+                    let nudge = if (mods & 1) != 0 { 40 } else { 24 };
+                    let (dx, dy) = match bit {
+                        PAN_LEFT => (-nudge, 0),
+                        PAN_RIGHT => (nudge, 0),
+                        PAN_UP => (0, -nudge),
+                        PAN_DOWN => (0, nudge),
+                        _ => (0, 0),
+                    };
+                    self.visuals.camera.pan_delta_px(dx, dy);
+                    self.visuals.camera.snap_to_target();
+                    self.sync_audio_listener();
+                    self.state_dirty = true;
+                }
+            } else {
+                self.held_pan_mask &= !bit;
+            }
+            return;
+        }
+
         if !pressed {
             return;
         }
         let ctrl = (mods & 2) != 0;
-        let pan_step = 48;
         match code {
-            // Arrow keys & WASD camera pan
-            37 | 65 => {
-                if code == 65 && !self.selected_units.is_empty() && (mods & 4) != 0 {
-                    self.attack_move_armed = true;
+            // Escape (27) -> cancel placement / attack-move / marquee, or clear selection
+            27 => {
+                if self.pending_placement.is_some() {
+                    self.pending_placement = None;
+                    let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
+                } else if self.attack_move_armed {
+                    self.attack_move_armed = false;
+                    let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
+                } else if self.marquee_start.is_some() {
+                    self.marquee_start = None;
+                    self.marquee_cur = None;
                 } else {
-                    self.visuals.camera.pan_delta_px(-pan_step, 0);
-                    self.visuals.camera.snap_to_target();
-                    self.sync_audio_listener();
+                    self.selected_units.clear();
                 }
             }
-            38 | 87 => {
-                self.visuals.camera.pan_delta_px(0, -pan_step);
-                self.visuals.camera.snap_to_target();
-                self.sync_audio_listener();
-            }
-            39 | 68 => {
-                if code == 68 && !self.selected_units.is_empty() {
-                    self.deploy_selected_units();
-                } else {
-                    self.visuals.camera.pan_delta_px(pan_step, 0);
-                    self.visuals.camera.snap_to_target();
-                    self.sync_audio_listener();
+            // 'Q' (81) -> Arm Attack-Move
+            81 => {
+                if self.has_selected_friendly_mobile_units() {
+                    self.attack_move_armed = !self.attack_move_armed;
+                    self.pending_placement = None;
+                    let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
                 }
             }
-            40 | 83 => {
-                if code == 83 && !self.selected_units.is_empty() {
-                    self.stop_selected_units();
-                } else {
-                    self.visuals.camera.pan_delta_px(0, pan_step);
-                    self.visuals.camera.snap_to_target();
-                    self.sync_audio_listener();
-                }
+            // 'X' (88) -> Stop selected units
+            88 => {
+                self.stop_selected_units();
+            }
+            // 'F' (70) -> Deploy selected units
+            70 => {
+                self.deploy_selected_units();
             }
             // Control groups `0..9` (ASCII 48..=57)
             48..=57 => {
@@ -1012,16 +1408,46 @@ impl GameApp {
                 }
                 0
             }
-            // 1: Place ready building near player base
+            // 1: Place ready building (`arg1 == 0`: interactive placement cursor, `arg1 == 1`: legacy auto-place)
             1 => {
                 let q = queue_kind_from_u32(arg0);
-                let origin = self.find_build_spot_near_base();
-                self.pending_commands.push(SimCommand::PlaceBuilding {
-                    house_id: self.player_house,
-                    queue: q,
-                    origin,
-                });
+                let Some(ready_id) = self.ready_building_id(q) else {
+                    self.pending_placement = None;
+                    self.state_dirty = true;
+                    return 0;
+                };
+                if arg1 == 1 {
+                    self.pending_placement = None;
+                    let (fw, fh) = building_foundation_for(&self.art, &self.rules, &ready_id);
+                    let origin = self.find_build_spot_near_base(fw, fh);
+                    self.pending_commands.push(SimCommand::PlaceBuilding {
+                        house_id: self.player_house,
+                        queue: q,
+                        origin,
+                    });
+                    let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
+                    self.state_dirty = true;
+                    return 1;
+                }
+                if self.pending_placement == Some(q) {
+                    self.pending_placement = None;
+                    let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
+                    self.state_dirty = true;
+                    return 0;
+                }
+                self.pending_placement = Some(q);
+                self.attack_move_armed = false;
+                self.marquee_start = None;
+                self.marquee_cur = None;
                 let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
+                self.set_subtitle(
+                    "TXT_PLACE_BUILDING",
+                    format!(
+                        "选址放置 {}：移动鼠标在绿格处左键落子，右键或 Esc 取消。",
+                        self.resolve_display_name(&ready_id)
+                    ),
+                    180,
+                );
                 self.state_dirty = true;
                 1
             }
@@ -1061,7 +1487,7 @@ impl GameApp {
                     let y = (arg1 / 1000) as i16;
                     CellCoord::new(x, y).to_lepton_center(0)
                 } else {
-                    CellCoord::new(39, 39).to_lepton_center(0)
+                    self.enemy_base_center.to_lepton_center(0)
                 };
                 // Allow instant demonstration if ready or instant_build practice toggle is active.
                 if self.instant_build {
@@ -1145,7 +1571,11 @@ impl GameApp {
                 6 => {
                     let mod_unit = self.sandbox.registry().units.keys().next().cloned();
                     if let Some(uid) = mod_unit {
-                        let pos = CellCoord::new(16, 15).to_lepton_center(0);
+                        let pos = CellCoord::new(
+                            self.player_base_center.x.saturating_add(2),
+                            self.player_base_center.y.saturating_add(2),
+                        )
+                        .to_lepton_center(0);
                         let id = self.world.spawn_unit(&uid, self.player_house, pos);
                         if id.is_valid() {
                             self.selected_units = vec![id];
@@ -1199,7 +1629,7 @@ impl GameApp {
                     if !self.selected_units.is_empty() {
                         self.pending_commands.push(SimCommand::AttackMove {
                             units: self.selected_units.clone(),
-                            dest: CellCoord::new(43, 43).to_lepton_center(0),
+                            dest: self.enemy_base_center.to_lepton_center(0),
                         });
                         let _ = self.audio.play_ui(self.world.tick, SFX_UNIT_MOVE);
                         self.push_eva_log(String::from("战术命令：全军向敌方主基地发起攻击移动！"));
@@ -1213,19 +1643,55 @@ impl GameApp {
                     self.center_camera_on_player_base();
                     1
                 }
-                // 15: Pan camera by signed 16-bit packed `(dx, dy)` in `arg1`
+                // 15: ToggleRepair on selected friendly building(s)
                 15 => {
+                    let buildings = self.selected_friendly_buildings();
+                    if buildings.is_empty() {
+                        return 0;
+                    }
+                    let count = buildings.len() as u32;
+                    for building in buildings {
+                        self.pending_commands.push(SimCommand::ToggleRepair {
+                            house_id: self.player_house,
+                            building,
+                        });
+                    }
+                    let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
+                    self.push_eva_log(String::from("建筑指令：切换选中建筑维修状态"));
+                    self.state_dirty = true;
+                    count
+                }
+                // 16: Sell selected friendly building(s)
+                16 => {
+                    let buildings = self.selected_friendly_buildings();
+                    if buildings.is_empty() {
+                        return 0;
+                    }
+                    let count = buildings.len() as u32;
+                    for building in buildings {
+                        self.pending_commands.push(SimCommand::SellBuilding {
+                            house_id: self.player_house,
+                            building,
+                        });
+                    }
+                    let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
+                    self.push_eva_log(String::from("建筑指令：正在变卖选中建筑"));
+                    self.state_dirty = true;
+                    count
+                }
+                // 17: Test EVA audio cue
+                17 => {
+                    self.queue_eva_cue(SFX_EVA_ONLINE, EvaPriority::High, "EVA_ONLINE");
+                    1
+                }
+                // 18: Pan camera by signed 16-bit packed `(dx, dy)` in `arg1`
+                18 => {
                     let dx = (arg1 & 0xFFFF) as i16 as i32;
                     let dy = ((arg1 >> 16) & 0xFFFF) as i16 as i32;
                     self.visuals.camera.pan_delta_px(dx, dy);
                     self.visuals.camera.snap_to_target();
                     self.sync_audio_listener();
                     self.state_dirty = true;
-                    1
-                }
-                // 16: Test EVA audio cue
-                16 => {
-                    self.queue_eva_cue(SFX_EVA_ONLINE, EvaPriority::High, "EVA_ONLINE");
                     1
                 }
                 _ => 0,
@@ -1286,9 +1752,21 @@ impl GameApp {
             }
         }
 
-        // Prune dead units from selection.
+        // Prune dead units from selection & clear stale placement cursor if queue is no longer ready.
         self.selected_units
             .retain(|&id| self.world.entity_exists(id));
+        if let Some(q) = self.pending_placement {
+            if self.ready_building_id(q).is_none() {
+                self.pending_placement = None;
+            }
+        }
+        if !self.has_selected_friendly_mobile_units() {
+            self.attack_move_armed = false;
+        }
+        if self.held_pan_mask != 0 && !self.panned_in_render_since_tick {
+            self.advance_held_camera_pan(16);
+        }
+        self.panned_in_render_since_tick = false;
 
         // 6. Drain SimEvents into AudioMixer, Radar pings, and HUD subtitle ticker.
         let events = self.world.events.drain();
@@ -1418,12 +1896,18 @@ impl GameApp {
     /// Renders the current frame into the internal `RGBA8` framebuffer + GPU `SpriteInstance` list
     /// + `128×128` radar minimap, returning the `RGBA8` slice.
     pub fn render_frame_rgba8(&mut self, alpha_q16: u16) -> &[u8] {
+        if self.held_pan_mask != 0 {
+            self.advance_held_camera_pan(12);
+            self.panned_in_render_since_tick = true;
+        }
         let marquee = self.marquee_start.zip(self.marquee_cur);
+        let placement = self.active_placement_preview();
         self.visuals.render_world(
             &self.world,
             self.player_house,
             &self.selected_units,
             marquee,
+            placement,
             alpha_q16,
             self.shroud_revealed,
             self.debug_overlay,
@@ -1599,10 +2083,16 @@ impl GameApp {
 
         let (mission_name, mission_subtitle) = match &self.active_mission {
             Some(m) => (m.title.clone(), m.subtitle.clone()),
-            None => (
-                format!("{} · 遭遇战", self.edition.display_name()),
-                String::from("建立矿区经济与装甲集群，摧毁敌方基地。"),
-            ),
+            None => match &self.active_map_name {
+                Some(name) => (
+                    format!("{} · {name}", self.edition.display_name()),
+                    String::from("已加载 VFS 真实遭遇战地图，建立矿区经济与装甲集群摧毁敌方基地。"),
+                ),
+                None => (
+                    format!("{} · 遭遇战", self.edition.display_name()),
+                    String::from("建立矿区经济与装甲集群，摧毁敌方基地。"),
+                ),
+            },
         };
 
         let outcome_str = match self.world.mission_blackboard.outcome() {
@@ -1633,6 +2123,17 @@ impl GameApp {
             self.build_items_dirty = false;
         }
 
+        let selected_building_count = self.selected_building_count();
+        let can_sell_or_repair = !self.selected_friendly_buildings().is_empty();
+        let (placement_active, placement_queue, placement_building_id) =
+            match self.pending_placement {
+                Some(q) => match self.ready_building_id(q) {
+                    Some(id) => (true, q.index() as i32, id),
+                    None => (false, -1, String::new()),
+                },
+                None => (false, -1, String::new()),
+            };
+
         let snap = AppStateSnapshot {
             engine_version: ra_core::ENGINE_VERSION.to_owned(),
             edition: self.edition.slug().to_owned(),
@@ -1659,6 +2160,12 @@ impl GameApp {
             enemy_count: self.world.house_unit_count(self.enemy_house),
             selected_count: self.selected_units.len(),
             selected_types,
+            selected_building_count,
+            can_sell_or_repair,
+            placement_active,
+            placement_queue,
+            placement_building_id,
+            attack_move_armed: self.attack_move_armed,
             mission_name,
             mission_subtitle,
             mission_outcome: outcome_str.to_owned(),
@@ -1939,9 +2446,26 @@ impl GameApp {
     fn process_sim_events(&mut self, events: &[SimEvent]) {
         for ev in events {
             match ev {
-                SimEvent::ProjectileImpact { coord, .. } => {
+                SimEvent::ProjectileImpact {
+                    coord, owner_house, ..
+                } => {
                     self.audio
                         .queue_spatial(self.world.tick, 0, SFX_CANNON_FIRE, *coord);
+                    self.visuals.push_impact_fx(*coord, *owner_house, false);
+                    if *owner_house != self.player_house && self.player_asset_near(*coord, 3 * 256)
+                    {
+                        self.trigger_under_attack_alert(*coord);
+                    }
+                }
+                SimEvent::UnitDamaged {
+                    house,
+                    coord,
+                    damage,
+                    ..
+                } => {
+                    if *house == self.player_house && *damage > 0 {
+                        self.trigger_under_attack_alert(*coord);
+                    }
                 }
                 SimEvent::UnitDestroyed {
                     coord,
@@ -1951,14 +2475,16 @@ impl GameApp {
                 } => {
                     self.audio
                         .queue_spatial(self.world.tick, 1, SFX_EXPLOSION, *coord);
+                    self.visuals.push_impact_fx(*coord, *house, true);
                     if *house == self.player_house {
                         self.build_items_dirty = true;
                         self.visuals
-                            .push_radar_ping(coord.to_cell(), [255, 64, 64, 255], 45);
-                        self.push_eva_log(format!(
-                            "战损警报：{} 被摧毁",
-                            self.resolve_display_name(type_id)
-                        ));
+                            .push_radar_ping(coord.to_cell(), [255, 64, 64, 255], 60);
+                        let msg = format!("我方单位阵亡：{}", self.resolve_display_name(type_id));
+                        self.push_eva_log(msg.clone());
+                        if !self.is_world_coord_on_screen(*coord) {
+                            self.set_subtitle("EVA_UNIT_LOST", msg, 120);
+                        }
                     }
                 }
                 SimEvent::UnitSpawned { house, type_id, .. } => {
@@ -2058,19 +2584,120 @@ impl GameApp {
     }
 
     fn select_units_in_screen_rect(&mut self, a: [i32; 2], b: [i32; 2], additive: bool) {
+        let is_click = (a[0] - b[0]).abs() < 6 && (a[1] - b[1]).abs() < 6;
+        let [ox, oy] = self.visuals.camera.origin_px();
+
+        if is_click {
+            let cx = b[0];
+            let cy = b[1];
+
+            // 1. Single-click prioritizes friendly mobile unit directly under cursor.
+            let mut best_mobile: Option<(i32, GenerationalId)> = None;
+            for idx in 0..self.world.units.len() {
+                if !self.world.units.is_alive(idx)
+                    || self.world.units.house_id[idx] != self.player_house
+                    || self.world.units.has_flag(idx, UNIT_FLAG_BUILDING)
+                {
+                    continue;
+                }
+                let sp = world_to_screen_px(self.world.units.coord_at(idx));
+                let dx = sp.x - ox - cx;
+                let dy = sp.y - oy - cy;
+                let dist_sq = dx * dx + dy * dy;
+                if dist_sq <= 18 * 18 && best_mobile.is_none_or(|(bd, _)| dist_sq < bd) {
+                    best_mobile = Some((dist_sq, self.world.units.id_at(idx)));
+                }
+            }
+            if let Some((_, id)) = best_mobile {
+                if !additive {
+                    self.selected_units.clear();
+                }
+                if !self.selected_units.contains(&id) {
+                    self.selected_units.push(id);
+                }
+                let _ = self.audio.play_ui(self.world.tick, SFX_UNIT_SELECT);
+                return;
+            }
+
+            // 2. Otherwise allow left-clicking any visible building (friendly or enemy).
+            let mut best_building: Option<(bool, i32, GenerationalId)> = None;
+            let house_vis = self.world.house(self.player_house);
+            for idx in 0..self.world.units.len() {
+                if !self.world.units.is_alive(idx)
+                    || !self.world.units.has_flag(idx, UNIT_FLAG_BUILDING)
+                {
+                    continue;
+                }
+                let house = self.world.units.house_id[idx];
+                let coord = self.world.units.coord_at(idx);
+                if house != self.player_house
+                    && !self.shroud_revealed
+                    && !house_vis.is_some_and(|h| h.fog_visible.is_set(coord.to_cell()))
+                {
+                    continue;
+                }
+                let fw = self
+                    .world
+                    .cold
+                    .foundation_w
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(2)
+                    .max(1);
+                let fh = self
+                    .world
+                    .cold
+                    .foundation_h
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(2)
+                    .max(1);
+                let sp = world_to_screen_px(coord);
+                let anchor = building_top_cell_anchor_px(fw, fh);
+                let bx = sp.x - ox + i32::from(anchor[0]) / 2;
+                let by = sp.y - oy + i32::from(anchor[1]) / 3;
+                let half_w = (i32::from(fw) + i32::from(fh)) * 12 + 12;
+                let half_h = (i32::from(fw) + i32::from(fh)) * 9 + 14;
+                let dx = (bx - cx).abs();
+                let dy = (by - cy).abs();
+                if dx <= half_w && dy <= half_h {
+                    let is_friendly = house == self.player_house;
+                    let dist_sq = dx * dx + dy * dy;
+                    let better = match best_building {
+                        None => true,
+                        Some((bf, bd, _)) => {
+                            (is_friendly && !bf) || (is_friendly == bf && dist_sq < bd)
+                        }
+                    };
+                    if better {
+                        best_building = Some((is_friendly, dist_sq, self.world.units.id_at(idx)));
+                    }
+                }
+            }
+            if !additive {
+                self.selected_units.clear();
+            }
+            if let Some((_, _, id)) = best_building {
+                if !self.selected_units.contains(&id) {
+                    self.selected_units.push(id);
+                }
+                let _ = self.audio.play_ui(self.world.tick, SFX_UNIT_SELECT);
+            }
+            return;
+        }
+
+        // Drag-marquee (>= 6px): prioritize friendly mobile combat units; select friendly
+        // buildings only if no friendly mobile units are inside the box.
         let min_x = a[0].min(b[0]) - 14;
         let max_x = a[0].max(b[0]) + 14;
         let min_y = a[1].min(b[1]) - 14;
         let max_y = a[1].max(b[1]) + 14;
-        let [ox, oy] = self.visuals.camera.origin_px();
 
-        if !additive {
-            self.selected_units.clear();
-        }
+        let mut mobile_hits = Vec::new();
+        let mut building_hits = Vec::new();
         for idx in 0..self.world.units.len() {
             if !self.world.units.is_alive(idx)
                 || self.world.units.house_id[idx] != self.player_house
-                || self.world.units.has_flag(idx, UNIT_FLAG_BUILDING)
             {
                 continue;
             }
@@ -2079,9 +2706,25 @@ impl GameApp {
             let sy = sp.y - oy;
             if sx >= min_x && sx <= max_x && sy >= min_y && sy <= max_y {
                 let id = self.world.units.id_at(idx);
-                if !self.selected_units.contains(&id) {
-                    self.selected_units.push(id);
+                if self.world.units.has_flag(idx, UNIT_FLAG_BUILDING) {
+                    building_hits.push(id);
+                } else {
+                    mobile_hits.push(id);
                 }
+            }
+        }
+
+        if !additive {
+            self.selected_units.clear();
+        }
+        let chosen = if !mobile_hits.is_empty() {
+            mobile_hits
+        } else {
+            building_hits
+        };
+        for id in chosen {
+            if !self.selected_units.contains(&id) {
+                self.selected_units.push(id);
             }
         }
         if !self.selected_units.is_empty() {
@@ -2093,6 +2736,12 @@ impl GameApp {
         if self.selected_units.is_empty() {
             return;
         }
+        let mobile_units = self.selected_friendly_mobile_units();
+        let friendly_buildings = self.selected_friendly_buildings();
+        if mobile_units.is_empty() && friendly_buildings.is_empty() {
+            return;
+        }
+
         let [ox, oy] = self.visuals.camera.origin_px();
         // Check if player right-clicked directly on an enemy unit or building.
         let mut clicked_enemy: Option<GenerationalId> = None;
@@ -2105,27 +2754,80 @@ impl GameApp {
             let sp = world_to_screen_px(self.world.units.coord_at(idx));
             let dx = (sp.x - ox - x).abs();
             let dy = (sp.y - oy - y).abs();
-            if dx <= 22 && dy <= 22 {
+            let radius = if self.world.units.has_flag(idx, UNIT_FLAG_BUILDING) {
+                34
+            } else {
+                22
+            };
+            if dx <= radius && dy <= radius {
                 clicked_enemy = Some(self.world.units.id_at(idx));
                 break;
             }
         }
 
+        if mobile_units.is_empty() {
+            // Only friendly buildings are selected.
+            if let Some(target) = clicked_enemy {
+                let armed_defenses: Vec<GenerationalId> = friendly_buildings
+                    .into_iter()
+                    .filter(|&id| {
+                        self.world
+                            .units
+                            .resolve_index(id)
+                            .is_some_and(|i| self.world.units.range_leptons[i] > 0)
+                    })
+                    .collect();
+                if !armed_defenses.is_empty() {
+                    self.pending_commands.push(SimCommand::AttackTarget {
+                        units: armed_defenses,
+                        target,
+                    });
+                    let _ = self.audio.play_ui(self.world.tick, SFX_UNIT_MOVE);
+                }
+                return;
+            }
+            let has_factory = friendly_buildings.iter().any(|&id| {
+                self.world
+                    .entity_type_name(id)
+                    .and_then(|name| self.rules.techno(name))
+                    .is_some_and(|t| t.factory.is_some())
+            });
+            if has_factory {
+                let raw_cell = screen_to_world_lepton(&self.visuals.camera, x, y).to_cell();
+                let cell = CellCoord::new(
+                    raw_cell
+                        .x
+                        .clamp(0, (self.world.grid.width().saturating_sub(1)) as i16),
+                    raw_cell
+                        .y
+                        .clamp(0, (self.world.grid.height().saturating_sub(1)) as i16),
+                );
+                self.pending_commands.push(SimCommand::SetRallyPoint {
+                    house_id: self.player_house,
+                    cell,
+                });
+                self.visuals.push_radar_ping(cell, [96, 240, 140, 255], 30);
+                let _ = self.audio.play_ui(self.world.tick, SFX_UNIT_MOVE);
+                self.push_eva_log(format!("集结点已设至 ({}, {})", cell.x, cell.y));
+            }
+            return;
+        }
+
         if let Some(target) = clicked_enemy {
             self.pending_commands.push(SimCommand::AttackTarget {
-                units: self.selected_units.clone(),
+                units: mobile_units,
                 target,
             });
         } else {
             let dest = screen_to_world_lepton(&self.visuals.camera, x, y);
             if attack_move {
                 self.pending_commands.push(SimCommand::AttackMove {
-                    units: self.selected_units.clone(),
+                    units: mobile_units,
                     dest,
                 });
             } else {
                 self.pending_commands.push(SimCommand::Move {
-                    units: self.selected_units.clone(),
+                    units: mobile_units,
                     dest,
                     on_bridge: false,
                     group_id: 1,
@@ -2136,16 +2838,17 @@ impl GameApp {
     }
 
     fn deploy_selected_units(&mut self) {
-        for &id in &self.selected_units {
-            self.pending_commands.push(SimCommand::Deploy { unit: id });
+        let mobile = self.selected_friendly_mobile_units();
+        for id in &mobile {
+            self.pending_commands.push(SimCommand::Deploy { unit: *id });
         }
-        if !self.selected_units.is_empty() {
+        if !mobile.is_empty() {
             let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
         }
     }
 
     fn stop_selected_units(&mut self) {
-        for &id in &self.selected_units {
+        for id in self.selected_friendly_mobile_units() {
             if let Some(pos) = self.world.entity_position(id) {
                 self.pending_commands.push(SimCommand::Move {
                     units: vec![id],
@@ -2172,13 +2875,290 @@ impl GameApp {
         }
     }
 
+    fn selected_friendly_mobile_units(&self) -> Vec<GenerationalId> {
+        self.selected_units
+            .iter()
+            .copied()
+            .filter(|&id| {
+                self.world.units.resolve_index(id).is_some_and(|idx| {
+                    self.world.units.house_id[idx] == self.player_house
+                        && !self.world.units.has_flag(idx, UNIT_FLAG_BUILDING)
+                })
+            })
+            .collect()
+    }
+
+    fn has_selected_friendly_mobile_units(&self) -> bool {
+        self.selected_units.iter().any(|&id| {
+            self.world.units.resolve_index(id).is_some_and(|idx| {
+                self.world.units.house_id[idx] == self.player_house
+                    && !self.world.units.has_flag(idx, UNIT_FLAG_BUILDING)
+            })
+        })
+    }
+
+    fn selected_friendly_buildings(&self) -> Vec<GenerationalId> {
+        self.selected_units
+            .iter()
+            .copied()
+            .filter(|&id| {
+                self.world.units.resolve_index(id).is_some_and(|idx| {
+                    self.world.units.house_id[idx] == self.player_house
+                        && self.world.units.has_flag(idx, UNIT_FLAG_BUILDING)
+                })
+            })
+            .collect()
+    }
+
+    fn selected_building_count(&self) -> usize {
+        self.selected_units
+            .iter()
+            .filter(|&&id| {
+                self.world
+                    .units
+                    .resolve_index(id)
+                    .is_some_and(|idx| self.world.units.has_flag(idx, UNIT_FLAG_BUILDING))
+            })
+            .count()
+    }
+
+    fn ready_building_id(&self, queue: ProductionQueueKind) -> Option<String> {
+        self.world
+            .house(self.player_house)
+            .and_then(|h| h.queues[queue.index()].ready_building().map(str::to_owned))
+    }
+
+    fn friendly_building_centers(&self) -> Vec<CellCoord> {
+        let mut out = Vec::new();
+        for idx in 0..self.world.units.len() {
+            if self.world.units.is_alive(idx)
+                && self.world.units.house_id[idx] == self.player_house
+                && self.world.units.has_flag(idx, UNIT_FLAG_BUILDING)
+            {
+                out.push(self.world.units.coord_at(idx).to_cell());
+            }
+        }
+        out
+    }
+
+    fn can_place_footprint_at(&self, origin: CellCoord, fw: u8, fh: u8) -> (bool, bool) {
+        let centers = self.friendly_building_centers();
+        let center_f = CellCoord::new(origin.x + i16::from(fw / 2), origin.y + i16::from(fh / 2));
+        let center_2 = CellCoord::new(origin.x + 1, origin.y + 1);
+        let in_build_radius = centers.is_empty()
+            || (centers
+                .iter()
+                .any(|&b| b.manhattan_distance(center_f) <= BUILD_RADIUS_CELLS)
+                && centers
+                    .iter()
+                    .any(|&b| b.manhattan_distance(center_2) <= BUILD_RADIUS_CELLS));
+        let valid = can_place_building_at(
+            &self.world.grid,
+            origin,
+            fw,
+            fh,
+            &centers,
+            BUILD_RADIUS_CELLS,
+        ) && can_place_building_at(
+            &self.world.grid,
+            origin,
+            2,
+            2,
+            &centers,
+            BUILD_RADIUS_CELLS,
+        );
+        (valid, in_build_radius)
+    }
+
+    fn active_placement_preview(&self) -> Option<PlacementPreview> {
+        let queue = self.pending_placement?;
+        let ready_id = self.ready_building_id(queue)?;
+        let (fw, fh) = building_foundation_for(&self.art, &self.rules, &ready_id);
+        let [hx, hy] = self.hover_px.unwrap_or([
+            (self.visuals.width / 2) as i32,
+            (self.visuals.height / 2) as i32,
+        ]);
+        let origin = screen_to_world_lepton(&self.visuals.camera, hx, hy).to_cell();
+        let (valid, in_build_radius) = self.can_place_footprint_at(origin, fw, fh);
+        Some(PlacementPreview {
+            origin,
+            width: fw,
+            height: fh,
+            valid,
+            in_build_radius,
+        })
+    }
+
+    fn try_place_pending_building_at_px(&mut self, queue: ProductionQueueKind, x: i32, y: i32) {
+        let Some(ready_id) = self.ready_building_id(queue) else {
+            self.pending_placement = None;
+            return;
+        };
+        let (fw, fh) = building_foundation_for(&self.art, &self.rules, &ready_id);
+        let origin = screen_to_world_lepton(&self.visuals.camera, x, y).to_cell();
+        let (valid, _) = self.can_place_footprint_at(origin, fw, fh);
+        if valid {
+            self.pending_commands.push(SimCommand::PlaceBuilding {
+                house_id: self.player_house,
+                queue,
+                origin,
+            });
+            self.pending_placement = None;
+            let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
+        } else {
+            let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
+            self.set_subtitle(
+                "TXT_PLACE_INVALID",
+                String::from("无法在此处部署：地形受阻或超出建造半径，请移至绿格处左键放置。"),
+                120,
+            );
+        }
+    }
+
+    fn advance_held_camera_pan(&mut self, step_px: i32) {
+        let mut dx = 0i32;
+        let mut dy = 0i32;
+        if (self.held_pan_mask & PAN_LEFT) != 0 {
+            dx -= step_px;
+        }
+        if (self.held_pan_mask & PAN_RIGHT) != 0 {
+            dx += step_px;
+        }
+        if (self.held_pan_mask & PAN_UP) != 0 {
+            dy -= step_px;
+        }
+        if (self.held_pan_mask & PAN_DOWN) != 0 {
+            dy += step_px;
+        }
+        if dx != 0 || dy != 0 {
+            self.visuals.camera.pan_delta_px(dx, dy);
+            self.visuals.camera.snap_to_target();
+            self.sync_audio_listener();
+            self.state_dirty = true;
+        }
+    }
+
+    fn trigger_under_attack_alert(&mut self, coord: ra_core::CoordStruct) {
+        self.visuals
+            .push_radar_ping(coord.to_cell(), [255, 110, 48, 255], 45);
+        let off_screen = !self.is_world_coord_on_screen(coord);
+        let elapsed = self.world.tick.saturating_sub(self.last_combat_alert_tick);
+        let cooldown = if off_screen { 45 } else { 90 };
+        if self.last_combat_alert_tick == 0 || elapsed >= cooldown {
+            self.last_combat_alert_tick = self.world.tick.max(1);
+            let msg = if off_screen {
+                String::from("警告：我方部队正在交火！（屏幕外遇袭，点击雷达定位）")
+            } else {
+                String::from("警告：我方部队正在交火！")
+            };
+            self.push_eva_log(msg.clone());
+            self.set_subtitle("EVA_UNDER_ATTACK", msg, 120);
+        }
+    }
+
+    fn is_world_coord_on_screen(&self, coord: ra_core::CoordStruct) -> bool {
+        let sp = world_to_screen_px(coord);
+        let [ox, oy] = self.visuals.camera.origin_px();
+        let sx = sp.x - ox;
+        let sy = sp.y - oy;
+        sx >= 0 && sy >= 0 && sx < self.visuals.width as i32 && sy < self.visuals.height as i32
+    }
+
+    fn player_asset_near(&self, coord: ra_core::CoordStruct, radius_leptons: u32) -> bool {
+        for idx in 0..self.world.units.len() {
+            if self.world.units.is_alive(idx)
+                && self.world.units.house_id[idx] == self.player_house
+                && self.world.units.coord_at(idx).distance_2d(coord) <= radius_leptons
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     fn center_camera_on_player_base(&mut self) {
         self.visuals
             .camera
-            .center_on_world(CellCoord::new(23, 23).to_lepton_center(0));
+            .center_on_world(self.player_base_center.to_lepton_center(0));
         self.visuals.camera.snap_to_target();
         self.sync_audio_listener();
         self.state_dirty = true;
+    }
+
+    fn scan_vfs_map(&self, is_campaign: bool, map_idx: u32) -> Option<LoadedVfsMap> {
+        let mut paths: Vec<String> = self
+            .vfs
+            .list_paths()
+            .into_iter()
+            .filter(|p| is_vfs_map_path(p))
+            .collect();
+        if paths.is_empty() {
+            return None;
+        }
+        let ed = self.edition;
+        paths.sort_by(|a, b| {
+            let pa = map_candidate_priority(a, ed, is_campaign);
+            let pb = map_candidate_priority(b, ed, is_campaign);
+            pa.cmp(&pb).then_with(|| a.cmp(b))
+        });
+
+        let mut matching = Vec::new();
+        for path in paths {
+            let Some(bytes) = self.vfs.resolve(&path) else {
+                continue;
+            };
+            let Ok(parsed) = ParsedMap::parse(bytes) else {
+                continue;
+            };
+            let ir = MissionIr::parse_bytes(bytes);
+            let has_geometry = parsed.iso_cells.len() >= 16
+                || parsed.size[2] >= 16
+                || ir.map.size.width >= 16
+                || !ir.structures.is_empty()
+                || !ir.waypoints.is_empty();
+            if !has_geometry {
+                continue;
+            }
+            let skirmish_path = is_skirmish_map_path(&path);
+            let is_multiplayer = skirmish_path
+                || ir.basic.multiplayer_only
+                || ir.header.number_starting_points >= 2
+                || (ir.waypoints.contains_key(&0)
+                    && ir.waypoints.contains_key(&1)
+                    && ir.triggers.is_empty()
+                    && ir.structures.is_empty());
+
+            let matches_mode = if is_campaign {
+                !ir.basic.multiplayer_only
+                    && (!skirmish_path || !ir.triggers.is_empty())
+                    && (!ir.triggers.is_empty()
+                        || !ir.structures.is_empty()
+                        || !ir.units.is_empty()
+                        || !is_multiplayer)
+            } else {
+                is_multiplayer
+            };
+            if !matches_mode {
+                continue;
+            }
+            let (grid, ore_cells, player_spawn, enemy_spawn) =
+                build_grid_and_ore_from_map(&parsed, &ir);
+            matching.push(LoadedVfsMap {
+                vfs_path: path,
+                parsed,
+                ir,
+                grid,
+                ore_cells,
+                player_spawn,
+                enemy_spawn,
+            });
+        }
+
+        if matching.is_empty() {
+            return None;
+        }
+        let pick = (map_idx as usize) % matching.len();
+        Some(matching.swap_remove(pick))
     }
 
     fn sync_audio_listener(&mut self) {
@@ -2193,17 +3173,24 @@ impl GameApp {
         });
     }
 
-    fn find_build_spot_near_base(&self) -> CellCoord {
-        let base_spots = [
-            CellCoord::new(25, 29),
-            CellCoord::new(30, 19),
-            CellCoord::new(15, 21),
-            CellCoord::new(20, 28),
-            CellCoord::new(30, 25),
-            CellCoord::new(15, 16),
-        ];
-        let idx = (self.world.tick as usize) % base_spots.len();
-        base_spots[idx]
+    fn find_build_spot_near_base(&self, fw: u8, fh: u8) -> CellCoord {
+        let centers = self.friendly_building_centers();
+        let anchor = centers.first().copied().unwrap_or(self.player_base_center);
+        for radius in 2i16..=11i16 {
+            for dy in -radius..=radius {
+                for dx in -radius..=radius {
+                    if dx.abs() != radius && dy.abs() != radius {
+                        continue;
+                    }
+                    let c = CellCoord::new(anchor.x + dx, anchor.y + dy);
+                    let (valid, _) = self.can_place_footprint_at(c, fw, fh);
+                    if valid {
+                        return c;
+                    }
+                }
+            }
+        }
+        CellCoord::new(anchor.x + 4, anchor.y + 4)
     }
 
     fn boost_player_queues_and_sws(&mut self) {
@@ -2631,56 +3618,523 @@ fn classic_westwood_cameo_stem(id: &str) -> Option<&'static str> {
     }
 }
 
+struct LoadedVfsMap {
+    vfs_path: String,
+    parsed: ParsedMap,
+    ir: MissionIr,
+    grid: PassabilityGrid,
+    ore_cells: Vec<(CellCoord, u8, bool)>,
+    player_spawn: CellCoord,
+    enemy_spawn: CellCoord,
+}
+
+fn is_vfs_map_path(path: &str) -> bool {
+    path.ends_with(".map")
+        || path.ends_with(".mpr")
+        || path.ends_with(".mmx")
+        || path.ends_with(".yrm")
+        || path.ends_with(".yro")
+}
+
+fn is_skirmish_map_path(path: &str) -> bool {
+    path.ends_with(".mpr")
+        || path.ends_with(".mmx")
+        || path.ends_with(".yrm")
+        || path.ends_with(".yro")
+        || path.contains("mapsmo/standard/")
+        || path.contains("multi/")
+        || path.contains("skirmish/")
+}
+
+fn map_candidate_priority(path: &str, edition: EditionId, is_campaign: bool) -> u8 {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    if is_campaign {
+        match edition {
+            EditionId::Yr => match base {
+                "all01umd.map" => 0,
+                "sov01umd.map" => 1,
+                "all01t.map" => 2,
+                "sov01t.map" => 3,
+                _ => 10,
+            },
+            EditionId::Ra2 | EditionId::Roc => match base {
+                "all01t.map" => 0,
+                "sov01t.map" => 1,
+                _ => 10,
+            },
+            EditionId::Mo => {
+                if base.starts_with("mo") || base.contains("foehn") || base.contains("eps") {
+                    0
+                } else {
+                    5
+                }
+            }
+        }
+    } else if path.contains("mapsmo/standard/") && edition == EditionId::Mo {
+        0
+    } else if path.ends_with(".yrm") || path.ends_with(".mpr") || path.ends_with(".mmx") {
+        1
+    } else {
+        5
+    }
+}
+
+fn build_grid_and_ore_from_map(
+    parsed: &ParsedMap,
+    ir: &MissionIr,
+) -> (
+    PassabilityGrid,
+    Vec<(CellCoord, u8, bool)>,
+    CellCoord,
+    CellCoord,
+) {
+    let mut max_x = parsed.size[2].max(ir.map.size.width.max(0) as u32);
+    let mut max_y = parsed.size[3].max(ir.map.size.height.max(0) as u32);
+    for c in &parsed.iso_cells {
+        max_x = max_x.max(u32::from(c.rx).saturating_add(1));
+        max_y = max_y.max(u32::from(c.ry).saturating_add(1));
+    }
+    for c in ir
+        .waypoints
+        .values()
+        .chain(ir.header.starting_waypoints.values())
+        .chain(ir.structures.iter().map(|s| &s.cell))
+        .chain(ir.units.iter().map(|u| &u.cell))
+        .chain(ir.infantry.iter().map(|i| &i.cell))
+    {
+        if c.x >= 0 && c.y >= 0 {
+            max_x = max_x.max((c.x as u32).saturating_add(4));
+            max_y = max_y.max((c.y as u32).saturating_add(4));
+        }
+    }
+    let map_w = max_x.clamp(32, 255) as u16;
+    let map_h = max_y.clamp(32, 255) as u16;
+
+    let mut grid = PassabilityGrid::new(map_w, map_h);
+    for c in &parsed.iso_cells {
+        if c.rx >= map_w || c.ry >= map_h {
+            continue;
+        }
+        let kind = match c.tile_num {
+            1..=4 => TerrainKind::Water,
+            17..=42 => TerrainKind::Road,
+            _ => TerrainKind::Clear,
+        };
+        grid.set_terrain(
+            CellCoord::new(c.rx as i16, c.ry as i16),
+            kind,
+            c.level.min(16),
+        );
+    }
+
+    // Mark steep vertical cliff walls (elevation jump >= 3 between adjacent land cells).
+    let mut cliffs = Vec::new();
+    for y in 0..map_h as i16 {
+        for x in 0..map_w as i16 {
+            let cell = CellCoord::new(x, y);
+            if grid.terrain_at(cell) == TerrainKind::Water {
+                continue;
+            }
+            let elev = grid.elevation_at(cell);
+            let steep = [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(dx, dy)| {
+                let nb = CellCoord::new(x + dx, y + dy);
+                grid.in_bounds(nb)
+                    && grid.terrain_at(nb) != TerrainKind::Water
+                    && elev.abs_diff(grid.elevation_at(nb)) >= 3
+            });
+            if steep {
+                cliffs.push((cell, elev));
+            }
+        }
+    }
+    for (cell, elev) in cliffs {
+        grid.set_terrain(cell, TerrainKind::Cliff, elev);
+    }
+
+    // Decode `[OverlayPack]` + `[OverlayDataPack]` into bridges, walls, gold ore, and gems.
+    let mut ore_cells = Vec::new();
+    let mut bridge_cells = Vec::new();
+    let ovl_len = parsed.overlay_pack.len();
+    let stride = if ovl_len >= 262_144 {
+        512usize
+    } else if ovl_len >= usize::from(map_w) * usize::from(map_h) {
+        usize::from(map_w)
+    } else {
+        0usize
+    };
+    if stride > 0 {
+        for y in 0..map_h as usize {
+            for x in 0..map_w as usize {
+                let idx = y * stride + x;
+                let Some(&ovl) = parsed.overlay_pack.get(idx) else {
+                    continue;
+                };
+                if ovl == 0xFF {
+                    continue;
+                }
+                let cell = CellCoord::new(x as i16, y as i16);
+                let data = parsed.overlay_data_pack.get(idx).copied().unwrap_or(6);
+                match ovl {
+                    0x18 | 0x19 | 0xEB..=0xEE => {
+                        grid.set_bridge(cell, BridgeKind::Deck);
+                        bridge_cells.push(cell);
+                    }
+                    0x00 | 0x02 | 0x1A => {
+                        let elev = grid.elevation_at(cell);
+                        grid.set_terrain(cell, TerrainKind::Wall, elev);
+                    }
+                    0x1B..=0x3A | 0x66..=0x7E => {
+                        ore_cells.push((cell, (data.min(11)).saturating_add(1), false));
+                    }
+                    0x7F..=0x92 => {
+                        ore_cells.push((cell, (data.min(11)).saturating_add(1), true));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for bc in &bridge_cells {
+        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let nb = CellCoord::new(bc.x + dx, bc.y + dy);
+            if grid.in_bounds(nb)
+                && grid.bridge_kind_at(nb) == BridgeKind::None
+                && grid.terrain_at(nb) != TerrainKind::Water
+            {
+                grid.set_bridge(nb, BridgeKind::Ramp);
+            }
+        }
+    }
+
+    let clamp_spawn = |c: CellCoord| {
+        CellCoord::new(
+            c.x.clamp(4, (map_w.saturating_sub(5)) as i16),
+            c.y.clamp(4, (map_h.saturating_sub(5)) as i16),
+        )
+    };
+    let player_obj_cell = ir
+        .structures
+        .iter()
+        .find(|s| s.house.eq_ignore_ascii_case(&ir.basic.player_house))
+        .map(|s| s.cell)
+        .or_else(|| {
+            ir.units
+                .iter()
+                .find(|u| u.house.eq_ignore_ascii_case(&ir.basic.player_house))
+                .map(|u| u.cell)
+        })
+        .or_else(|| {
+            ir.infantry
+                .iter()
+                .find(|i| i.house.eq_ignore_ascii_case(&ir.basic.player_house))
+                .map(|i| i.cell)
+        });
+    let enemy_obj_cell = ir
+        .structures
+        .iter()
+        .find(|s| {
+            !s.house.eq_ignore_ascii_case(&ir.basic.player_house)
+                && !is_neutral_house_name(&s.house)
+        })
+        .map(|s| s.cell)
+        .or_else(|| {
+            ir.units
+                .iter()
+                .find(|u| {
+                    !u.house.eq_ignore_ascii_case(&ir.basic.player_house)
+                        && !is_neutral_house_name(&u.house)
+                })
+                .map(|u| u.cell)
+        });
+
+    let player_spawn = clamp_spawn(
+        player_obj_cell
+            .or_else(|| ir.waypoints.get(&0).copied())
+            .or_else(|| ir.header.starting_waypoints.get(&1).copied())
+            .or_else(|| ir.waypoints.get(&98).copied())
+            .unwrap_or_else(|| CellCoord::new((map_w / 4) as i16, (map_h / 4) as i16)),
+    );
+    let enemy_spawn = clamp_spawn(
+        enemy_obj_cell
+            .or_else(|| ir.waypoints.get(&1).copied())
+            .or_else(|| ir.header.starting_waypoints.get(&2).copied())
+            .unwrap_or_else(|| CellCoord::new(((map_w * 3) / 4) as i16, ((map_h * 3) / 4) as i16)),
+    );
+
+    (grid, ore_cells, player_spawn, enemy_spawn)
+}
+
+fn is_neutral_house_name(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    low.is_empty() || low == "neutral" || low == "special" || low == "civilian"
+}
+
+fn find_enemy_house_in_mission(ir: &MissionIr, player_house: &str) -> Option<String> {
+    ir.structures
+        .iter()
+        .map(|s| s.house.as_str())
+        .chain(ir.units.iter().map(|u| u.house.as_str()))
+        .chain(ir.infantry.iter().map(|i| i.house.as_str()))
+        .find(|h| !h.eq_ignore_ascii_case(player_house) && !is_neutral_house_name(h))
+        .map(str::to_owned)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_map_preplaced_objects(
+    world: &mut SimWorld,
+    ir: &MissionIr,
+    art: &ArtRegistry,
+    rules: &RulesRegistry,
+    player_house: u8,
+    enemy_house: u8,
+    neutral_house: Option<u8>,
+    player_house_name: &str,
+) {
+    let map_house = |raw: &str| -> u8 {
+        if raw.eq_ignore_ascii_case(player_house_name) {
+            player_house
+        } else if is_neutral_house_name(raw) {
+            neutral_house.unwrap_or(enemy_house)
+        } else {
+            enemy_house
+        }
+    };
+    let mw = world.grid.width() as i16;
+    let mh = world.grid.height() as i16;
+
+    for s in &ir.structures {
+        if s.cell.x < 0 || s.cell.y < 0 || s.cell.x >= mw || s.cell.y >= mh {
+            continue;
+        }
+        let h = map_house(&s.house);
+        let (fw, fh) = building_foundation_for(art, rules, &s.techno_id);
+        let placed = world.place_building_direct(&s.techno_id, h, s.cell, fw, fh);
+        if placed.is_none() {
+            let _ = world.place_building_direct(&s.techno_id, h, s.cell, 1, 1);
+        }
+    }
+    for u in &ir.units {
+        if u.cell.x < 0 || u.cell.y < 0 || u.cell.x >= mw || u.cell.y >= mh {
+            continue;
+        }
+        let h = map_house(&u.house);
+        let _ = world.spawn_unit(&u.techno_id, h, u.cell.to_lepton_center(0));
+    }
+    for inf in &ir.infantry {
+        if inf.cell.x < 0 || inf.cell.y < 0 || inf.cell.x >= mw || inf.cell.y >= mh {
+            continue;
+        }
+        let h = map_house(&inf.house);
+        let _ = world.spawn_unit(&inf.techno_id, h, inf.cell.to_lepton_center(0));
+    }
+    for air in &ir.aircraft {
+        if air.cell.x < 0 || air.cell.y < 0 || air.cell.x >= mw || air.cell.y >= mh {
+            continue;
+        }
+        let h = map_house(&air.house);
+        let _ = world.spawn_unit(
+            &air.techno_id,
+            h,
+            air.cell.to_lepton_center(3 * ra_core::LEVEL_HEIGHT),
+        );
+    }
+}
+
+fn spawn_skirmish_base_near_waypoint(
+    world: &mut SimWorld,
+    art: &ArtRegistry,
+    rules: &RulesRegistry,
+    house_id: u8,
+    center: CellCoord,
+    roster: &SkirmishRoster,
+    compact: bool,
+) {
+    let offsets: &[(&str, (i16, i16))] = if compact {
+        &[
+            (&roster.cy, (0, 0)),
+            (&roster.power, (-4, 0)),
+            (&roster.barracks, (5, 0)),
+            (&roster.war_factory, (0, 5)),
+        ]
+    } else {
+        &[
+            (&roster.cy, (0, 0)),
+            (&roster.power, (-4, 0)),
+            (&roster.power, (-4, 3)),
+            (&roster.barracks, (5, 0)),
+            (&roster.refinery, (-1, 5)),
+            (&roster.war_factory, (4, 4)),
+            (&roster.radar, (-5, 6)),
+        ]
+    };
+    for &(b_id, (ox, oy)) in offsets {
+        if b_id.is_empty() {
+            continue;
+        }
+        let (fw, fh) = building_foundation_for(art, rules, b_id);
+        let target = CellCoord::new(center.x + ox, center.y + oy);
+        let placed = find_passable_footprint_near(&world.grid, target, fw, fh, 6)
+            .and_then(|c| world.place_building_direct(b_id, house_id, c, fw, fh));
+        if placed.is_none() {
+            if let Some(c) = find_passable_footprint_near(&world.grid, target, 2, 2, 8) {
+                let _ = world.place_building_direct(b_id, house_id, c, 2, 2);
+            }
+        }
+    }
+    for (k, u_type) in roster.vanguard.iter().enumerate() {
+        let want = CellCoord::new(
+            center.x + 2 + (k as i16 % 3) * 2,
+            center.y + 8 + (k as i16 / 3) * 2,
+        );
+        let cell = find_passable_footprint_near(&world.grid, want, 1, 1, 6).unwrap_or(center);
+        let _ = world.spawn_unit(u_type, house_id, cell.to_lepton_center(0));
+    }
+}
+
+fn find_passable_footprint_near(
+    grid: &PassabilityGrid,
+    center: CellCoord,
+    fw: u8,
+    fh: u8,
+    max_r: i16,
+) -> Option<CellCoord> {
+    for r in 0..=max_r {
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if r > 0 && dx.abs() != r && dy.abs() != r {
+                    continue;
+                }
+                let c = CellCoord::new(center.x + dx, center.y + dy);
+                if can_place_building_at(grid, c, fw, fh, &[], 0) {
+                    return Some(c);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn first_house_anchor(world: &SimWorld, house_id: u8) -> Option<CellCoord> {
+    let mut fallback = None;
+    for i in 0..world.units.len() {
+        if !world.units.is_alive(i) || world.units.house_id[i] != house_id {
+            continue;
+        }
+        let cell = world.units.coord_at(i).to_cell();
+        if world.units.has_flag(i, UNIT_FLAG_BUILDING) {
+            return Some(cell);
+        }
+        if fallback.is_none() {
+            fallback = Some(cell);
+        }
+    }
+    fallback
+}
+
+fn seed_ore_near_spawn(world: &mut SimWorld, spawn: CellCoord, is_gem: bool) {
+    for dy in 5..=8i16 {
+        for dx in -5..=-2i16 {
+            let c = CellCoord::new(spawn.x + dx, spawn.y + dy);
+            if world.grid.in_bounds(c)
+                && world
+                    .grid
+                    .is_passable(c, ra_path::MovementZone::Ground, false)
+            {
+                world.ore.set_ore(c, 10, is_gem);
+            }
+        }
+    }
+}
+
 fn build_skirmish_terrain_grid(edition: EditionId, map_idx: u32) -> PassabilityGrid {
     let mut grid = PassabilityGrid::new(DEFAULT_MAP_W, DEFAULT_MAP_H);
-    // Wide central river (`y = 31..=34`) separating NW player base from SE enemy base.
-    let river_y = 31i16 + (map_idx % 2) as i16;
-    for y in river_y..=(river_y + 2) {
+    // Wide 8-cell central river (`y = 44..=51`) providing generous ~45+ cell tactical standoff
+    // between NW and SE bases so friendly base maneuvers never stray into off-screen enemy fire.
+    let river_y = 44i16 + (map_idx % 2) as i16;
+    let river_end = river_y + 7;
+    for y in river_y..=river_end {
         for x in 0..DEFAULT_MAP_W as i16 {
             grid.set_terrain(CellCoord::new(x, y), TerrainKind::Water, 0);
         }
     }
-    // Primary central highway bridge (`x = 30..=32`) plus flanking west bridge (`x = 20..=21`).
-    for bx in [20i16, 21, 30, 31, 32] {
+
+    // Middle resource island (`x = 42..=53, y = river_y+2..=river_y+5`) surrounded by 2-cell channels.
+    for y in (river_y + 2)..=(river_y + 5) {
+        for x in 42..=53i16 {
+            grid.set_terrain(CellCoord::new(x, y), TerrainKind::Clear, 0);
+        }
+    }
+
+    // Two broad 4-cell highway bridges (`x = 28..=31` West, `x = 64..=67` East) crossing the full river.
+    for bx in (28..=31i16).chain(64..=67i16) {
         grid.set_terrain(CellCoord::new(bx, river_y - 1), TerrainKind::Road, 0);
-        grid.set_terrain(CellCoord::new(bx, river_y + 3), TerrainKind::Road, 0);
+        grid.set_terrain(CellCoord::new(bx, river_end + 1), TerrainKind::Road, 0);
         grid.set_bridge(CellCoord::new(bx, river_y - 1), BridgeKind::Ramp);
-        grid.set_bridge(CellCoord::new(bx, river_y + 3), BridgeKind::Ramp);
-        for y in river_y..=(river_y + 2) {
+        grid.set_bridge(CellCoord::new(bx, river_end + 1), BridgeKind::Ramp);
+        for y in river_y..=river_end {
             grid.set_bridge(CellCoord::new(bx, y), BridgeKind::Deck);
         }
     }
-    // Main tactical road spine connecting player and enemy approaches through the central bridge.
-    for y in 16..50i16 {
-        if y < river_y - 1 || y > river_y + 3 {
-            grid.set_terrain(CellCoord::new(31, y), TerrainKind::Road, 0);
+
+    // Central island access bridges (`x = 46..=49`) linking both banks to the gem island.
+    for bx in 46..=49i16 {
+        // North channel (`river_y..=river_y+1`)
+        grid.set_terrain(CellCoord::new(bx, river_y - 1), TerrainKind::Road, 0);
+        grid.set_terrain(CellCoord::new(bx, river_y + 2), TerrainKind::Road, 0);
+        grid.set_bridge(CellCoord::new(bx, river_y - 1), BridgeKind::Ramp);
+        grid.set_bridge(CellCoord::new(bx, river_y + 2), BridgeKind::Ramp);
+        for y in river_y..=(river_y + 1) {
+            grid.set_bridge(CellCoord::new(bx, y), BridgeKind::Deck);
+        }
+        // South channel (`river_y+6..=river_end`)
+        grid.set_terrain(CellCoord::new(bx, river_y + 5), TerrainKind::Road, 0);
+        grid.set_terrain(CellCoord::new(bx, river_end + 1), TerrainKind::Road, 0);
+        grid.set_bridge(CellCoord::new(bx, river_y + 5), BridgeKind::Ramp);
+        grid.set_bridge(CellCoord::new(bx, river_end + 1), BridgeKind::Ramp);
+        for y in (river_y + 6)..=river_end {
+            grid.set_bridge(CellCoord::new(bx, y), BridgeKind::Deck);
         }
     }
-    // Edition-specific terrain landmark ridge (clear of both bases).
+
+    // Highway road spines connecting bases to both broad bridges.
+    for y in 20..76i16 {
+        if y < river_y - 1 || y > river_end + 1 {
+            grid.set_terrain(CellCoord::new(29, y), TerrainKind::Road, 0);
+            grid.set_terrain(CellCoord::new(30, y), TerrainKind::Road, 0);
+            grid.set_terrain(CellCoord::new(65, y), TerrainKind::Road, 0);
+            grid.set_terrain(CellCoord::new(66, y), TerrainKind::Road, 0);
+        }
+    }
+    for x in 29..=66i16 {
+        grid.set_terrain(CellCoord::new(x, 34), TerrainKind::Road, 0);
+        grid.set_terrain(CellCoord::new(x, 62), TerrainKind::Road, 0);
+    }
+
+    // Edition-specific landmark cliff ridge well clear of bases and bridge corridors.
     if matches!(edition, EditionId::Mo | EditionId::Yr) {
-        for x in 34..39i16 {
-            grid.set_terrain(CellCoord::new(x, 22), TerrainKind::Cliff, 2);
+        for x in 52..=57i16 {
+            grid.set_terrain(CellCoord::new(x, 28), TerrainKind::Cliff, 2);
         }
     }
     grid
 }
 
-fn seed_ore_and_gems(world: &mut SimWorld) {
-    // Player gold ore patch right beside the Refinery at `(20, 24)` — immediately visible on screen!
-    for y in 27..30i16 {
-        for x in 15..19i16 {
+fn seed_ore_and_gems_96(world: &mut SimWorld) {
+    // Player gold ore patch beside NW Refinery at `(19, 24)` — immediately visible on screen.
+    for y in 28..=31i16 {
+        for x in 14..=17i16 {
             world.ore.set_ore(CellCoord::new(x, y), 10, false);
         }
     }
-    // Contested gem field beside the central bridge approach
-    for y in 26..29i16 {
-        for x in 32..36i16 {
-            world.ore.set_ore(CellCoord::new(x, y), 8, true);
+    // High-value Gems on the contested middle resource island (`x = 43..=45, 50..=52`).
+    for y in 47..=48i16 {
+        for x in (43..=45i16).chain(50..=52i16) {
+            world.ore.set_ore(CellCoord::new(x, y), 10, true);
         }
     }
-    // Enemy gold ore patch right beside the SE Refinery at `(42, 47)`
-    for y in 47..51i16 {
-        for x in 47..51i16 {
+    // Enemy gold ore patch beside SE Refinery at `(70, 75)`.
+    for y in 75..=78i16 {
+        for x in 76..=79i16 {
             world.ore.set_ore(CellCoord::new(x, y), 10, false);
         }
     }

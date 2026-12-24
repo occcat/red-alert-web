@@ -11,7 +11,7 @@ use ra_core::{
 };
 use ra_formats::{HvaFile, NormalMode, ShpFile, TmpFile, VxlFile};
 use ra_ini::{ArtRegistry, InfantrySequence, ResolvedArt, TechnoCategory};
-use ra_path::{BridgeKind, TerrainKind};
+use ra_path::{BridgeKind, MovementZone, TerrainKind};
 use ra_render::{
     bake_voxel_limbs_32_directions, build_westwood_normal_table, AtlasRegion, CameraViewport,
     FrameDrawBatch, HeadlessSoftwareRenderer, HouseColorPreset, HvaTransform3x4, LaserBeamCmd,
@@ -24,7 +24,7 @@ use ra_render::{
 use ra_sim::{
     SimWorld, UNIT_FLAG_AIRBORNE, UNIT_FLAG_BUILDING, UNIT_FLAG_CHRONO_FROZEN, UNIT_FLAG_CLOAKED,
     UNIT_FLAG_DEPLOYED, UNIT_FLAG_FORCE_SHIELD, UNIT_FLAG_HARVESTER, UNIT_FLAG_IRON_CURTAIN,
-    UNIT_FLAG_MIND_CONTROLLED, UNIT_FLAG_PRONE,
+    UNIT_FLAG_MIND_CONTROLLED, UNIT_FLAG_PRONE, UNIT_FLAG_REPAIRING,
 };
 
 use crate::editions::edition_ambient_tint;
@@ -33,6 +33,26 @@ use crate::editions::edition_ambient_tint;
 const VOXEL_BAKE_SCALE: f32 = 0.62;
 /// Canonical Westwood isometric sun vector for voxel directional shading and ground shadows.
 const VOXEL_SUN_DIR: [f32; 3] = [0.577_350_3, -0.577_350_3, 0.577_350_3];
+
+/// Interactive building placement cursor preview passed from `GameApp` into `TacticalVisuals`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlacementPreview {
+    pub origin: CellCoord,
+    pub width: u8,
+    pub height: u8,
+    pub valid: bool,
+    pub in_build_radius: bool,
+}
+
+/// Short-lived visual impact/explosion flash rendered over recent combat detonations.
+#[derive(Clone, Copy, Debug)]
+struct CombatImpactFx {
+    coord: CoordStruct,
+    owner_house: u8,
+    age_ticks: u16,
+    max_ticks: u16,
+    big: bool,
+}
 
 /// Active procedural fallback sprite handles packed into `R8AtlasPacker`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -43,6 +63,8 @@ struct SpriteCatalog {
     tile_ore: AtlasRegion,
     tile_gem: AtlasRegion,
     tile_bridge: AtlasRegion,
+    tile_placement_ok: AtlasRegion,
+    tile_placement_bad: AtlasRegion,
     infantry: AtlasRegion,
     tank: AtlasRegion,
     heavy_tank: AtlasRegion,
@@ -135,12 +157,74 @@ enum CachedTechnoArt {
     ProceduralFallback,
 }
 
+/// Zero-allocation numeric key identifying a techno's sprite cache slot `(edition, category, type_id)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct TechnoCacheKey {
+    edition: u8,
+    category: u8,
+    type_id: u16,
+}
+
+impl TechnoCacheKey {
+    #[inline]
+    const fn new(edition: u8, category: TechnoCategory, type_id: u16) -> Self {
+        let cat = match category {
+            TechnoCategory::Infantry => 0,
+            TechnoCategory::Vehicle => 1,
+            TechnoCategory::Aircraft => 2,
+            TechnoCategory::Building => 3,
+        };
+        Self {
+            edition,
+            category: cat,
+            type_id,
+        }
+    }
+
+    #[inline]
+    const fn cat_index(self) -> usize {
+        (self.category as usize) & 3
+    }
+
+    #[inline]
+    const fn type_index(self) -> usize {
+        self.type_id as usize
+    }
+}
+
+/// Pre-indexed cache slot avoiding per-frame string formatting, `BTreeMap` lookups, and
+/// `RulesRegistry::techno` case-folding allocations in the steady-state render loop.
+#[derive(Clone, Debug)]
+struct CachedTechnoSlot {
+    edition: u8,
+    name_sig: u64,
+    art: CachedTechnoArt,
+    is_power_consumer: bool,
+    is_factory: bool,
+    is_primary_cap: bool,
+    fallback_region: AtlasRegion,
+    fallback_anchor: [i16; 2],
+}
+
+/// Non-allocating FNV-1a 64-bit hash of an ASCII-lowercased techno type identifier.
+#[inline]
+fn hash_ascii_lower_u64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in s.as_bytes() {
+        h ^= u64::from(b.to_ascii_lowercase());
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 /// Complete per-app rendering state producing GPU `SpriteInstance` batches, `RGBA8` framebuffers,
 /// and `128×128` isometric diamond radar minimaps.
 #[derive(Clone, Debug)]
 pub struct TacticalVisuals {
     pub width: u32,
     pub height: u32,
+    pub map_w: u16,
+    pub map_h: u16,
     pub atlas: R8AtlasPacker,
     pub lut: PaletteLightingLut,
     /// Primary faction-remapped unit/building palette (`unit{th}.pal`).
@@ -151,6 +235,8 @@ pub struct TacticalVisuals {
     pub anim_palette_id: u8,
     /// Unremapped unit palette for `Remapable=no` civilian buildings & props.
     pub unit_unremapped_palette_id: u8,
+    /// Fixed unremapped tactical HUD overlay palette (green/red placement grid & UI markers).
+    pub hud_palette_id: u8,
     /// Active Westwood theater code (`TEMPERATE`, `SNOW`, `URBAN`, `NEWURBAN`, `DESERT`, `LUNAR`).
     pub theater: String,
     pub terrain_chunks: TerrainChunkGrid,
@@ -161,11 +247,16 @@ pub struct TacticalVisuals {
     pub radar: RadarMinimapSynthesizer,
     pub camera: TacticalCamera,
     pub radar_pings: Vec<RadarPing>,
+    combat_fx: Vec<CombatImpactFx>,
     cameo_palette: PaletteData,
     house_color_slots: BTreeMap<u8, u8>,
     sprites: SpriteCatalog,
     terrain_bank: TerrainAssetBank,
-    techno_cache: BTreeMap<String, CachedTechnoArt>,
+    /// Pre-indexed zero-allocation sprite art cache partitioned by `TechnoCategory` (`0..4`)
+    /// and indexed directly by `world.cold.type_id[idx]`.
+    techno_slots: [Vec<Option<CachedTechnoSlot>>; 4],
+    /// Telemetry counter incremented strictly on cache miss / lazy init (zero in steady state).
+    techno_cache_misses: u64,
     frame_counter: u64,
     last_radar_tick: Option<u32>,
     last_radar_origin: [i32; 2],
@@ -199,6 +290,7 @@ impl TacticalVisuals {
             iso_pal_id,
             anim_pal_id,
             unit_unremapped_pal_id,
+            hud_pal_id,
             cameo_palette,
             terrain_bank,
         ) = build_theater_resources(edition, &theater, &mut atlas, vfs);
@@ -219,12 +311,15 @@ impl TacticalVisuals {
         Self {
             width: w,
             height: h,
+            map_w,
+            map_h,
             atlas,
             lut,
             palette_id: unit_pal_id,
             iso_palette_id: iso_pal_id,
             anim_palette_id: anim_pal_id,
             unit_unremapped_palette_id: unit_unremapped_pal_id,
+            hud_palette_id: hud_pal_id,
             theater,
             terrain_chunks: TerrainChunkGrid::new(map_w, map_h),
             batcher: SceneBatcher::with_capacity(512),
@@ -234,11 +329,13 @@ impl TacticalVisuals {
             radar,
             camera,
             radar_pings: Vec::new(),
+            combat_fx: Vec::new(),
             cameo_palette,
             house_color_slots: BTreeMap::new(),
             sprites,
             terrain_bank,
-            techno_cache: BTreeMap::new(),
+            techno_slots: core::array::from_fn(|_| Vec::new()),
+            techno_cache_misses: 0,
             frame_counter: 0,
             last_radar_tick: None,
             last_radar_origin: [i32::MIN, i32::MIN],
@@ -265,10 +362,18 @@ impl TacticalVisuals {
 
     /// Returns the number of cached technos currently backed by authentic `.SHP` or `.VXL` assets.
     pub fn authentic_techno_cache_count(&self) -> usize {
-        self.techno_cache
-            .values()
-            .filter(|v| !matches!(v, CachedTechnoArt::ProceduralFallback))
+        self.techno_slots
+            .iter()
+            .flat_map(|slots| slots.iter())
+            .filter_map(|slot| slot.as_ref())
+            .filter(|slot| !matches!(slot.art, CachedTechnoArt::ProceduralFallback))
             .count()
+    }
+
+    /// Returns total techno sprite cache misses since creation or last theme reset (steady-state = 0/frame).
+    #[inline]
+    pub const fn techno_cache_misses(&self) -> u64 {
+        self.techno_cache_misses
     }
 
     /// Updates active theater (`TEMPERATE`/`SNOW`/`URBAN`/`NEWURBAN`/`DESERT`/`LUNAR`) and reloads assets.
@@ -305,6 +410,7 @@ impl TacticalVisuals {
             iso_pal_id,
             anim_pal_id,
             unit_unremapped_pal_id,
+            hud_pal_id,
             cameo_palette,
             terrain_bank,
         ) = build_theater_resources(edition, &self.theater, &mut atlas, vfs);
@@ -325,10 +431,16 @@ impl TacticalVisuals {
         self.iso_palette_id = iso_pal_id;
         self.anim_palette_id = anim_pal_id;
         self.unit_unremapped_palette_id = unit_unremapped_pal_id;
+        self.hud_palette_id = hud_pal_id;
         self.cameo_palette = cameo_palette;
         self.terrain_bank = terrain_bank;
-        self.techno_cache.clear();
+        for slots in &mut self.techno_slots {
+            slots.clear();
+        }
+        self.combat_fx.clear();
 
+        self.map_w = map_w;
+        self.map_h = map_h;
         self.terrain_chunks = TerrainChunkGrid::new(map_w, map_h);
         self.terrain_chunks.mark_all_dirty();
         let (min_px, max_px) = map_pixel_bounds(map_w, map_h);
@@ -341,6 +453,43 @@ impl TacticalVisuals {
         self.camera.snap_to_target();
         self.radar_pings.clear();
         self.last_radar_tick = None;
+    }
+
+    /// Resizes the active software framebuffer and camera viewport (`320..=1600` × `200..=1080`,
+    /// even-aligned) while preserving the camera center and without resetting the live match.
+    pub fn resize_viewport(&mut self, width: u32, height: u32) -> (u32, u32) {
+        let w = (width.clamp(320, 1600) & !1).max(320);
+        let h = (height.clamp(200, 1080) & !1).max(200);
+        if w == self.width && h == self.height {
+            return (w, h);
+        }
+        let old_w = self.width as i32;
+        let old_h = self.height as i32;
+        if let Ok(fb) = HeadlessSoftwareRenderer::new(w, h) {
+            self.software = fb;
+        }
+        self.width = w;
+        self.height = h;
+        self.camera.set_viewport_size(w as i32, h as i32);
+        self.camera
+            .pan_delta_px((old_w - w as i32) / 2, (old_h - h as i32) / 2);
+        self.camera.snap_to_target();
+        self.last_radar_tick = None;
+        (w, h)
+    }
+
+    /// Records a transient impact/explosion starburst flash at `coord`.
+    pub fn push_impact_fx(&mut self, coord: CoordStruct, owner_house: u8, big: bool) {
+        if self.combat_fx.len() >= 48 {
+            self.combat_fx.remove(0);
+        }
+        self.combat_fx.push(CombatImpactFx {
+            coord,
+            owner_house,
+            age_ticks: 0,
+            max_ticks: if big { 10 } else { 6 },
+            big,
+        });
     }
 
     /// Forces the radar minimap to resynthesize on the next `render_world` call.
@@ -372,17 +521,21 @@ impl TacticalVisuals {
         });
     }
 
-    /// Advances ping animations by one simulation tick.
+    /// Advances ping and combat impact animations by one simulation tick.
     pub fn step_visual_pings(&mut self) {
         for p in &mut self.radar_pings {
             p.age_ticks = p.age_ticks.saturating_add(1);
         }
         self.radar_pings.retain(|p| p.age_ticks < p.max_ticks);
+        for fx in &mut self.combat_fx {
+            fx.age_ticks = fx.age_ticks.saturating_add(1);
+        }
+        self.combat_fx.retain(|fx| fx.age_ticks < fx.max_ticks);
     }
 
     /// Builds the 3-pass `SpriteInstance` batch, rasterizes the RGBA8 battlefield framebuffer
-    /// (including lasers, selections, drag marquee, and optional F10 debug overlays), and updates
-    /// the `128×128` isometric diamond radar minimap.
+    /// (including lasers, selections, drag marquee, placement footprint, and optional F10 debug
+    /// overlays), and updates the `128×128` isometric diamond radar minimap.
     #[allow(clippy::too_many_arguments)]
     pub fn render_world(
         &mut self,
@@ -390,6 +543,7 @@ impl TacticalVisuals {
         player_house: u8,
         selected_units: &[GenerationalId],
         marquee: Option<([i32; 2], [i32; 2])>,
+        placement: Option<PlacementPreview>,
         alpha_q16: u16,
         shroud_revealed: bool,
         debug_overlay: bool,
@@ -612,10 +766,12 @@ impl TacticalVisuals {
             }
 
             let category = world.units.category_at(idx);
+            let raw_type_id = world.cold.type_id.get(idx).copied().unwrap_or(0);
+            let cache_key = TechnoCacheKey::new(world.edition as u8, category, raw_type_id);
             let type_name = world.entity_type_name(id).unwrap_or("");
-            let cache_key = format!("{}|{}", type_name.to_ascii_lowercase(), category as u8);
+            let name_sig = hash_ascii_lower_u64(type_name);
             self.ensure_techno_cached(
-                &cache_key, type_name, category, world, vfs, art, th_char, th_ext,
+                cache_key, name_sig, type_name, category, idx, world, vfs, art, th_char, th_ext,
             );
 
             let mut flags = SpriteFlags::NONE;
@@ -678,16 +834,19 @@ impl TacticalVisuals {
             );
             let tur_dir = lerp_angle_256(prev_tur_dir, curr_tur_dir, i32::from(alpha_q16), 65_536);
 
-            // Emit authentic `.VXL`/`.SHP` sprites (or procedural fallback in zero-asset mode)
-            // without cloning heavy cached `ShpFile`/`PackedVoxelHull32` payloads per frame.
-            let is_infantry_shp = matches!(
-                self.techno_cache.get(&cache_key),
-                Some(CachedTechnoArt::InfantryShp { .. })
-            );
-            let is_vehicle_shp = matches!(
-                self.techno_cache.get(&cache_key),
-                Some(CachedTechnoArt::VehicleShp { .. })
-            );
+            // Emit authentic `.VXL`/`.SHP` sprites (or pre-resolved procedural fallback) via O(1)
+            // flat slice lookup with zero per-entity heap allocations in the steady-state loop.
+            let (is_infantry_shp, is_vehicle_shp, is_power_consumer, is_factory, is_primary_cap) =
+                match self.get_techno_slot(cache_key) {
+                    Some(slot) => (
+                        matches!(slot.art, CachedTechnoArt::InfantryShp { .. }),
+                        matches!(slot.art, CachedTechnoArt::VehicleShp { .. }),
+                        slot.is_power_consumer,
+                        slot.is_factory,
+                        slot.is_primary_cap,
+                    ),
+                    None => (false, false, false, false, false),
+                };
             let (sel_region, sel_anchor) = if is_infantry_shp {
                 let is_deployed = world.units.has_flag(idx, UNIT_FLAG_DEPLOYED);
                 let is_prone = world.units.has_flag(idx, UNIT_FLAG_PRONE);
@@ -698,7 +857,7 @@ impl TacticalVisuals {
                     || world.cold.has_move_order.get(idx).copied().unwrap_or(0) != 0;
 
                 let (body_reg, shadow_reg, is_remappable) = self.fetch_infantry_shp_frame(
-                    &cache_key,
+                    cache_key,
                     body_dir,
                     world.tick,
                     is_deployed,
@@ -753,7 +912,7 @@ impl TacticalVisuals {
                 (body_reg, [0, 0])
             } else if is_vehicle_shp {
                 let (body_reg, shadow_reg, is_remappable) =
-                    self.fetch_vehicle_shp_frame(&cache_key, body_dir);
+                    self.fetch_vehicle_shp_frame(cache_key, body_dir);
                 let pal = if is_remappable {
                     unit_pal_id
                 } else {
@@ -800,7 +959,10 @@ impl TacticalVisuals {
 
                 (body_reg, [0, 0])
             } else {
-                match self.techno_cache.get(&cache_key) {
+                let slot_opt = self.techno_slots[cache_key.cat_index()]
+                    .get(cache_key.type_index())
+                    .and_then(|s| s.as_ref());
+                match slot_opt.map(|s| &s.art) {
                     Some(CachedTechnoArt::Voxel {
                         hull,
                         turret,
@@ -944,9 +1106,11 @@ impl TacticalVisuals {
                         (body_reg, anchor)
                     }
                     _ => {
-                        // Procedural zero-asset fallback.
-                        let (region, anchor) =
-                            pick_sprite_for_unit(&sprites, category, type_name, idx, world);
+                        // Pre-resolved procedural zero-asset fallback (zero per-frame string allocs).
+                        let (region, anchor) = match slot_opt {
+                            Some(slot) => (slot.fallback_region, slot.fallback_anchor),
+                            None => (sprites.tank, [-12, -13]),
+                        };
                         self.items_scratch.push(RenderableItem {
                             world_coord: ground_coord,
                             z_layer_bias: -16,
@@ -979,7 +1143,11 @@ impl TacticalVisuals {
             let hp_q8 = ((i64::from(hp) * 255) / i64::from(max_hp)).clamp(0, 255) as u8;
             let sp = world_to_screen_px(interp_coord);
 
-            if is_selected || hp < max_hp || debug_overlay {
+            let is_repairing = is_building && world.units.has_flag(idx, UNIT_FLAG_REPAIRING);
+            let house_low_power = !is_enemy && house_vis.is_some_and(|h| h.low_power);
+            let is_power_consumer = is_building && is_power_consumer;
+
+            if is_selected || hp < max_hp || is_repairing || debug_overlay {
                 let raw_w = sel_region.width.max(14);
                 let raw_h = sel_region.height.max(12);
                 let box_w = if is_building {
@@ -1001,12 +1169,32 @@ impl TacticalVisuals {
                 let sx = sprite_x + (i32::from(raw_w) - i32::from(box_w)) / 2;
                 let sy = sprite_y + (i32::from(raw_h) - i32::from(box_h)) / 2;
 
-                let bracket_rgba = if is_selected {
+                let bracket_rgba = if is_repairing {
+                    [72, 236, 255, 255]
+                } else if is_selected && is_enemy {
+                    [255, 84, 84, 255]
+                } else if is_selected && house_low_power && is_power_consumer {
+                    [255, 168, 48, 255]
+                } else if is_selected {
                     [255, 240, 80, 255]
                 } else if is_enemy {
                     [240, 80, 80, 190]
                 } else {
                     [90, 220, 160, 180]
+                };
+                let pip_count = if is_selected {
+                    if is_building {
+                        u8::from(is_primary_cap)
+                    } else {
+                        3
+                    }
+                } else {
+                    0
+                };
+                let pips_filled = if is_building {
+                    u8::from(pip_count > 0 && !house_low_power)
+                } else {
+                    world.cold.veterancy.get(idx).copied().unwrap_or(0)
                 };
                 self.selections_scratch.push(SelectionBoxCmd {
                     x: sx - 2,
@@ -1015,10 +1203,65 @@ impl TacticalVisuals {
                     height: box_h.saturating_add(4),
                     hp_ratio_q8: hp_q8,
                     bracket_rgba,
-                    show_hp_bar: is_selected || hp < max_hp,
-                    pip_count: if is_selected { 3 } else { 0 },
-                    pips_filled: world.cold.veterancy.get(idx).copied().unwrap_or(0),
+                    show_hp_bar: is_selected || hp < max_hp || is_repairing,
+                    pip_count,
+                    pips_filled,
                 });
+
+                // Repairing status indicator (pulsing wrench/cross above selected or repairing building).
+                if is_repairing && (world.tick / 4).is_multiple_of(2) {
+                    let cx = sx + i32::from(box_w) / 2;
+                    let cy = sy - 14;
+                    self.lasers_scratch.push(LaserBeamCmd {
+                        start_px: [cx - 5, cy],
+                        end_px: [cx + 5, cy],
+                        inner_rgba: [220, 255, 255, 255],
+                        outer_rgba: [48, 210, 255, 190],
+                        thickness: 2,
+                        additive: false,
+                    });
+                    self.lasers_scratch.push(LaserBeamCmd {
+                        start_px: [cx, cy - 5],
+                        end_px: [cx, cy + 5],
+                        inner_rgba: [220, 255, 255, 255],
+                        outer_rgba: [48, 210, 255, 190],
+                        thickness: 2,
+                        additive: false,
+                    });
+                }
+
+                // Selected friendly factory rally line & beacon.
+                if is_selected && is_building && !is_enemy && is_factory {
+                    if let Some(rally_cell) = house_vis.and_then(|h| h.rally_point) {
+                        let rp = world_to_screen_px(rally_cell.to_lepton_center(0));
+                        let start = [sp.x - viewport.origin_x, sp.y - viewport.origin_y];
+                        let end = [rp.x - viewport.origin_x, rp.y - viewport.origin_y];
+                        self.lasers_scratch.push(LaserBeamCmd {
+                            start_px: start,
+                            end_px: end,
+                            inner_rgba: [120, 255, 160, 230],
+                            outer_rgba: [32, 180, 80, 140],
+                            thickness: 1,
+                            additive: false,
+                        });
+                        self.lasers_scratch.push(LaserBeamCmd {
+                            start_px: [end[0], end[1]],
+                            end_px: [end[0], end[1] - 12],
+                            inner_rgba: [255, 240, 96, 255],
+                            outer_rgba: [64, 220, 120, 180],
+                            thickness: 2,
+                            additive: false,
+                        });
+                        self.lasers_scratch.push(LaserBeamCmd {
+                            start_px: [end[0], end[1] - 12],
+                            end_px: [end[0] + 8, end[1] - 9],
+                            inner_rgba: [255, 240, 96, 255],
+                            outer_rgba: [64, 220, 120, 180],
+                            thickness: 2,
+                            additive: false,
+                        });
+                    }
+                }
             }
 
             // Active firing tracer / Prism / Tesla beam visual when unit has live target & just fired.
@@ -1033,11 +1276,11 @@ impl TacticalVisuals {
                         target_px.y - viewport.origin_y - 6,
                     ];
                     let (inner, outer) = if house == player_house {
-                        ([220, 255, 255, 240], [48, 196, 255, 160])
+                        ([230, 255, 255, 245], [56, 206, 255, 175])
                     } else {
-                        ([255, 220, 200, 240], [255, 64, 64, 160])
+                        ([255, 228, 180, 245], [255, 68, 56, 175])
                     };
-                    if world.units.cooldown[idx].is_multiple_of(4) {
+                    if world.units.cooldown[idx] % 3 != 1 {
                         self.lasers_scratch.push(LaserBeamCmd {
                             start_px: start,
                             end_px: end,
@@ -1093,17 +1336,147 @@ impl TacticalVisuals {
                 world.projectiles.pos_y[p_idx],
                 world.projectiles.pos_z[p_idx],
             );
+            let owner_h = world.projectiles.owner_house[p_idx];
             self.items_scratch.push(RenderableItem {
                 world_coord: pcoord,
                 z_layer_bias: 2048,
                 region: proj_reg,
                 anchor_offset_px: proj_anchor,
                 palette_id: proj_pal,
-                house_id: world.projectiles.owner_house[p_idx],
+                house_id: owner_h,
                 shade_level: 28,
                 flags: SpriteFlags::ADDITIVE_FX,
                 pass: RenderPass::TranslucentAndHud,
             });
+            // Visible ballistic shell / missile tracer streak so artillery & tank rounds read clearly.
+            let tail_coord = CoordStruct::new(
+                pcoord
+                    .x
+                    .saturating_sub(world.projectiles.vel_x[p_idx].saturating_mul(2)),
+                pcoord
+                    .y
+                    .saturating_sub(world.projectiles.vel_y[p_idx].saturating_mul(2)),
+                (pcoord.z - world.projectiles.vel_z[p_idx]).max(0),
+            );
+            let head_px = world_to_screen_px(pcoord);
+            let tail_px = world_to_screen_px(tail_coord);
+            let (inner, outer) = if owner_h == player_house {
+                ([255, 250, 190, 255], [255, 176, 48, 200])
+            } else {
+                ([255, 210, 180, 255], [255, 72, 48, 200])
+            };
+            self.lasers_scratch.push(LaserBeamCmd {
+                start_px: [tail_px.x - viewport.origin_x, tail_px.y - viewport.origin_y],
+                end_px: [head_px.x - viewport.origin_x, head_px.y - viewport.origin_y],
+                inner_rgba: inner,
+                outer_rgba: outer,
+                thickness: 2,
+                additive: true,
+            });
+        }
+
+        // Recent combat detonation starbursts.
+        for fx in &self.combat_fx {
+            let p = world_to_screen_px(fx.coord);
+            let sx = p.x - viewport.origin_x;
+            let sy = p.y - viewport.origin_y;
+            let radius = if fx.big {
+                6 + i32::from(fx.age_ticks) * 2
+            } else {
+                4 + i32::from(fx.age_ticks)
+            };
+            let fade = 255u8.saturating_sub((fx.age_ticks.min(fx.max_ticks) * 24) as u8);
+            let inner = if fx.big {
+                [255, 240, 160, fade]
+            } else if fx.owner_house == player_house {
+                [220, 250, 255, fade]
+            } else {
+                [255, 200, 140, fade]
+            };
+            let outer = if fx.big {
+                [255, 96, 32, fade / 2]
+            } else {
+                [255, 140, 40, fade / 2]
+            };
+            for (dx, dy) in [
+                (radius, 0),
+                (0, radius),
+                (radius * 2 / 3, radius * 2 / 3),
+                (radius * 2 / 3, -radius * 2 / 3),
+            ] {
+                self.lasers_scratch.push(LaserBeamCmd {
+                    start_px: [sx - dx, sy - dy],
+                    end_px: [sx + dx, sy + dy],
+                    inner_rgba: inner,
+                    outer_rgba: outer,
+                    thickness: if fx.big { 2 } else { 1 },
+                    additive: true,
+                });
+            }
+        }
+
+        // Interactive building placement isometric `fw × fh` footprint preview (green valid / red blocked).
+        if let Some(preview) = placement {
+            let hud_pal = self.hud_palette_id;
+            let fw = preview.width.max(1);
+            let fh = preview.height.max(1);
+            for dy in 0..i16::from(fh) {
+                for dx in 0..i16::from(fw) {
+                    let cell = CellCoord::new(preview.origin.x + dx, preview.origin.y + dy);
+                    let cell_ok = preview.in_build_radius
+                        && world.grid.in_bounds(cell)
+                        && world.grid.is_passable(cell, MovementZone::Ground, false);
+                    let elev = if world.grid.in_bounds(cell) {
+                        i32::from(world.grid.elevation_at(cell)) * 104
+                    } else {
+                        0
+                    };
+                    let region = if cell_ok {
+                        sprites.tile_placement_ok
+                    } else {
+                        sprites.tile_placement_bad
+                    };
+                    self.items_scratch.push(RenderableItem {
+                        world_coord: cell.to_lepton_center(elev),
+                        z_layer_bias: 3072,
+                        region,
+                        anchor_offset_px: [
+                            -(ISO_TILE_WIDTH / 2) as i16,
+                            -(ISO_TILE_HEIGHT / 2) as i16,
+                        ],
+                        palette_id: hud_pal,
+                        house_id: 0,
+                        shade_level: NEUTRAL_SHADE_LEVEL,
+                        flags: SpriteFlags::STEALTH_ALPHA.union(SpriteFlags::SELECTION_HUD),
+                        pass: RenderPass::TranslucentAndHud,
+                    });
+
+                    let center = world_to_screen_px(cell.to_lepton_center(elev));
+                    let cx = center.x - viewport.origin_x;
+                    let cy = center.y - viewport.origin_y;
+                    let top = [cx, cy - ISO_TILE_HEIGHT / 2];
+                    let right = [cx + ISO_TILE_WIDTH / 2, cy];
+                    let bottom = [cx, cy + ISO_TILE_HEIGHT / 2];
+                    let left = [cx - ISO_TILE_WIDTH / 2, cy];
+                    let (inner, outer) = if cell_ok && preview.valid {
+                        ([110, 255, 145, 245], [32, 196, 84, 165])
+                    } else if cell_ok {
+                        ([245, 220, 96, 230], [200, 140, 32, 150])
+                    } else {
+                        ([255, 96, 96, 245], [210, 32, 32, 175])
+                    };
+                    for (a, b) in [(top, right), (right, bottom), (bottom, left), (left, top)] {
+                        self.lasers_scratch.push(LaserBeamCmd {
+                            start_px: a,
+                            end_px: b,
+                            inner_rgba: inner,
+                            outer_rgba: outer,
+                            thickness: 1,
+                            additive: false,
+                        });
+                    }
+                }
+            }
         }
 
         // 3. Build 3-pass SpriteInstance batches.
@@ -1166,39 +1539,57 @@ impl TacticalVisuals {
         }
     }
 
+    #[inline]
+    fn get_techno_slot(&self, key: TechnoCacheKey) -> Option<&CachedTechnoSlot> {
+        self.techno_slots[key.cat_index()]
+            .get(key.type_index())
+            .and_then(|s| s.as_ref())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn ensure_techno_cached(
         &mut self,
-        cache_key: &str,
+        cache_key: TechnoCacheKey,
+        name_sig: u64,
         type_name: &str,
         category: TechnoCategory,
+        entity_idx: usize,
         world: &SimWorld,
         vfs: &MemoryVfs,
         art: &ArtRegistry,
         th_char: char,
         th_ext: &str,
     ) {
-        if let Some(existing) = self.techno_cache.get(cache_key) {
-            let valid = match existing {
-                CachedTechnoArt::Voxel { hull, .. } => {
-                    self.atlas.is_region_valid(hull.body_regions[0])
+        if let Some(existing) = self.get_techno_slot(cache_key) {
+            if existing.edition == cache_key.edition && existing.name_sig == name_sig {
+                let valid = match &existing.art {
+                    CachedTechnoArt::Voxel { hull, .. } => {
+                        self.atlas.is_region_valid(hull.body_regions[0])
+                    }
+                    CachedTechnoArt::BuildingShp { healthy, .. } => {
+                        self.atlas.is_region_valid(*healthy)
+                    }
+                    CachedTechnoArt::InfantryShp { .. }
+                    | CachedTechnoArt::VehicleShp { .. }
+                    | CachedTechnoArt::ProceduralFallback => true,
+                };
+                if valid {
+                    return;
                 }
-                CachedTechnoArt::BuildingShp { healthy, .. } => {
-                    self.atlas.is_region_valid(*healthy)
-                }
-                CachedTechnoArt::InfantryShp { .. }
-                | CachedTechnoArt::VehicleShp { .. }
-                | CachedTechnoArt::ProceduralFallback => true,
-            };
-            if valid {
-                return;
             }
         }
 
-        let resolved: ResolvedArt = match world.rules.techno(type_name) {
+        self.techno_cache_misses = self.techno_cache_misses.saturating_add(1);
+        let techno_opt = world.rules.techno(type_name);
+        let is_power_consumer = techno_opt.is_some_and(|t| t.power < 0);
+        let is_factory = techno_opt.is_some_and(|t| t.factory.is_some());
+        let is_primary_cap = techno_opt.is_some_and(|t| t.factory.is_some() || t.construction_yard);
+        let resolved: ResolvedArt = match techno_opt {
             Some(tr) => art.resolve_for_techno(tr),
             None => art.resolve_by_id(type_name),
         };
+        let (fallback_region, fallback_anchor) =
+            pick_sprite_for_unit(&self.sprites, category, type_name, entity_idx, world);
 
         let entry = match category {
             TechnoCategory::Building => {
@@ -1210,7 +1601,21 @@ impl TacticalVisuals {
             }
         };
 
-        self.techno_cache.insert(cache_key.to_owned(), entry);
+        let slots = &mut self.techno_slots[cache_key.cat_index()];
+        let tid = cache_key.type_index();
+        if tid >= slots.len() {
+            slots.resize_with(tid + 1, || None);
+        }
+        slots[tid] = Some(CachedTechnoSlot {
+            edition: cache_key.edition,
+            name_sig,
+            art: entry,
+            is_power_consumer,
+            is_factory,
+            is_primary_cap,
+            fallback_region,
+            fallback_anchor,
+        });
     }
 
     fn load_building_art(
@@ -1503,7 +1908,7 @@ impl TacticalVisuals {
     #[allow(clippy::too_many_arguments)]
     fn fetch_infantry_shp_frame(
         &mut self,
-        cache_key: &str,
+        cache_key: TechnoCacheKey,
         body_dir: Dir256,
         tick: u32,
         is_deployed: bool,
@@ -1511,15 +1916,21 @@ impl TacticalVisuals {
         is_firing: bool,
         is_moving: bool,
     ) -> (AtlasRegion, Option<AtlasRegion>, bool) {
-        let Some(CachedTechnoArt::InfantryShp {
-            shp,
-            body_count,
-            has_shadow_half,
-            sequence,
-            packed_body,
-            packed_shadow,
-            is_remappable,
-        }) = self.techno_cache.get_mut(cache_key)
+        let cat_idx = cache_key.cat_index();
+        let type_idx = cache_key.type_index();
+        let Some(Some(CachedTechnoSlot {
+            art:
+                CachedTechnoArt::InfantryShp {
+                    shp,
+                    body_count,
+                    has_shadow_half,
+                    sequence,
+                    packed_body,
+                    packed_shadow,
+                    is_remappable,
+                },
+            ..
+        })) = self.techno_slots[cat_idx].get_mut(type_idx)
         else {
             return (self.sprites.infantry, None, true);
         };
@@ -1589,17 +2000,23 @@ impl TacticalVisuals {
 
     fn fetch_vehicle_shp_frame(
         &mut self,
-        cache_key: &str,
+        cache_key: TechnoCacheKey,
         body_dir: Dir256,
     ) -> (AtlasRegion, Option<AtlasRegion>, bool) {
-        let Some(CachedTechnoArt::VehicleShp {
-            shp,
-            body_count,
-            has_shadow_half,
-            packed_body,
-            packed_shadow,
-            is_remappable,
-        }) = self.techno_cache.get_mut(cache_key)
+        let cat_idx = cache_key.cat_index();
+        let type_idx = cache_key.type_index();
+        let Some(Some(CachedTechnoSlot {
+            art:
+                CachedTechnoArt::VehicleShp {
+                    shp,
+                    body_count,
+                    has_shadow_half,
+                    packed_body,
+                    packed_shadow,
+                    is_remappable,
+                },
+            ..
+        })) = self.techno_slots[cat_idx].get_mut(type_idx)
         else {
             return (self.sprites.tank, None, true);
         };
@@ -1767,6 +2184,7 @@ fn build_theater_resources(
     u8,
     u8,
     u8,
+    u8,
     PaletteData,
     TerrainAssetBank,
 ) {
@@ -1811,6 +2229,7 @@ fn build_theater_resources(
     let iso_pal_id = lut.add_unremapped_palette(iso_pal);
     let anim_pal_id = lut.add_unremapped_palette(anim_pal);
     let unit_unremapped_pal_id = lut.add_unremapped_palette(unit_pal);
+    let hud_pal_id = lut.add_unremapped_palette(build_hud_overlay_palette());
 
     let terrain_bank = load_terrain_asset_bank(atlas, vfs, th_ext);
     (
@@ -1819,9 +2238,28 @@ fn build_theater_resources(
         iso_pal_id,
         anim_pal_id,
         unit_unremapped_pal_id,
+        hud_pal_id,
         cameo_palette,
         terrain_bank,
     )
+}
+
+fn build_hud_overlay_palette() -> PaletteData {
+    let mut rgb = vec![0u8; 256 * 3];
+    let colors: &[(usize, [u8; 3])] = &[
+        (1, [48, 224, 96]),   // valid placement fill
+        (2, [156, 255, 176]), // valid placement border
+        (3, [236, 56, 56]),   // blocked placement fill
+        (4, [255, 156, 156]), // blocked placement border
+        (5, [255, 228, 72]),  // gold highlight
+        (6, [64, 228, 255]),  // cyan repair/rally
+    ];
+    for &(idx, c) in colors {
+        rgb[idx * 3] = c[0];
+        rgb[idx * 3 + 1] = c[1];
+        rgb[idx * 3 + 2] = c[2];
+    }
+    PaletteData::from_rgb8(&rgb).unwrap_or_else(|_| PaletteData::synthetic_ra2())
 }
 
 fn load_palette_from_vfs(vfs: &MemoryVfs, candidates: &[String]) -> Option<PaletteData> {
@@ -2560,6 +2998,8 @@ fn pack_procedural_sprites(atlas: &mut R8AtlasPacker) -> SpriteCatalog {
         tile_ore: pack_diamond_tile(atlas, 102, 109, 46),
         tile_gem: pack_diamond_tile(atlas, 118, 125, 46),
         tile_bridge: pack_diamond_tile(atlas, 74, 78, 68),
+        tile_placement_ok: pack_diamond_tile(atlas, 1, 2, 2),
+        tile_placement_bad: pack_diamond_tile(atlas, 3, 4, 4),
         infantry: pack_box_sprite(atlas, 12, 16, 18, 136, 148),
         tank: pack_vehicle_sprite(atlas, 24, 20, 18, 134, 140),
         heavy_tank: pack_vehicle_sprite(atlas, 28, 24, 17, 132, 142),

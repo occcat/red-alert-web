@@ -635,13 +635,13 @@ pub fn build_builtin_campaign_ir(
          Player={player}\n\
          Official=yes\n\
          [Map]\n\
-         Size=0,0,48,48\n\
-         LocalSize=2,2,44,44\n\
+         Size=0,0,96,96\n\
+         LocalSize=4,4,88,88\n\
          Theater={theater}\n\
          [Waypoints]\n\
-         0=10010\n\
-         1=16014\n\
-         2=32032\n\
+         0=22022\n\
+         1=28028\n\
+         2=70070\n\
          [VariableNames]\n\
          0=IntroComplete,0\n\
          1=WaveCount,0\n\

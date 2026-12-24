@@ -8,15 +8,16 @@ use std::sync::Arc;
 use ra_core::{
     atan2_dir256, Blake3Hasher, CellCoord, CoordStruct, Dir256, EditionId, EntityBlackboard,
     GenerationalId, MissionBlackboard, ModCrateDef, ModSuperWeaponDef, ModUnitDef, ModWarheadDef,
-    ModWeaponDef, SimAction, SimRng, SimWorldBridge, VisualRng, LEPTONS_PER_CELL, LEVEL_HEIGHT,
+    ModWeaponDef, SimAction, SimRng, SimWorldBridge, VisualRng, BRIDGE_HEIGHT, LEPTONS_PER_CELL,
+    LEVEL_HEIGHT,
 };
 use ra_ini::{
     IniDocument, LocomotorKind as IniLocomotorKind, MissionIr, RulesRegistry, SuperWeaponType,
     TechnoCategory,
 };
 use ra_path::{
-    PassabilityGrid, PathfindingEngine, SpatialBitsetIndex, SpatialEntry, ThreatQuery, MAX_HOUSES,
-    TARGET_STEALTHED,
+    BridgeKind, MovementZone, PassabilityGrid, PathfindingEngine, SpatialBitsetIndex, SpatialEntry,
+    ThreatQuery, MAX_HOUSES, TARGET_STEALTHED,
 };
 
 use crate::combat::{
@@ -33,8 +34,8 @@ use crate::ecs::{
     UNIT_FLAG_AIRBORNE, UNIT_FLAG_ALIVE, UNIT_FLAG_BUILDING, UNIT_FLAG_CHRONO_FROZEN,
     UNIT_FLAG_CLOAKED, UNIT_FLAG_CRUSHER, UNIT_FLAG_DEPLOYED, UNIT_FLAG_EMP_DISABLED,
     UNIT_FLAG_FORCE_SHIELD, UNIT_FLAG_GARRISONED, UNIT_FLAG_HARVESTER, UNIT_FLAG_IMMUNE_PSIONICS,
-    UNIT_FLAG_IRON_CURTAIN, UNIT_FLAG_MIND_CONTROLLED, UNIT_FLAG_OPEN_TOPPED, UNIT_FLAG_REPAIRING,
-    UNIT_FLAG_SENSORS, UNIT_FLAG_SUBMERGED,
+    UNIT_FLAG_IRON_CURTAIN, UNIT_FLAG_MIND_CONTROLLED, UNIT_FLAG_ON_BRIDGE, UNIT_FLAG_OPEN_TOPPED,
+    UNIT_FLAG_REPAIRING, UNIT_FLAG_SENSORS, UNIT_FLAG_SUBMERGED,
 };
 use crate::extensions::{
     ActiveSuperWeaponEffect, AttachEffectInstance, EditionExtensions, EmpState, GarrisonKind,
@@ -779,56 +780,58 @@ impl SimWorld {
         // Killer rewards: veterancy XP, Bounty credits, and Mental Omega Reverse Engineering!
         if let Some(kidx) = self.units.resolve_index(killer) {
             let killer_house = self.units.house_id[kidx];
-            let victim_cost = rules_opt.as_ref().map_or(200, |r| r.cost.max(50));
-            let killer_type = self
-                .type_names
-                .get(self.cold.type_id[kidx] as usize)
-                .cloned()
-                .unwrap_or_default();
-            let killer_rules = self.rules.techno(&killer_type).cloned();
-            let killer_cost = killer_rules.as_ref().map_or(300, |r| r.cost.max(100));
+            if self.is_hostile(killer_house, house_id) {
+                let victim_cost = rules_opt.as_ref().map_or(200, |r| r.cost.max(50));
+                let killer_type = self
+                    .type_names
+                    .get(self.cold.type_id[kidx] as usize)
+                    .cloned()
+                    .unwrap_or_default();
+                let killer_rules = self.rules.techno(&killer_type).cloned();
+                let killer_cost = killer_rules.as_ref().map_or(300, |r| r.cost.max(100));
 
-            if let Some(new_rank) = award_kill_xp(
-                kidx,
-                victim_cost,
-                killer_cost,
-                self.rules.general.veteran_ratio_permille,
-                &mut self.units,
-                &mut self.cold,
-            ) {
-                self.events.push(SimEvent::UnitPromoted {
-                    entity: killer,
-                    rank: new_rank,
-                });
-            }
-
-            if let Some(kh) = self.houses.get_mut(usize::from(killer_house)) {
-                kh.units_killed = kh.units_killed.saturating_add(1);
-                // Bounty check (killer has `bounty` or victim grants `bounty_value`).
-                let bounty_amt = if killer_rules.as_ref().is_some_and(|r| r.bounty) {
-                    (victim_cost / 4).max(25)
-                } else if let Some(ref vr) = rules_opt {
-                    vr.bounty_value.max(0)
-                } else {
-                    0
-                };
-                if bounty_amt > 0 {
-                    kh.add_credits(bounty_amt);
-                    self.events.push(SimEvent::BountyAwarded {
-                        house: killer_house,
-                        credits: bounty_amt,
+                if let Some(new_rank) = award_kill_xp(
+                    kidx,
+                    victim_cost,
+                    killer_cost,
+                    self.rules.general.veteran_ratio_permille,
+                    &mut self.units,
+                    &mut self.cold,
+                ) {
+                    self.events.push(SimEvent::UnitPromoted {
+                        entity: killer,
+                        rank: new_rank,
                     });
                 }
 
-                // Mental Omega / Ares Reverse Engineering unlock when destroying eligible enemy tech.
-                if let Some(ref vr) = rules_opt {
-                    if vr.can_be_reversed && killer_house != house_id {
-                        let unlocked = norm_id.clone();
-                        if kh.reverse_engineered.insert(unlocked.clone()) {
-                            self.events.push(SimEvent::ReverseEngineered {
-                                house: killer_house,
-                                unlocked_type: unlocked,
-                            });
+                if let Some(kh) = self.houses.get_mut(usize::from(killer_house)) {
+                    kh.units_killed = kh.units_killed.saturating_add(1);
+                    // Bounty check (killer has `bounty` or victim grants `bounty_value`).
+                    let bounty_amt = if killer_rules.as_ref().is_some_and(|r| r.bounty) {
+                        (victim_cost / 4).max(25)
+                    } else if let Some(ref vr) = rules_opt {
+                        vr.bounty_value.max(0)
+                    } else {
+                        0
+                    };
+                    if bounty_amt > 0 {
+                        kh.add_credits(bounty_amt);
+                        self.events.push(SimEvent::BountyAwarded {
+                            house: killer_house,
+                            credits: bounty_amt,
+                        });
+                    }
+
+                    // Mental Omega / Ares Reverse Engineering unlock when destroying eligible enemy tech.
+                    if let Some(ref vr) = rules_opt {
+                        if vr.can_be_reversed {
+                            let unlocked = norm_id.clone();
+                            if kh.reverse_engineered.insert(unlocked.clone()) {
+                                self.events.push(SimEvent::ReverseEngineered {
+                                    house: killer_house,
+                                    unlocked_type: unlocked,
+                                });
+                            }
                         }
                     }
                 }
@@ -1149,35 +1152,59 @@ impl SimWorld {
                 on_bridge,
                 group_id,
             } => {
+                let dest_on_bridge = *on_bridge || self.is_bridge_deck_only_cell(dest.to_cell());
                 for &id in units {
                     if let Some(idx) = self.units.resolve_index(id) {
                         self.cold.move_dest_x[idx] = dest.x;
                         self.cold.move_dest_y[idx] = dest.y;
-                        self.cold.move_dest_on_bridge[idx] = u8::from(*on_bridge);
+                        self.cold.move_dest_on_bridge[idx] = u8::from(dest_on_bridge);
                         self.cold.has_move_order[idx] = 1;
                         self.cold.group_id[idx] = *group_id;
                         self.cold.mission_state[idx] = MissionState::Move as u8;
                         self.units.target_id[idx] = GenerationalId::INVALID.to_u64();
+                        self.reset_locomotor_stuck(idx);
                     }
                 }
             }
             SimCommand::AttackMove { units, dest } => {
+                let dest_on_bridge = self.is_bridge_deck_only_cell(dest.to_cell());
                 for &id in units {
                     if let Some(idx) = self.units.resolve_index(id) {
                         self.cold.move_dest_x[idx] = dest.x;
                         self.cold.move_dest_y[idx] = dest.y;
-                        self.cold.move_dest_on_bridge[idx] = 0;
+                        self.cold.move_dest_on_bridge[idx] = u8::from(dest_on_bridge);
                         self.cold.has_move_order[idx] = 1;
                         self.cold.group_id[idx] = 1;
                         self.cold.mission_state[idx] = MissionState::AttackMove as u8;
+                        self.reset_locomotor_stuck(idx);
                     }
                 }
             }
             SimCommand::AttackTarget { units, target } => {
+                let target_pos = self.units.resolve_index(*target).map(|tidx| {
+                    (
+                        self.units.coord_at(tidx),
+                        self.units.has_flag(tidx, UNIT_FLAG_ON_BRIDGE),
+                    )
+                });
+                let use_group = u8::from(units.len() > 1);
                 for &id in units {
                     if let Some(idx) = self.units.resolve_index(id) {
                         self.units.target_id[idx] = target.to_u64();
                         self.cold.mission_state[idx] = MissionState::Attack as u8;
+                        if let Some((tcoord, ton_bridge)) = target_pos {
+                            let range = self.units.range_leptons[idx].max(0) as u32;
+                            if self.units.coord_at(idx).distance_2d(tcoord) > range {
+                                self.cold.move_dest_x[idx] = tcoord.x;
+                                self.cold.move_dest_y[idx] = tcoord.y;
+                                self.cold.move_dest_on_bridge[idx] = u8::from(ton_bridge);
+                                self.cold.has_move_order[idx] = 1;
+                                self.cold.group_id[idx] = use_group;
+                                self.reset_locomotor_stuck(idx);
+                            } else {
+                                self.cold.has_move_order[idx] = 0;
+                            }
+                        }
                     }
                 }
             }
@@ -1195,7 +1222,13 @@ impl SimWorld {
                 let build_speed = self.rules.general.build_speed_permille;
                 if let Some(house) = self.houses.get_mut(usize::from(*house_id)) {
                     if house.can_produce(&tr) {
-                        house.queues[q_kind.index()].enqueue(&tr.id, tr.cost, build_speed);
+                        let factory_count = house.factory_count_for(q_kind, &self.rules);
+                        house.queues[q_kind.index()].enqueue_with_factories(
+                            &tr.id,
+                            tr.cost,
+                            build_speed,
+                            factory_count,
+                        );
                     }
                 }
             }
@@ -1473,12 +1506,19 @@ impl SimWorld {
     }
 
     fn step_skirmish_ai(&mut self) {
+        for dir in &mut self.ai_directors {
+            dir.train_cooldown_ticks = dir.train_cooldown_ticks.saturating_sub(1);
+            dir.wave_cooldown_ticks = dir.wave_cooldown_ticks.saturating_sub(1);
+        }
+
         let directors = self.ai_directors.clone();
         let mut cmds: Vec<SimCommand> = Vec::new();
+        let mut trained_houses: Vec<u8> = Vec::new();
         let mut launched_houses: Vec<u8> = Vec::new();
 
         for dir in &directors {
-            if !self.tick.is_multiple_of(dir.decision_interval_ticks.max(1)) {
+            let interval = dir.decision_interval_ticks.max(1);
+            if !self.tick.is_multiple_of(interval) {
                 continue;
             }
             let hid = dir.house_id;
@@ -1536,21 +1576,8 @@ impl SimWorld {
                 }
             }
 
-            // 3. Train combat infantry/vehicles when factories exist and credits allow.
-            if house.credits >= 200 {
-                let prefer_veh = self.tick.is_multiple_of(30);
-                if let Some(unit_rule) = dir.pick_next_combat_unit(house, &self.rules, prefer_veh) {
-                    let qk = ProductionQueueKind::classify(unit_rule);
-                    if house.queues[qk.index()].orders.is_empty() {
-                        cmds.push(SimCommand::Train {
-                            house_id: hid,
-                            techno_id: unit_rule.id.clone(),
-                        });
-                    }
-                }
-            }
-
-            // 4. Dispatch attack wave toward nearest enemy when squad threshold met.
+            // Count live mobile combat units and idle wave candidates owned by this AI house.
+            let mut total_combat_units = 0usize;
             let mut idle_attackers = Vec::new();
             for i in 0..self.units.len() {
                 if self.units.is_alive(i)
@@ -1558,13 +1585,46 @@ impl SimWorld {
                     && !self.units.has_flag(i, UNIT_FLAG_BUILDING)
                     && !self.units.has_flag(i, UNIT_FLAG_HARVESTER)
                     && self.units.range_leptons[i] > 0
-                    && self.cold.has_move_order[i] == 0
                 {
-                    idle_attackers.push(self.units.id_at(i));
+                    total_combat_units += 1;
+                    if self.cold.has_move_order[i] == 0 {
+                        idle_attackers.push(self.units.id_at(i));
+                    }
                 }
             }
-            if idle_attackers.len() >= dir.attack_wave_threshold {
-                if let Some(enemy_pos) = self.find_any_enemy_coord(hid) {
+
+            // 3. Train combat infantry/vehicles at a realistic cadence while respecting reserve credits.
+            if dir.train_cooldown_ticks == 0 && total_combat_units < dir.max_combat_units {
+                let prefer_veh = (self.tick / interval).is_multiple_of(2);
+                if let Some(unit_rule) = dir.pick_next_combat_unit(house, &self.rules, prefer_veh) {
+                    let qk = ProductionQueueKind::classify(unit_rule);
+                    let emergency_defense =
+                        total_combat_units < 3 && house.credits >= unit_rule.cost.max(100);
+                    let above_reserve = house.credits
+                        >= dir
+                            .min_credit_reserve
+                            .saturating_add(unit_rule.cost.min(1000));
+                    if house.queues[qk.index()].orders.is_empty()
+                        && (above_reserve || emergency_defense)
+                    {
+                        cmds.push(SimCommand::Train {
+                            house_id: hid,
+                            techno_id: unit_rule.id.clone(),
+                        });
+                        trained_houses.push(hid);
+                    }
+                }
+            }
+
+            // 4. Dispatch coordinated attack wave toward nearest reachable enemy cell.
+            if dir.wave_cooldown_ticks == 0 && idle_attackers.len() >= dir.attack_wave_threshold {
+                let anchor_cell = idle_attackers
+                    .first()
+                    .and_then(|&id| self.units.resolve_index(id))
+                    .map(|idx| self.units.coord_at(idx).to_cell());
+                if let Some((enemy_pos, _on_bridge)) =
+                    self.find_reachable_enemy_target(hid, anchor_cell)
+                {
                     cmds.push(SimCommand::AttackMove {
                         units: idle_attackers,
                         dest: enemy_pos,
@@ -1577,20 +1637,128 @@ impl SimWorld {
         for cmd in &cmds {
             self.apply_command(cmd);
         }
+        for hid in trained_houses {
+            if let Some(d) = self.ai_directors.iter_mut().find(|d| d.house_id == hid) {
+                d.train_cooldown_ticks = 90;
+            }
+        }
         for hid in launched_houses {
             if let Some(d) = self.ai_directors.iter_mut().find(|d| d.house_id == hid) {
                 d.waves_launched = d.waves_launched.saturating_add(1);
+                d.wave_cooldown_ticks = 300;
             }
         }
     }
 
-    fn find_any_enemy_coord(&self, house_id: u8) -> Option<CoordStruct> {
+    #[inline]
+    fn is_bridge_deck_only_cell(&self, cell: CellCoord) -> bool {
+        !self.grid.is_passable(cell, MovementZone::Ground, false)
+            && self.grid.bridge_kind_at(cell) == BridgeKind::Deck
+            && self.grid.is_bridge_intact(cell)
+            && self.grid.is_passable(cell, MovementZone::Ground, true)
+    }
+
+    #[inline]
+    fn reset_locomotor_stuck(&mut self, idx: usize) {
+        match &mut self.locomotors[idx].active {
+            LocomotorState::Drive { stuck_ticks, .. }
+            | LocomotorState::Mech { stuck_ticks, .. } => {
+                *stuck_ticks = 0;
+            }
+            _ => {}
+        }
+    }
+
+    /// Finds a reachable combat destination adjacent to the nearest enemy force/structure,
+    /// returning `(coord, on_bridge)` so attack waves never target impassable building interiors.
+    fn find_reachable_enemy_target(
+        &self,
+        house_id: u8,
+        from_cell: Option<CellCoord>,
+    ) -> Option<(CoordStruct, bool)> {
+        let mut best_idx: Option<usize> = None;
+        let mut best_dist = u32::MAX;
         for i in 0..self.units.len() {
-            if self.units.is_alive(i) && self.is_hostile(house_id, self.units.house_id[i]) {
-                return Some(self.units.coord_at(i));
+            if !self.units.is_alive(i) || !self.is_hostile(house_id, self.units.house_id[i]) {
+                continue;
+            }
+            let d = match from_cell {
+                Some(origin) => origin.manhattan_distance(self.units.coord_at(i).to_cell()),
+                None => 0,
+            };
+            if best_idx.is_none() || d < best_dist {
+                best_dist = d;
+                best_idx = Some(i);
+                if from_cell.is_none() {
+                    break;
+                }
             }
         }
-        None
+
+        let target_idx = best_idx?;
+        let target_coord = self.units.coord_at(target_idx);
+        let target_cell = target_coord.to_cell();
+        let target_on_bridge = self.units.has_flag(target_idx, UNIT_FLAG_ON_BRIDGE);
+
+        if target_on_bridge
+            && self.grid.bridge_kind_at(target_cell) == BridgeKind::Deck
+            && self.grid.is_bridge_intact(target_cell)
+        {
+            return Some((target_cell.to_lepton_center(BRIDGE_HEIGHT), true));
+        }
+        if self
+            .grid
+            .is_passable(target_cell, MovementZone::Ground, false)
+        {
+            return Some((target_coord, false));
+        }
+
+        // Target is inside an impassable building footprint or over water/cliff: pick the closest
+        // passable perimeter cell in Chebyshev rings `r = 1..=8`.
+        let mut best_cell: Option<(u32, CellCoord, bool)> = None;
+        for r in 1i16..=8 {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if dx.abs().max(dy.abs()) != r {
+                        continue;
+                    }
+                    let cand = CellCoord::new(target_cell.x + dx, target_cell.y + dy);
+                    let ground_ok = self.grid.is_passable(cand, MovementZone::Ground, false);
+                    let bridge_ok = !ground_ok
+                        && self.grid.bridge_kind_at(cand) == BridgeKind::Deck
+                        && self.grid.is_bridge_intact(cand)
+                        && self.grid.is_passable(cand, MovementZone::Ground, true);
+                    if !ground_ok && !bridge_ok {
+                        continue;
+                    }
+                    let dist = from_cell.map_or(0, |o| o.manhattan_distance(cand));
+                    let better = match best_cell {
+                        None => true,
+                        Some((bd, bc, _)) => {
+                            dist < bd || (dist == bd && (cand.y, cand.x) < (bc.y, bc.x))
+                        }
+                    };
+                    if better {
+                        best_cell = Some((dist, cand, bridge_ok));
+                    }
+                }
+            }
+            if let Some((_, cell, on_bridge)) = best_cell {
+                let z = if on_bridge {
+                    BRIDGE_HEIGHT
+                } else {
+                    i32::from(self.grid.elevation_at(cell)) * LEVEL_HEIGHT
+                };
+                return Some((cell.to_lepton_center(z), on_bridge));
+            }
+        }
+
+        Some((target_coord, target_on_bridge))
+    }
+
+    fn find_any_enemy_coord(&self, house_id: u8) -> Option<CoordStruct> {
+        self.find_reachable_enemy_target(house_id, None)
+            .map(|(coord, _)| coord)
     }
 
     fn step_harvesters(&mut self) {
@@ -1818,6 +1986,66 @@ impl SimWorld {
                 spread_leptons: 2 * LEPTONS_PER_CELL,
             });
             let _ = self.destroy_entity(rocket_id, GenerationalId::INVALID);
+        }
+
+        // Resolve hostile-only vehicle crushing (`UNIT_FLAG_CRUSHER` vs hostile crushable infantry).
+        self.step_crushing();
+    }
+
+    fn step_crushing(&mut self) {
+        let n = self.units.len();
+        let mut crushed: Vec<(GenerationalId, GenerationalId)> = Vec::new();
+        for i in 0..n {
+            if !self.units.is_alive(i)
+                || !self.units.has_flag(i, UNIT_FLAG_CRUSHER)
+                || self.units.has_flag(
+                    i,
+                    UNIT_FLAG_BUILDING
+                        | UNIT_FLAG_AIRBORNE
+                        | UNIT_FLAG_GARRISONED
+                        | UNIT_FLAG_EMP_DISABLED
+                        | UNIT_FLAG_CHRONO_FROZEN,
+                )
+                || self.cold.has_move_order[i] == 0
+            {
+                continue;
+            }
+            let crusher_house = self.units.house_id[i];
+            let crusher_coord = self.units.coord_at(i);
+            let crusher_on_bridge = self.units.has_flag(i, UNIT_FLAG_ON_BRIDGE);
+            let crusher_id = self.units.id_at(i);
+
+            for j in 0..n {
+                if i == j
+                    || !self.units.is_alive(j)
+                    || self.units.category_at(j) != TechnoCategory::Infantry
+                    || !self.is_hostile(crusher_house, self.units.house_id[j])
+                    || self.units.has_flag(
+                        j,
+                        UNIT_FLAG_AIRBORNE
+                            | UNIT_FLAG_GARRISONED
+                            | UNIT_FLAG_IRON_CURTAIN
+                            | UNIT_FLAG_FORCE_SHIELD,
+                    )
+                    || self.units.has_flag(j, UNIT_FLAG_ON_BRIDGE) != crusher_on_bridge
+                {
+                    continue;
+                }
+                if crusher_coord.distance_2d(self.units.coord_at(j)) > 96 {
+                    continue;
+                }
+                let is_crushable = self
+                    .type_names
+                    .get(self.cold.type_id[j] as usize)
+                    .and_then(|tname| self.rules.techno(tname))
+                    .is_none_or(|tr| tr.crushable);
+                if is_crushable {
+                    crushed.push((self.units.id_at(j), crusher_id));
+                }
+            }
+        }
+        for (victim_id, crusher_id) in crushed {
+            let _ = self.destroy_entity(victim_id, crusher_id);
         }
     }
 
@@ -2147,6 +2375,9 @@ impl SimWorld {
                     let tcoord = self.units.coord_at(tidx);
                     if origin.distance_2d(tcoord) <= range as u32 {
                         target_opt = Some((cur_tid, tcoord));
+                        if self.cold.mission_state[i] == MissionState::Attack as u8 {
+                            self.cold.has_move_order[i] = 0;
+                        }
                     }
                 }
             }
@@ -2339,6 +2570,30 @@ impl SimWorld {
             let Some(vidx) = self.units.resolve_index(vid) else {
                 continue;
             };
+            let victim_house = self.units.house_id[vidx];
+            let is_ally = !self.is_hostile(impact.owner_house, victim_house);
+
+            if impact.damage > 0 {
+                // Firing unit never damages itself with its own weapon splash.
+                if impact.source_id.is_valid() && vid == impact.source_id {
+                    continue;
+                }
+                if is_ally {
+                    if warhead.as_ref().is_some_and(|w| !w.affects_allies) {
+                        continue;
+                    }
+                    // Standard unit/turret weapons aimed at enemies must not deal lethal
+                    // friendly-fire collateral splash or EMP/debuffs to adjacent allied units.
+                    if impact.source_id.is_valid() && vid != impact.target_id {
+                        continue;
+                    }
+                } else if warhead.as_ref().is_some_and(|w| !w.affects_enemies) {
+                    continue;
+                }
+            } else if impact.damage < 0 && !is_ally {
+                continue;
+            }
+
             let v_flags = self.units.flags_loco[vidx];
             let v_armor = ra_ini::ArmorTypeId(self.units.armor_type[vidx]);
             let v_vet = VeterancyRank::from_u8(self.cold.veterancy[vidx]);
@@ -2376,7 +2631,13 @@ impl SimWorld {
             }
 
             if eff_dmg != 0 {
-                self.apply_direct_damage(vid, eff_dmg, warhead.as_ref(), impact.source_id);
+                self.apply_direct_damage_with_house(
+                    vid,
+                    eff_dmg,
+                    warhead.as_ref(),
+                    impact.source_id,
+                    Some(impact.owner_house),
+                );
             }
         }
     }
@@ -2387,6 +2648,17 @@ impl SimWorld {
         raw_damage: i32,
         warhead: Option<&ra_ini::WarheadRules>,
         killer: GenerationalId,
+    ) {
+        self.apply_direct_damage_with_house(victim, raw_damage, warhead, killer, None);
+    }
+
+    fn apply_direct_damage_with_house(
+        &mut self,
+        victim: GenerationalId,
+        raw_damage: i32,
+        warhead: Option<&ra_ini::WarheadRules>,
+        killer: GenerationalId,
+        explicit_attacker_house: Option<u8>,
     ) {
         let Some(vidx) = self.units.resolve_index(victim) else {
             return;
@@ -2404,22 +2676,54 @@ impl SimWorld {
         }
 
         // Ares / Phobos Shield absorption runs before hull HP deduction!
+        let mut absorbed = 0i32;
         let mut hull_damage = raw_damage;
         let low_power = self
             .houses
             .get(usize::from(self.units.house_id[vidx]))
             .is_some_and(|h| h.low_power);
         if let Some(shield) = self.extensions.shields.get_mut(&victim.to_u64()) {
-            let (_absorbed, overflow) =
+            let (abs, overflow) =
                 shield.absorb_damage(raw_damage, warhead, &self.rules.armors, low_power);
+            absorbed = abs;
             hull_damage = overflow;
         }
 
-        if hull_damage <= 0 {
+        let total_applied = absorbed.saturating_add(hull_damage);
+        if total_applied <= 0 {
             return;
         }
-        self.units.hp[vidx] = self.units.hp[vidx].saturating_sub(hull_damage);
-        if self.units.hp[vidx] <= 0 {
+
+        let house = self.units.house_id[vidx];
+        let coord = self.units.coord_at(vidx);
+        let type_id = self
+            .type_names
+            .get(self.cold.type_id[vidx] as usize)
+            .cloned()
+            .unwrap_or_default();
+        let attacker_house = explicit_attacker_house
+            .or_else(|| {
+                self.units
+                    .resolve_index(killer)
+                    .map(|k| self.units.house_id[k])
+            })
+            .unwrap_or(u8::MAX);
+
+        if hull_damage > 0 {
+            self.units.hp[vidx] = self.units.hp[vidx].saturating_sub(hull_damage);
+        }
+
+        self.events.push(SimEvent::UnitDamaged {
+            entity: victim,
+            type_id,
+            house,
+            attacker_house,
+            damage: total_applied,
+            hp_remaining: self.units.hp[vidx].max(0),
+            coord,
+        });
+
+        if hull_damage > 0 && self.units.hp[vidx] <= 0 {
             let _ = self.destroy_entity(victim, killer);
         }
     }

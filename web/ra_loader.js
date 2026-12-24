@@ -27,12 +27,12 @@
     },
     grid: {
       id: 'grid',
-      label: '现代网格 QWER',
+      label: '现代 WASD 镜头',
       attackMove: 'KeyQ',
-      deploy: 'KeyE',
-      stop: 'KeyR',
-      home: 'Space',
-      selectAll: 'KeyF',
+      deploy: 'KeyF',
+      stop: 'KeyX',
+      home: 'KeyH',
+      selectAll: 'KeyE',
       pause: 'F1',
       step: 'F2',
       debug: 'F10',
@@ -50,6 +50,126 @@
       debug: 'F10',
     },
   });
+
+  const CODE_TO_VK = Object.freeze({
+    Escape: 27,
+    Space: 32,
+    ArrowLeft: 37,
+    ArrowUp: 38,
+    ArrowRight: 39,
+    ArrowDown: 40,
+    Digit0: 48,
+    Digit1: 49,
+    Digit2: 50,
+    Digit3: 51,
+    Digit4: 52,
+    Digit5: 53,
+    Digit6: 54,
+    Digit7: 55,
+    Digit8: 56,
+    Digit9: 57,
+    KeyA: 65,
+    KeyC: 67,
+    KeyD: 68,
+    KeyE: 69,
+    KeyF: 70,
+    KeyH: 72,
+    KeyQ: 81,
+    KeyR: 82,
+    KeyS: 83,
+    KeyV: 86,
+    KeyW: 87,
+    KeyX: 88,
+    KeyZ: 90,
+    F1: 112,
+    F2: 113,
+    F9: 120,
+    F10: 121,
+  });
+
+  const PAN_KEYCODES = new Set([37, 38, 39, 40, 65, 68, 83, 87]);
+
+  /**
+   * Maps client viewport coordinates onto internal canvas pixel coordinates `[0..canvasW-1] × [0..canvasH-1]`
+   * while accurately compensating for CSS `object-fit: contain` letterboxing or pillarboxing.
+   */
+  function mapContainCoords(rect, canvasW, canvasH, clientX, clientY) {
+    const boxLeft = Number(rect && rect.left) || 0;
+    const boxTop = Number(rect && rect.top) || 0;
+    const boxW = Math.max(1, Number(rect && rect.width) || 1);
+    const boxH = Math.max(1, Number(rect && rect.height) || 1);
+    const cw = Math.max(1, Number(canvasW) || 1);
+    const ch = Math.max(1, Number(canvasH) || 1);
+
+    const boxAspect = boxW / boxH;
+    const canvasAspect = cw / ch;
+
+    let drawWidth;
+    let drawHeight;
+    let drawLeft;
+    let drawTop;
+
+    if (boxAspect > canvasAspect) {
+      drawHeight = boxH;
+      drawWidth = boxH * canvasAspect;
+      drawLeft = boxLeft + (boxW - drawWidth) * 0.5;
+      drawTop = boxTop;
+    } else {
+      drawWidth = boxW;
+      drawHeight = boxW / canvasAspect;
+      drawLeft = boxLeft;
+      drawTop = boxTop + (boxH - drawHeight) * 0.5;
+    }
+
+    const relX = (clientX - drawLeft) / drawWidth;
+    const relY = (clientY - drawTop) / drawHeight;
+    const inBounds =
+      clientX >= drawLeft &&
+      clientX <= drawLeft + drawWidth &&
+      clientY >= drawTop &&
+      clientY <= drawTop + drawHeight;
+
+    const x = Math.max(0, Math.min(cw - 1, Math.round(relX * cw)));
+    const y = Math.max(0, Math.min(ch - 1, Math.round(relY * ch)));
+
+    return {
+      x,
+      y,
+      inBounds,
+      drawLeft,
+      drawTop,
+      drawWidth,
+      drawHeight,
+    };
+  }
+
+  /**
+   * Computes an even-pixel internal viewport resolution matching container aspect ratio,
+   * clamped to `[640..1600] × [360..1080]` so dynamic Wasm viewports fill the container
+   * with zero black bars.
+   */
+  function computeOptimalViewportSize(containerW, containerH) {
+    const minW = 640;
+    const maxW = 1600;
+    const minH = 360;
+    const maxH = 1080;
+    let w = Math.max(1, Number(containerW) || 960);
+    let h = Math.max(1, Number(containerH) || 540);
+    if (w > maxW || h > maxH) {
+      const scale = Math.min(maxW / w, maxH / h);
+      w *= scale;
+      h *= scale;
+    }
+    if (w < minW || h < minH) {
+      const scale = Math.max(minW / w, minH / h);
+      w *= scale;
+      h *= scale;
+    }
+    return {
+      width: Math.max(minW, Math.min(maxW, Math.round(w / 2) * 2)),
+      height: Math.max(minH, Math.min(maxH, Math.round(h / 2) * 2)),
+    };
+  }
 
   const textEncoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
   const textDecoder = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8') : null;
@@ -438,7 +558,47 @@
       return true;
     }
 
+    resize(width, height) {
+      const w = Math.max(2, (width | 0) & ~1);
+      const h = Math.max(2, (height | 0) & ~1);
+      if (
+        this.width === w &&
+        this.height === h &&
+        this.canvas.width === w &&
+        this.canvas.height === h
+      ) {
+        return;
+      }
+      this.width = w;
+      this.height = h;
+      this.canvas.width = w;
+      this.canvas.height = h;
+      if (this.gl && this.texture) {
+        const gl = this.gl;
+        gl.bindTexture(gl.TEXTURE_2D, this.texture);
+        gl.texImage2D(
+          gl.TEXTURE_2D,
+          0,
+          gl.RGBA8,
+          this.width,
+          this.height,
+          0,
+          gl.RGBA,
+          gl.UNSIGNED_BYTE,
+          null
+        );
+        gl.viewport(0, 0, this.width, this.height);
+      } else if (this.ctx2d) {
+        this.ctx2d.imageSmoothingEnabled = false;
+        this.imageData = this.ctx2d.createImageData(this.width, this.height);
+      }
+    }
+
     present(rgbaBytes) {
+      const expectedLen = this.width * this.height * 4;
+      if (!rgbaBytes || rgbaBytes.byteLength !== expectedLen) {
+        return;
+      }
       if (this.gl && this.texture) {
         const gl = this.gl;
         gl.bindTexture(gl.TEXTURE_2D, this.texture);
@@ -654,7 +814,7 @@
       this.edition = 'ra2';
       this.width = 960;
       this.height = 540;
-      this.keybindPreset = KEYBIND_PRESETS.westwood;
+      this.keybindPreset = KEYBIND_PRESETS.grid;
       this.rafId = null;
       this.lastFrameMs = 0;
       this.accumulatorMs = 0;
@@ -666,6 +826,12 @@
       this.videoEl = null;
       this.cutsceneContainer = null;
       this.pausedByCutscene = false;
+      this._heldKeyCodes = new Set();
+      this._dragging = false;
+      this._pendingHover = null;
+      this._hoverRafId = null;
+      this._resizeObserver = null;
+      this._resizeRafId = null;
     }
 
     on(eventName, fn) {
@@ -725,6 +891,7 @@
 
       if (options.canvas) {
         this.presenter = new FramePresenter(options.canvas, this.width, this.height);
+        this._bindViewportResize(options.canvas);
         this._bindCanvasInput(options.canvas);
       }
       if (options.radarCanvas) {
@@ -1371,6 +1538,18 @@
         state.fps = Math.round(this.fpsEma);
         state.render_backend = this.presenter ? this.presenter.backend : 'headless';
         state.audio_mode = this.audio ? this.audio.mode : 'idle';
+        if (this.presenter && this.presenter.canvas) {
+          const canvas = this.presenter.canvas;
+          const isPlacement = Boolean(state.placement_active);
+          const isAttackMove = Boolean(state.attack_move_armed);
+          if (canvas.classList) {
+            canvas.classList.toggle('placement-active', isPlacement);
+            canvas.classList.toggle('attack-move-armed', !isPlacement && isAttackMove);
+          }
+          if (canvas.style) {
+            canvas.style.cursor = isPlacement ? 'cell' : isAttackMove ? 'crosshair' : '';
+          }
+        }
         this._emit('state', state);
       }
       if (includeCodex) {
@@ -1386,6 +1565,19 @@
       const fbPtr = this.exports.ra_render_rgba(alphaQ16 >>> 0);
       const fbLen = this.exports.ra_framebuffer_len();
       if (this.presenter && fbPtr && fbLen) {
+        if (
+          fbLen !== this.presenter.width * this.presenter.height * 4 &&
+          typeof this.exports.ra_canvas_width === 'function' &&
+          typeof this.exports.ra_canvas_height === 'function'
+        ) {
+          const actualW = this.exports.ra_canvas_width();
+          const actualH = this.exports.ra_canvas_height();
+          if (actualW > 0 && actualH > 0) {
+            this.width = actualW;
+            this.height = actualH;
+            this.presenter.resize(actualW, actualH);
+          }
+        }
         const rgba = new Uint8Array(this.memory.buffer, fbPtr, fbLen);
         this.presenter.present(rgba);
       }
@@ -1450,34 +1642,182 @@
 
     _canvasCoords(canvas, ev) {
       const rect = canvas.getBoundingClientRect();
-      const sx = canvas.width / Math.max(1, rect.width);
-      const sy = canvas.height / Math.max(1, rect.height);
-      return [
-        Math.round((ev.clientX - rect.left) * sx),
-        Math.round((ev.clientY - rect.top) * sy),
-      ];
+      return mapContainCoords(rect, canvas.width, canvas.height, ev.clientX, ev.clientY);
     }
 
     _modsBitmask(ev) {
       return (ev.shiftKey ? 1 : 0) | (ev.ctrlKey || ev.metaKey ? 2 : 0) | (ev.altKey ? 4 : 0);
     }
 
+    _applyViewportResize(containerW, containerH) {
+      if (!this.exports || typeof this.exports.ra_resize_viewport !== 'function') {
+        return;
+      }
+      if (!containerW || !containerH || containerW < 64 || containerH < 64) {
+        return;
+      }
+      const opt = computeOptimalViewportSize(containerW, containerH);
+      if (opt.width === this.width && opt.height === this.height) {
+        return;
+      }
+      this.exports.ra_resize_viewport(opt.width >>> 0, opt.height >>> 0);
+      const actualW =
+        typeof this.exports.ra_canvas_width === 'function'
+          ? this.exports.ra_canvas_width()
+          : opt.width;
+      const actualH =
+        typeof this.exports.ra_canvas_height === 'function'
+          ? this.exports.ra_canvas_height()
+          : opt.height;
+      if (actualW > 0 && actualH > 0) {
+        this.width = actualW;
+        this.height = actualH;
+        if (this.presenter) {
+          this.presenter.resize(actualW, actualH);
+        }
+        this.renderNow(0);
+      }
+    }
+
+    _bindViewportResize(canvas) {
+      if (!canvas || !this.exports || typeof this.exports.ra_resize_viewport !== 'function') {
+        return;
+      }
+      const container = canvas.parentElement || canvas;
+      const scheduleSync = (w, h) => {
+        if (typeof requestAnimationFrame !== 'function') {
+          this._applyViewportResize(w, h);
+          return;
+        }
+        if (this._resizeRafId !== null) {
+          cancelAnimationFrame(this._resizeRafId);
+        }
+        this._resizeRafId = requestAnimationFrame(() => {
+          this._resizeRafId = null;
+          this._applyViewportResize(w, h);
+        });
+      };
+
+      if (typeof container.getBoundingClientRect === 'function') {
+        const initRect = container.getBoundingClientRect();
+        if (initRect && initRect.width >= 64 && initRect.height >= 64) {
+          this._applyViewportResize(initRect.width, initRect.height);
+        }
+      }
+
+      if (typeof ResizeObserver === 'function') {
+        if (this._resizeObserver) {
+          this._resizeObserver.disconnect();
+        }
+        this._resizeObserver = new ResizeObserver((entries) => {
+          const entry = entries[entries.length - 1];
+          if (!entry || !entry.contentRect) return;
+          scheduleSync(entry.contentRect.width, entry.contentRect.height);
+        });
+        this._resizeObserver.observe(container);
+      } else if (typeof global.addEventListener === 'function') {
+        global.addEventListener('resize', () => {
+          if (typeof container.getBoundingClientRect === 'function') {
+            const rect = container.getBoundingClientRect();
+            scheduleSync(rect.width, rect.height);
+          }
+        });
+      }
+    }
+
+    _flushHoverPointer() {
+      this._hoverRafId = null;
+      const pending = this._pendingHover;
+      this._pendingHover = null;
+      if (!pending || !this.exports) return;
+      this.exports.ra_input_pointer(0, 0, pending.x, pending.y, pending.mods);
+    }
+
     _bindCanvasInput(canvas) {
       canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
       canvas.addEventListener('pointerdown', (ev) => {
+        const mapped = this._canvasCoords(canvas, ev);
+        if (!mapped.inBounds) {
+          return;
+        }
         this._unlockAudio();
-        const [x, y] = this._canvasCoords(canvas, ev);
-        this.exports.ra_input_pointer(1, ev.button >>> 0, x, y, this._modsBitmask(ev));
+        if (ev.button === 0 || ev.button === 1) {
+          this._dragging = true;
+          if (typeof canvas.setPointerCapture === 'function' && ev.pointerId !== undefined) {
+            try {
+              canvas.setPointerCapture(ev.pointerId);
+            } catch (_err) {
+              // Ignore synthetic events without active pointerId.
+            }
+          }
+        }
+        this.exports.ra_input_pointer(
+          1,
+          ev.button >>> 0,
+          mapped.x,
+          mapped.y,
+          this._modsBitmask(ev)
+        );
         this.renderNow(0);
+        if (
+          ev.button === 2 ||
+          (this.lastState && (this.lastState.placement_active || this.lastState.attack_move_armed))
+        ) {
+          this.refreshSnapshots(false);
+        }
       });
       canvas.addEventListener('pointermove', (ev) => {
-        if (ev.buttons === 0) return;
-        const [x, y] = this._canvasCoords(canvas, ev);
-        this.exports.ra_input_pointer(0, ev.button >>> 0, x, y, this._modsBitmask(ev));
+        const mapped = this._canvasCoords(canvas, ev);
+        const mods = this._modsBitmask(ev);
+        if (ev.buttons !== 0) {
+          this.exports.ra_input_pointer(0, ev.button >>> 0, mapped.x, mapped.y, mods);
+          return;
+        }
+        if (!mapped.inBounds) {
+          return;
+        }
+        if (this.lastState && this.lastState.placement_active) {
+          this._pendingHover = null;
+          if (this._hoverRafId !== null && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(this._hoverRafId);
+            this._hoverRafId = null;
+          }
+          this.exports.ra_input_pointer(0, 0, mapped.x, mapped.y, mods);
+          if (this.lastState.paused) {
+            this.renderNow(0);
+          }
+          return;
+        }
+        if (typeof requestAnimationFrame !== 'function') {
+          this.exports.ra_input_pointer(0, 0, mapped.x, mapped.y, mods);
+          return;
+        }
+        this._pendingHover = { x: mapped.x, y: mapped.y, mods };
+        if (this._hoverRafId === null) {
+          this._hoverRafId = requestAnimationFrame(() => this._flushHoverPointer());
+        }
       });
       canvas.addEventListener('pointerup', (ev) => {
-        const [x, y] = this._canvasCoords(canvas, ev);
-        this.exports.ra_input_pointer(2, ev.button >>> 0, x, y, this._modsBitmask(ev));
+        const mapped = this._canvasCoords(canvas, ev);
+        const wasDragging = this._dragging;
+        this._dragging = false;
+        if (typeof canvas.releasePointerCapture === 'function' && ev.pointerId !== undefined) {
+          try {
+            canvas.releasePointerCapture(ev.pointerId);
+          } catch (_err) {
+            // Ignore when pointer was not captured.
+          }
+        }
+        if (!wasDragging && !mapped.inBounds) {
+          return;
+        }
+        this.exports.ra_input_pointer(
+          2,
+          ev.button >>> 0,
+          mapped.x,
+          mapped.y,
+          this._modsBitmask(ev)
+        );
         this.renderNow(0);
         this.refreshSnapshots(false);
       });
@@ -1485,6 +1825,8 @@
         'wheel',
         (ev) => {
           ev.preventDefault();
+          const mapped = this._canvasCoords(canvas, ev);
+          if (!mapped.inBounds) return;
           this.exports.ra_input_pointer(3, 0, 0, Math.round(ev.deltaY), this._modsBitmask(ev));
         },
         { passive: false }
@@ -1493,9 +1835,10 @@
 
     _bindRadarInput(radarCanvas) {
       const handleRadar = (ev) => {
+        const mapped = this._canvasCoords(radarCanvas, ev);
+        if (!mapped.inBounds) return;
         this._unlockAudio();
-        const [x, y] = this._canvasCoords(radarCanvas, ev);
-        this.exports.ra_input_pointer(4, 0, x, y, 0);
+        this.exports.ra_input_pointer(4, 0, mapped.x, mapped.y, 0);
         this.renderNow(0);
       };
       radarCanvas.addEventListener('pointerdown', handleRadar);
@@ -1506,21 +1849,62 @@
       });
     }
 
+    _resolveKeyCode(ev) {
+      if (ev && ev.code && Object.prototype.hasOwnProperty.call(CODE_TO_VK, ev.code)) {
+        return CODE_TO_VK[ev.code];
+      }
+      return (ev && ev.keyCode) || 0;
+    }
+
+    sendKey(keyCode, pressed = true, mods = 0) {
+      if (!this.exports || typeof this.exports.ra_input_key !== 'function') return;
+      this.exports.ra_input_key(keyCode >>> 0, pressed ? 1 : 0, mods >>> 0);
+      if (pressed) {
+        this.renderNow(0);
+        this.refreshSnapshots(false);
+      }
+    }
+
+    _releaseHeldKeys() {
+      if (!this.exports || typeof this.exports.ra_input_key !== 'function') {
+        this._heldKeyCodes.clear();
+        return;
+      }
+      for (const kc of this._heldKeyCodes) {
+        this.exports.ra_input_key(kc >>> 0, 0, 0);
+      }
+      this.exports.ra_input_key(0, 0, 0);
+      this._heldKeyCodes.clear();
+    }
+
     _bindKeyboardInput() {
       if (typeof global.addEventListener !== 'function') return;
       global.addEventListener('keydown', (ev) => {
         const tag = ev.target && ev.target.tagName ? ev.target.tagName.toUpperCase() : '';
-        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+        if (
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          tag === 'SELECT' ||
+          (ev.target && ev.target.isContentEditable)
+        ) {
           return;
         }
-        if (ev.code === 'Escape' && this.cutsceneContainer && this.cutsceneContainer.classList.contains('open')) {
-          this.closeCutscene();
+        if (ev.code === 'Escape') {
+          if (this.cutsceneContainer && this.cutsceneContainer.classList.contains('open')) {
+            this.closeCutscene();
+            return;
+          }
+          if (this.exports && typeof this.exports.ra_input_key === 'function') {
+            this.exports.ra_input_key(27, 1, 0);
+            this.renderNow(0);
+            this.refreshSnapshots(false);
+          }
           return;
         }
         const preset = this.keybindPreset;
         if (ev.code === preset.pause) {
           ev.preventDefault();
-          this.uiCommand(4, 4, 0);
+          if (!ev.repeat) this.uiCommand(4, 4, 0);
           return;
         }
         if (ev.code === preset.step) {
@@ -1530,38 +1914,75 @@
         }
         if (ev.code === preset.debug) {
           ev.preventDefault();
-          this.uiCommand(4, 3, 0);
+          if (!ev.repeat) this.uiCommand(4, 3, 0);
           return;
         }
         if (ev.code === preset.deploy) {
-          this.uiCommand(4, 10, 0);
+          if (!ev.repeat) this.uiCommand(4, 10, 0);
           return;
         }
         if (ev.code === preset.stop) {
-          this.uiCommand(4, 11, 0);
+          if (!ev.repeat) this.uiCommand(4, 11, 0);
           return;
         }
         if (ev.code === preset.selectAll) {
-          this.uiCommand(4, 12, 0);
+          if (!ev.repeat) this.uiCommand(4, 12, 0);
           return;
         }
         if (ev.code === preset.home) {
           ev.preventDefault();
-          this.uiCommand(4, 14, 0);
+          if (!ev.repeat) this.uiCommand(4, 14, 0);
           return;
         }
         if (ev.code === preset.attackMove && !ev.ctrlKey && !ev.metaKey) {
-          this.exports.ra_input_key(65, 1, 4);
+          if (!ev.repeat && this.exports && typeof this.exports.ra_input_key === 'function') {
+            if (ev.code === 'KeyQ') {
+              this.exports.ra_input_key(81, 1, 0);
+              if (
+                typeof this.exports.ra_resize_viewport !== 'function' &&
+                this.lastState &&
+                this.lastState.selected_count > 0
+              ) {
+                this.exports.ra_input_key(65, 1, 4);
+              }
+            } else {
+              this.exports.ra_input_key(65, 1, 4);
+            }
+            this.refreshSnapshots(false);
+          }
           return;
         }
-        const keyCode = ev.keyCode || 0;
-        if (keyCode) {
+        const keyCode = this._resolveKeyCode(ev);
+        if (keyCode && this.exports && typeof this.exports.ra_input_key === 'function') {
           if (keyCode >= 37 && keyCode <= 40) {
             ev.preventDefault();
           }
+          this._heldKeyCodes.add(keyCode);
           this.exports.ra_input_key(keyCode >>> 0, 1, this._modsBitmask(ev));
         }
       });
+
+      global.addEventListener('keyup', (ev) => {
+        const keyCode = this._resolveKeyCode(ev);
+        if (!keyCode) return;
+        const wasHeld = this._heldKeyCodes.delete(keyCode);
+        if (
+          (wasHeld || PAN_KEYCODES.has(keyCode)) &&
+          this.exports &&
+          typeof this.exports.ra_input_key === 'function'
+        ) {
+          this.exports.ra_input_key(keyCode >>> 0, 0, this._modsBitmask(ev));
+        }
+      });
+
+      global.addEventListener('blur', () => this._releaseHeldKeys());
+      if (global.document && typeof global.document.addEventListener === 'function') {
+        global.document.addEventListener('visibilitychange', () => {
+          if (global.document.hidden) {
+            this._releaseHeldKeys();
+          }
+        });
+      }
     }
   }
 
@@ -1572,6 +1993,8 @@
     runtime,
     EDITIONS: EDITION_TO_ID,
     KEYBIND_PRESETS,
+    mapContainCoords,
+    computeOptimalViewportSize,
     boot: (opts) => runtime.boot(opts),
     mountEdition: (slug, url, bootPackUrl) => runtime.mountEdition(slug, url, bootPackUrl),
     mountBootBundle: (bytes) => runtime.mountBootBundle(bytes),
@@ -1583,6 +2006,7 @@
     startSkirmish: (f, m) => runtime.startSkirmish(f, m),
     startCampaign: (m) => runtime.startCampaign(m),
     uiCommand: (k, a, b) => runtime.uiCommand(k, a, b),
+    sendKey: (code, pressed, mods) => runtime.sendKey(code, pressed, mods),
     getState: () => runtime.getState(),
     getCodex: () => runtime.getCodex(),
     getWorldHashHex: () => runtime.getWorldHashHex(),

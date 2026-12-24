@@ -2,7 +2,7 @@
 
 <img src="docs/assets/banner.svg" alt="Red Alert Web · 100% Pure Rust 64-Bit Native & WebAssembly Engine" width="100%" />
 
-**在同一个浏览器标签页或 64 位原生客户端里，以 100% 纯 Rust 引擎与百倍级现代性能，随时切换畅玩《红色警戒 2》原版、共和国之辉、尤里的复仇与心灵终结。**
+**在同一个浏览器标签页或 64 位原生客户端里，以 100% 纯 Rust 引擎随时切换畅玩《红色警戒 2》原版、共和国之辉、尤里的复仇与心灵终结；核心库在万级单位压测下比传统 32 位实现快两到三个数量级。**
 
 <p>
   <a href="docs/architecture.md"><img src="https://img.shields.io/badge/Rust-100%25%20Pure%2064--Bit-CE422B?style=for-the-badge&logo=rust&logoColor=white" alt="100% Pure Rust 64-Bit" /></a>
@@ -30,22 +30,24 @@
 
 **Red Alert Web** 是面向《红色警戒 2》全系列经典版本的 **100% 纯 Rust 64 位现代引擎重制项目**。它从零构建，彻底告别 32 位遗留限制与 C/C++、Emscripten、SDL2 工具链依赖，用同一套确定性 Rust 工作区同时编译 **Windows / macOS / Linux 64 位原生客户端** 与 **WebAssembly 浏览器版本**（`wasm32-unknown-unknown`）。
 
-原版 32 位引擎受限于单线程虚函数指针图、O(N²) 索敌、阻塞式 A\* 寻路与 DirectDraw 16 位 CPU 软光栅，在后期大军团混战、高分辨率屏幕和现代操作系统上频频卡顿与崩溃。Red Alert Web 通过 64 字节对齐 SoA ECS、分层空间位图、共享流场寻路、R8 调色板 LUT + 双模 VXL GPU 实例化渲染以及子文件级 BLAKE3 内容寻址存储，在不改变原版逻辑帧速与经典微操手感的前提下，实现 **CPU、GPU、内存与传输百倍级全维度优化**，并内置纯 Rust `piccolo` Lua 5.4 沙箱，支持 **100% 战役剧情还原、微秒级帧边界热重载、零 Rust 编译纯 Lua 造单位/道具/超武，以及四重安全远程 Mod 包流式动态挂载**。
+原版 32 位引擎受限于单线程虚函数指针图、O(N²) 索敌、阻塞式 A\* 寻路与 DirectDraw 16 位 CPU 软光栅，在后期大军团混战、高分辨率屏幕和现代操作系统上频频卡顿与崩溃。Red Alert Web 通过 64 字节对齐 SoA ECS、分层空间位图、共享流场寻路、子文件级 BLAKE3 内容寻址存储，以及面向 R8 调色板 LUT 的 `SpriteInstance` 实例化渲染数据通路，在不改变原版逻辑帧速与经典微操手感的前提下，把模拟、寻路、索敌与资产传输压到远低于原版的开销；并内置纯 Rust `piccolo` Lua 5.4 沙箱，支持 **战役触发器转译、微秒级帧边界热重载、零 Rust 编译纯 Lua 造单位/道具/超武，以及四重安全远程 Mod 包流式动态挂载**。
+
+具体哪些数据来自 `--release` 压测、哪些路径已在线上默认启用，见 [100× 级性能实测基线与渲染现状](#100-级性能实测与纯-rust-双端架构) 与 [架构文档](docs/architecture.md#3-性能实测账本与渲染现状)。
 
 > [!IMPORTANT]
 > 本仓库**仅提供纯 Rust 引擎源码、工程治理规范、测试框架与构建工具，不包含也不分发任何版权游戏资产**。游玩或运行本地真资产回归前，请按[本地资源规范](docs/resources.md)自行准备合法拥有的游戏副本。
 >
-> **当前阶段说明**：仓库当前处于 **M0 治理与架构定型阶段**——全部核心技术路线（四版本真实资产解包、万级单位 SoA/Flow-Field 模拟、GPU 渲染准备、Lua 5.4 战役转译与热重载、三架构位级一致性及 WeCanRemote 远程编译）均已通过纯 Rust 实测验证，正按 [M0–M8 垂直切片路线图](#目录结构与-m0m8-路线图) 逐步合入主干。
+> **当前阶段说明**：仓库处于 **15-Crate 双端可玩垂直切片阶段**——`Cargo.toml` 工作区的 15 个纯 Rust Crate、零依赖 `web/ra_loader.js` 加载器与 `tools/build_assets.py` 资产打包器均已合入 `main` 并可运行。M0–M7 的核心骨架（四版本解包与热切、规则与模拟、遭遇战/战役回路、Lua 热重载与远程包挂载）已落地主干，正持续迭代操作体验、寻路与 AI 节奏、真实地图加载和 GPU 渲染直通；M8 联机/录像仅有骨架，v1.0 尚未发布。详见 [M0–M8 路线图与当前状态](#目录结构与-m0m8-路线图)。
 
 ## 核心特性
 
 | 特性 | 说明 |
 | --- | --- |
-| **100% 纯 Rust 64 位双端同源** | 零 C/C++、零 Emscripten、零 SDL2、零 `wasm-bindgen`；全部核心 Crate 强制 `#![forbid(unsafe_code)]`，单一 Cargo Workspace 原生输出 Windows（DX12/Vulkan）、macOS（Metal）、Linux（Vulkan）与 Web（WebGPU/WebGL2 + 128 帧 `AudioWorklet`）。 |
+| **100% 纯 Rust 64 位双端同源** | 零 C/C++、零 Emscripten、零 SDL2、零 `wasm-bindgen`；业务 Crate 强制 `#![forbid(unsafe_code)]`（仅 `ra-wasm-rng` 与 `ra-wasm` 的 FFI 边界有极小的审计面），单一 Cargo Workspace 输出 Windows / macOS / Linux 64 位原生客户端（`winit` + `wgpu` + `cpal`，`gui` feature）与 Web（`wasm32-unknown-unknown`，当前默认以 WebGL2 纹理呈现软件 RGBA8 帧缓冲，Canvas2D 兜底，128 帧 `AudioWorklet`）。 |
 | **同标签页四版本随时无感热切换** | 对标 `lf2-web` 的增量切版体验：左侧边栏一键切换或直接通过 `?edition=ra2\|roc\|yr\|mo` 进入四大版本。基于子文件级 BLAKE3 CAS 差异清单与 IndexedDB `ra-cas-v1`，共享资产零重复下载，原版与共和国之辉切换增量仅 **`~2.4 MiB`**。 |
-| **100× 级性能与 120/240 Hz 丝滑高刷** | 后期 10,000 单位 + 5,000 弹道稳态 Tick 由 `3,830 ms` 降至 **`0.92 ms`**（**4,143×**）；20,000 可见实体渲染由 `20,000` 次 CPU 软拷贝降至 **`3` 次 GPU Instanced Pass**（**1,880× CPU / 6,667× Draw Call**）；逻辑锁原版帧率、渲染插值至 120/240 Hz，手感分毫不差。 |
+| **模拟内核百倍级性能** | `--release` 压测下，后期 10,000 单位 + 5,000 弹道稳态 Tick 由 `3,830 ms` 降至 **`0.92 ms`**（**4,143×**）；20,000 可见实体的 `SpriteInstance` 渲染准备为 **`0.811 ms`**（基准口径见 [性能基线](#100-级性能实测与纯-rust-双端架构)，**并非当前 Web 默认呈现路径的帧耗时**）；逻辑锁原版帧率，渲染层预留 120/240 Hz 子帧插值。 |
 | **原生吸收 Ares/Phobos 扩展语义** | 绝不加载任何 32 位 Windows DLL 或 Syringe 注入器，在纯 Rust 规则层与 Lua 5.4 层原生兼容心灵终结 3.3.6 所需的 6 阵营、135 超武、200+ 自定义护甲、`AttachEffect` 与 `Shield` 语义，全平台零兼容层直跑。 |
-| **100% 闯关剧情一致 + `132 µs` 热重载** | 分块 INI→Lua 5.4 转译器自动转译全部战役触发器、小队脚本与 Ares 扩展事件动作，配合事件订阅桶（加速 **146×**）与 `>= 256` 局部变量 POD 黑板，在 8/8 份真实心灵终结合作地图实测 **100% 剧情一致**；帧边界热重载仅 **`132.1 µs`**，改脚本不掉线、不断档。 |
+| **战役触发器转译 + `132 µs` 热重载** | 分块 INI→Lua 5.4 转译器自动转译战役触发器、小队脚本与 Ares 扩展事件动作，配合事件订阅桶（加速 **146×**）与 `>= 256` 局部变量 POD 黑板，在 8/8 份真实心灵终结合作地图的黄金轨迹回归中与基线一致；帧边界热重载仅 **`132.1 µs`**，改脚本不掉线、不断档。 |
 | **零 Rust 编译纯 Lua 造单位/道具/超武** | 提供声明式 `ra.define_unit` / `ra.define_weapon` / `ra.define_crate` / `ra.define_superweapon` DSL 与完整生命周期钩子，无需重编一行 Rust 即可制作全新阵营、单位、特效与道具箱。 |
 | **四重安全远程资源与角色包流式加载** | 支持从网络或本地目录动态挂载 Ed25519 签名的 `pack.json` + CAS `blobs/<sha256>`，强制经过 POSIX 路径净化、解压前哈希校验、`Read::take` 防压缩炸弹与 Lua Fuel/堆上限预检，`ArcSwap` RCU 无锁挂载仅 **`1.25 µs`**。 |
 | **三架构位级一致与跨平台联机** | 实测 `x86_64-pc-windows-msvc` == `aarch64-apple-darwin` == `wasm32-unknown-unknown` **12/12 摘要位级全等**，支撑 Windows / macOS / Linux / 浏览器跨端 2–8 人命令帧同步、可选 8-Tick 快照回滚与 KB 级确定性录像。 |
@@ -63,14 +65,17 @@
 
 ## 100× 级性能实测与纯 Rust 双端架构
 
-以下均为纯 Rust `--release` 实验原型在 Apple M1 Pro、远程 Win64（Ryzen 7 9700X + RX 9070 XT）与 Node V8 Wasm32 上的真实测量数据（完整 15-Crate 拓扑图与设计细节见 [docs/architecture.md](docs/architecture.md)）：
+> [!NOTE]
+> 下表是 **`--release` 核心库与万级单位压测实测基线**（Apple M1 Pro、远程 Win64 Ryzen 7 9700X + RX 9070 XT、Node V8 Wasm32），衡量的是模拟、寻路、索敌、资产去重与渲染**数据准备**的上限，**不等于**浏览器里一局遭遇战的实际帧耗时，也不代表 GPU 直通呈现已是默认路径。完整 15-Crate 拓扑与渲染现状见 [docs/architecture.md](docs/architecture.md)。
+
+**当前典型遭遇战帧耗时（Web 默认软件呈现路径）**：约 `1,260` 个可见精灵时，`ra_render_rgba` 的 CPU 光栅耗时中位数约 **`2 ms`**、P95 约 **`4 ms`**（自适应分辨率 RGBA8 帧缓冲 + 脏区块地形缓存 + 零分配精灵缓存），远低于 30 Hz 逻辑帧与 60 FPS 显示预算。
 
 | 压测维度 | 传统 32 位 C++ 风格基线 | Red Alert Web 纯 Rust 64 位实测 | 实测收益 |
 | --- | ---: | ---: | :---: |
 | **万级单位后期稳态 Tick**（256×256, 10k 单位 + 5k 弹道） | `3,829.99 ms` | **`0.92 ms`**（Win64 10k 内核 `130.18 µs` / Wasm32 `332.16 µs`） | **4,143.4× 加速** |
 | **10,000 单位索敌扫描**（命中结果 `8,764 == 8,764`） | `5,927.00 ms` | **`2.45 ms`**（两级 64 位空间位图） | **2,415.3× 加速** |
 | **2,000 单位群体寻路**（HPA\* + Flow-Field） | `2,492.90 ms` | **`1.73 ms`** 冷 / **`74.8 µs`** 缓存命中 | **1,443× – 33,331×** |
-| **20,000 可见实体渲染准备**（1080p） | `1,524.16 ms`（`0.66 FPS`） | **`0.811 ms`** / **`3` 次 Draw Call** / `312.5 KiB` 上传 | **1,880× CPU / 6,667× DC** |
+| **20,000 可见实体 `SpriteInstance` 渲染准备**（1080p，`ra-render` 无头基准；GPU 3-Pass 设计值，Web 默认路径尚未启用） | `1,524.16 ms`（`0.66 FPS`） | **`0.811 ms`** / **`3` 次 Draw Call（设计值）** / `312.5 KiB` 上传 | **1,880× CPU / 6,667× DC（基准口径）** |
 | **活跃显存与单实体内存** | `9,600 MiB` 显存 / `1,174–2,296 B` | **`57.5 MiB`** 显存（MO LRU `64 MiB`） / **`49.0 B`** 实体 | **167×–676× 显存 / 24×–46× 内存** |
 | **全状态快照克隆 & Blake3 帧校验** | `24,908 µs` / `2,351 µs` | **`48.0 µs`** 克隆 / **`445.9 µs`** 全世界 Blake3 | **519.4× 克隆提速** |
 | **四版本存储去重与 Web 首屏流式下载** | `3,547.7 MiB` 原始四版本 | 去重 `1,838 MiB` → 首屏 **`~42 MiB`** / `ra2↔roc` **`~2.4 MiB`** | **84.5× 首屏 / 185× 切版** |
@@ -103,6 +108,13 @@ ra.define_unit("mod:prism_titan", {
 
 第三方角色/单位/战役包可通过 Ed25519 签名 `pack.json` + CAS `blobs/<sha256>` 从网络流式拉取，在浏览器端通过 `Module.mountRemotePack(manifestUrl)` 或桌面端 `--mount-pack <URL|DIR>` 经四重安全校验后热挂载入当前对局。
 
+### 渲染路径现状：双轨呈现
+
+| 路径 | 状态 | 说明 |
+| --- | --- | --- |
+| **自适应 RGBA8 软件帧缓冲**（`ra_render_rgba`） | **Web 默认在线路径** | `ra-render` 脏区块地形缓存 + 零分配精灵缓存在 Wasm 内光栅，`web/ra_loader.js` 以 WebGL2 纹理整帧呈现（不可用时回退 Canvas2D）。 |
+| **`16 B SpriteInstance` + R8 调色板 LUT 3-Pass 实例化管线** | 已实现，未接入 Web 默认呈现 | `ra-render` 已含批处理器、着色器与无头 `wgpu` 管线；`ra-wasm` 同帧导出 `ra_sprite_instances_ptr` / `ra_sprite_instances_count`，供 WebGPU/WebGL2 实例化 Pass 直接绑定，浏览器端消费尚在迭代中。 |
+
 ## 安装与本地资源准备
 
 ### 1. 基础环境要求
@@ -120,7 +132,7 @@ rustup target add wasm32-unknown-unknown
 
 ### 2. 准备本地四版本资源
 
-将您合法拥有的游戏副本放入仓库根目录的 `resources/`（已被 `.gitignore` 永久忽略，绝不会入库），或通过 `export RA2_RESOURCES="/path/to/resources"` 指定外部路径。详细文件清单、叠加规则与 CAS 打包规范见 **[docs/resources.md](docs/resources.md)**：
+将您合法拥有的游戏副本放入仓库根目录的 `resources/`（已被 `.gitignore` 永久忽略，绝不会入库），或通过 `export RA_RESOURCES="/path/to/resources"` 指定外部路径。详细文件清单、叠加规则与 CAS 打包规范见 **[docs/resources.md](docs/resources.md)**：
 
 ```text
 resources/
@@ -132,19 +144,44 @@ resources/
 
 ## 快速上手与四版本切换
 
+### 构建并启动本地服务
+
+```bash
+# 1. 打包四版本资产到被忽略的 dist/（需已按 docs/resources.md 准备 resources/；--boot-only 仅生成启动包，更快）
+python3 tools/build_assets.py --dist dist --boot-only
+
+# 2. 编译 Wasm 并把 index.html / ra_loader.js / online.js 同步进 dist/
+python3 tools/build_engine.py --release
+
+# 3. 启动本地静态服务（默认端口 18770，支持 HTTP 206 Range）
+python3 tools/server.py
+# 端口被占用时指定其他端口与可选 dist 目录：python3 tools/server.py <port> [dist_dir]
+```
+
+没有 `resources/` 时同样可以编译运行：引擎会回退到内置的 `96×96` 合成战场（见下文），用于验证操作与渲染。
+
 > [!NOTE]
-> 以下命令与入口对应 M1–M8 垂直切片陆续合入后的统一交互约定；在 M0 阶段可先运行下方 [L0 治理与文档检查](#分级测试与手动-ci) 验证本地环境。
+> 默认端口 `18770` 避开了同机兄弟项目 `lf2-web` 占用的 `18765`。
 
 ### Web 端即开即玩与同标签页热切版
 
-启动本地静态与开发服务后，通过浏览器访问不同入口即可直达对应版本，亦可在左侧边栏一键切换（共享 CAS 资产零重复下载，秒级切换至目标版本主界面）：
+启动本地服务后，通过浏览器访问不同入口即可直达对应版本，亦可在页面内一键切换（共享 CAS 资产零重复下载，增量挂载目标版本）：
 
 | 版本 | Web 直达入口 | 64 位原生客户端启动参数 | 配套侧边栏体验 |
 | --- | --- | --- | --- |
-| **红警原版** | `http://127.0.0.1:18765/?edition=ra2` | `ra-desktop --edition ra2` | 盟苏阵营科技树 / 单位图鉴速查、经典键位预设 |
-| **共和国之辉** | `http://127.0.0.1:18765/?edition=roc` | `ra-desktop --edition roc` | 中国阵营专属单位图鉴与与原版差异高亮 |
-| **尤里的复仇** | `http://127.0.0.1:18765/?edition=yr` | `ra-desktop --edition yr` | 尤里阵营科技树、音频混音电平与输出设备切换 |
-| **心灵终结** | `http://127.0.0.1:18765/?edition=mo` | `ra-desktop --edition mo` | 六阵营科技树、135 超武速查、寻路/触发器调试浮层 |
+| **红警原版** | `http://127.0.0.1:18770/?edition=ra2` | `ra-desktop --edition ra2` | 盟苏阵营科技树 / 单位图鉴速查、经典键位预设 |
+| **共和国之辉** | `http://127.0.0.1:18770/?edition=roc` | `ra-desktop --edition roc` | 中国阵营专属单位图鉴与原版差异高亮 |
+| **尤里的复仇** | `http://127.0.0.1:18770/?edition=yr` | `ra-desktop --edition yr` | 尤里阵营科技树、音频混音电平与输出设备切换 |
+| **心灵终结** | `http://127.0.0.1:18770/?edition=mo` | `ra-desktop --edition mo` | 六阵营科技树、135 超武速查、寻路/触发器调试浮层 |
+
+原生客户端默认为无头模式；需要窗口时以 `gui` feature 构建（`python3 tools/build_engine.py --desktop --desktop-gui`），并可追加 `--resources <DIR>`、`--width` / `--height`、`--backend auto|dx12|vulkan|metal` 等参数（`ra-desktop --help` 查看全部）。
+
+### 操作与玩法速览
+
+- **键位预设**：默认启用无冲突的 **现代 WASD 镜头预设**——`WASD` / `方向键` 按住即连续平滑推屏，`X` 停止、`F` 部署、`Q` 攻击移动、`Esc` 取消放置 / 攻击移动并清空选择，`F9` 一键切换「专注战场模式」（折叠外围状态与侧栏以最大化视野）；可随时在页面内切换为 `经典红警` 或 `便携` 预设。
+- **交互式建筑选址与操控**：侧边栏建造就绪后点击建筑图标，战场上会跟随光标显示 `fw×fh` 绿/红网格放置预览（绿色可放、红色被阻挡或超出范围），**左键**定点落子，**右键**或 `Esc` 取消；单击选中己方建筑后，可**右键空地设置工厂集结点**，并使用侧栏按钮**维修**或**变卖**。
+- **选择**：单击点选单位或建筑；拖拽框选（≥ 6 px）优先选中可移动作战单位，框内没有可移动单位时才选中建筑。
+- **真实地图与合成回退**：挂载本地 `resources/` 打包出的资产后，遭遇战与战役会优先加载当前版本的真实地图与战役触发器；零资源环境（含 CI 与契约测试）自动回退到 `96×96` 双桥合成战术地图，双方基地相距约 35 格以上。
 
 ## 分级测试与手动 CI
 
@@ -153,7 +190,7 @@ resources/
 仓库 [.github/workflows/ci.yml](.github/workflows/ci.yml) **仅配置 `workflow_dispatch` 手动触发**，推送、PR 与定时任务均不会自动运行 CI：
 
 ```bash
-# 默认：L0 忽略规则/版权扩展名/工作流/链接校验 +（引入 Cargo.toml 后）lint、单元测试与桌面端
+# 默认：L0 忽略规则/版权扩展名/工作流/链接校验 + Rust 工作区 lint、单元测试与桌面端
 gh workflow run ci.yml --ref main
 
 # 改动 Wasm ABI、渲染管线或加载器时追加纯 Rust Wasm 构建校验
@@ -169,33 +206,40 @@ gh workflow run ci.yml --ref main -f os_matrix=true
 red-alert-web/
 ├── AGENTS.md                        # 精炼协作约定（渐进式披露入口）
 ├── README.md                        # 项目总览与快速上手
+├── Cargo.toml / Cargo.lock          # 15-Crate 纯 Rust 工作区
+├── rust-toolchain.toml / clippy.toml / .cargo/   # 固定工具链、lint 与 wasm32 构建配置
 ├── .gitignore                       # 严格屏蔽 .worktree/、resources/、dist/、target/ 及版权扩展名
 ├── .git-blame-ignore-revs           # 纯格式化提交忽略清单
 ├── .github/
 │   ├── pull_request_template.md     # 中文五段式 PR 正文模板
 │   └── workflows/ci.yml             # 仅 workflow_dispatch 手动触发 CI
 ├── docs/
-│   ├── architecture.md              # 15-Crate 纯 Rust 架构、实测基准与设计蓝图
+│   ├── architecture.md              # 15-Crate 纯 Rust 架构、实测基准与渲染现状
 │   ├── workflow.md                  # .worktree 查重、多行提交、合并核验与彻底清理指南
 │   ├── testing.md                   # L0–L3 成本评估分级测试计划与 WeCanRemote 卸载方案
 │   ├── resources.md                 # 四版本本地资源准备、CAS 去重与远程包四重安全规范
 │   └── assets/banner.svg            # 战术等距主题横幅
-├── crates/                          # [M1–M8 垂直切片] 15 个纯 Rust 引擎、Wasm 与原生客户端 Crate
-├── web/                             # [M1–M8 垂直切片] 零依赖 ra_loader.js 与四版本热切网页壳
+├── crates/                          # 15 个纯 Rust 引擎、Wasm 与原生客户端 Crate
+├── web/                             # 零依赖 ra_loader.js、online.js 与四版本热切网页壳
+├── tools/                           # build_assets.py / build_engine.py / build_pack.py / server.py
+├── tests/                           # 资产打包 Python 测试与 Wasm 契约 Node 测试
+├── relay/                           # Node 联机房间中继
+├── mods/                            # 纯 Lua 示例模组
+├── start-web.cmd                    # Windows 一键启动本地服务
 └── resources/                       # [仅本机，已忽略] 用户自备四版本游戏资源目录
 ```
 
 | 阶段 | 状态 | 垂直切片交付目标（Web 端 + Win/macOS/Linux 64 位原生同步可玩） |
 | :---: | :---: | --- |
-| **M0** | 进行中 | 仓库治理、15-Crate 骨架、三架构位级确定性内核、手动 CI 与 WeCanRemote 混合验证管线 |
-| **M1** | 规划中 | 四版本 `ra-formats` + `ra-cas` 解包、`?edition=ra2\|roc\|yr\|mo` 秒级热切、CSF 文本与配乐播放 |
-| **M2** | 规划中 | `ra-render` 3-Pass R8 LUT + 双模 VXL GPU 管线与 120/240 Hz 插值全 931 地图浏览器 |
-| **M3** | 规划中 | `ra-path` 分层空间位集 + HPA\*/Flow-Field、`ra-sim` 11 种 Locomotor、框选编队与战争迷雾 |
-| **M4** | 规划中 | `ra-ini` 规则、6 工厂经济、侧边栏/雷达与 **红警原版（`ra2`）+ 共和国之辉（`roc`）** 完整遭遇战 |
-| **M5** | 规划中 | **尤里的复仇（`yr`）+ 心灵终结 3.3.6（`mo`）** 原生 Ares/Phobos 机制（6 阵营、135 超武、200+ 护甲） |
-| **M6** | 规划中 | 分块 INI→Lua 5.4 战役转译、事件订阅桶、小队 AI、WebCodecs/AV1 过场与 149+ 关剧情黄金轨迹 |
-| **M7** | 规划中 | `132 µs` 帧边界热重载、纯 Lua 造单位/道具/超武 DSL、Ed25519 四重安全远程包挂载与科技树图鉴 |
-| **M8** | 规划中 | 跨平台 2–8 人命令帧同步 + 8-Tick 快照回滚、KB 级 `.rarpl` 录像、键位无障碍与 v1.0 发布 |
+| **M0** | 已落地 | 仓库治理、15-Crate 工作区、三架构位级确定性内核、手动 CI 与 WeCanRemote 混合验证管线 |
+| **M1** | 已落地，持续迭代 | 四版本 `ra-formats` + `ra-cas` 解包、`?edition=ra2\|roc\|yr\|mo` 同标签页热切、CSF 文本与配乐播放 |
+| **M2** | 部分落地 | `ra-render` 软件光栅（Web 默认）与 `SpriteInstance` / R8 LUT 3-Pass 管线已实现；浏览器端 GPU 实例化 Pass 直通与 120/240 Hz 插值仍在迭代 |
+| **M3** | 已落地，持续迭代 | `ra-path` 分层空间位集 + HPA\*/Flow-Field、`ra-sim` 11 种 Locomotor、框选编队与战争迷雾；跨桥寻路与拥堵绕行持续修复 |
+| **M4** | 已落地，持续迭代 | `ra-ini` 规则、6 工厂经济、侧边栏/雷达与遭遇战回路；建造节奏与 AI 进攻波次持续校准 |
+| **M5** | 已落地，持续迭代 | 尤里的复仇与心灵终结的 Ares/Phobos 核心机制（6 阵营、135 超武、200+ 护甲）逐项原生实现 |
+| **M6** | 已落地，持续迭代 | 分块 INI→Lua 5.4 战役转译、事件订阅桶与黄金轨迹回归；真实地图/战役地图加载接入持续推进，过场视频桥接待完善 |
+| **M7** | 已落地 | `132 µs` 帧边界热重载、纯 Lua 单位/道具/超武 DSL、Ed25519 四重安全远程包挂载与科技树图鉴 |
+| **M8** | 骨架已合入 | `ra-net` 命令帧同步/快照回滚/录像、`relay/` 房间中继与 `web/online.js`；跨平台 2–8 人联机、键位无障碍与 v1.0 发布尚未完成 |
 
 ## 致谢与免责声明
 

@@ -871,4 +871,409 @@ mod tests {
         assert_eq!(restored.world_blake3(), hash_after_25);
         assert_eq!(restored.folded_blake3_64(), world_a.folded_blake3_64());
     }
+
+    #[test]
+    fn fifteen_unit_mixed_squad_attack_moves_across_two_cell_bridge_onto_enemy_cy() {
+        let mut grid = PassabilityGrid::new(64, 64);
+        // 3-cell wide horizontal river at y = 30..=32
+        for y in 30..=32i16 {
+            for x in 0..64i16 {
+                grid.set_terrain(CellCoord::new(x, y), TerrainKind::Water, 0);
+            }
+        }
+        // 2-cell wide Ramp+Deck bridge at x = 24..=25 (ramps y=29, 33; decks y=30..=32)
+        for x in 24..=25i16 {
+            grid.set_terrain(CellCoord::new(x, 29), TerrainKind::Road, 0);
+            grid.set_terrain(CellCoord::new(x, 33), TerrainKind::Road, 0);
+            grid.set_bridge(CellCoord::new(x, 29), BridgeKind::Ramp);
+            grid.set_bridge(CellCoord::new(x, 33), BridgeKind::Ramp);
+            for y in 30..=32i16 {
+                grid.set_bridge(CellCoord::new(x, y), BridgeKind::Deck);
+            }
+        }
+
+        let rules = build_skirmish_preset_rules(EditionId::Ra2);
+        let mut world = SimWorld::with_grid(EditionId::Ra2, Arc::new(rules), Arc::new(grid), 777);
+        let player = world.add_house("Americans", 10_000, false);
+        let enemy = world.add_house("Russians", 10_000, false);
+
+        // Enemy 4x4 Construction Yard at (28..=31, 38..=41) -> interior (29, 39) is impassable!
+        let enemy_cy = world
+            .place_building_direct("NACNST", enemy, CellCoord::new(28, 38), 4, 4)
+            .expect("enemy 4x4 CY should place cleanly");
+        let cy_hp_before = world.entity_hp(enemy_cy).unwrap().0;
+
+        // Spawn 15-unit mixed squad (8 GI infantry + 7 Grizzly tanks) north of the river.
+        let mut squad = Vec::with_capacity(15);
+        for k in 0..8i16 {
+            let c = CellCoord::new(21 + (k % 4) * 2, 23 + (k / 4) * 2);
+            squad.push(world.spawn_unit("E1", player, c.to_lepton_center(0)));
+        }
+        for k in 0..7i16 {
+            let c = CellCoord::new(20 + (k % 4) * 2, 19 + (k / 4) * 2);
+            squad.push(world.spawn_unit("MTNK", player, c.to_lepton_center(0)));
+        }
+        assert_eq!(squad.len(), 15);
+
+        // Issue AttackMove directly onto the impassable interior cell of the 4x4 enemy CY!
+        world.step_tick(&[SimCommand::AttackMove {
+            units: squad.clone(),
+            dest: CellCoord::new(29, 39).to_lepton_center(0),
+        }]);
+
+        // Tick 1 check: NO unit should silently drop its move order!
+        for &u in &squad {
+            let idx = world.units.resolve_index(u).unwrap();
+            assert_eq!(
+                world.cold.has_move_order[idx], 1,
+                "unit {u:?} dropped move order on tick 1"
+            );
+        }
+
+        // Advance simulation so the full 15-unit squad queues through the 2-cell bridge and engages!
+        for _ in 0..450 {
+            world.step_tick(&[]);
+        }
+
+        let crossed_count = squad
+            .iter()
+            .filter(|&&u| {
+                world
+                    .entity_position(u)
+                    .is_some_and(|pos| pos.to_cell().y >= 33)
+            })
+            .count();
+        assert_eq!(
+            crossed_count, 15,
+            "all 15 units (8 infantry + 7 tanks) must cross the 2-cell bridge onto south bank"
+        );
+
+        let cy_engaged = match world.entity_hp(enemy_cy) {
+            None => true,
+            Some((hp, _)) => hp < cy_hp_before,
+        };
+        assert!(
+            cy_engaged,
+            "squad must engage and damage/destroy the enemy 4x4 Construction Yard"
+        );
+    }
+
+    #[test]
+    fn calibrated_30hz_production_timing_and_multi_factory_bonus() {
+        for speed in [700, 800, 1000] {
+            let mut q = ProductionQueue::default();
+            q.enqueue("E2", 100, speed);
+            let t100 = q.orders[0].total_ticks;
+            assert!(
+                (75..=95).contains(&t100),
+                "$100 infantry at speed={speed} took {t100} ticks"
+            );
+
+            let mut q2 = ProductionQueue::default();
+            q2.enqueue("E1", 200, speed);
+            let t200 = q2.orders[0].total_ticks;
+            assert!(
+                (125..=155).contains(&t200),
+                "$200 GI at speed={speed} took {t200} ticks"
+            );
+
+            let mut q3 = ProductionQueue::default();
+            q3.enqueue("GAPOWR", 800, speed);
+            let t800 = q3.orders[0].total_ticks;
+            assert!(
+                (420..=485).contains(&t800),
+                "$800 Power Plant at speed={speed} took {t800} ticks"
+            );
+
+            let mut q4 = ProductionQueue::default();
+            q4.enqueue("GAWEAP", 2000, speed);
+            let t2000 = q4.orders[0].total_ticks;
+            assert!(
+                (820..=960).contains(&t2000),
+                "$2000 War Factory at speed={speed} took {t2000} ticks"
+            );
+        }
+
+        // Multiple factories accelerate production (~0.85x per extra factory, floor 0.5x).
+        let mut q_one = ProductionQueue::default();
+        q_one.enqueue_with_factories("MTNK", 2000, 800, 1);
+        let t_one = q_one.orders[0].total_ticks;
+
+        let mut q_two = ProductionQueue::default();
+        q_two.enqueue_with_factories("MTNK", 2000, 800, 2);
+        let t_two = q_two.orders[0].total_ticks;
+        assert_eq!(t_two, (t_one * 850) / 1000);
+
+        let mut q_many = ProductionQueue::default();
+        q_many.enqueue_with_factories("MTNK", 2000, 800, 8);
+        let t_many = q_many.orders[0].total_ticks;
+        assert_eq!(t_many, t_one / 2);
+    }
+
+    #[test]
+    fn skirmish_ai_respects_pacing_reserve_and_launches_bridge_attack_wave() {
+        let mut grid = PassabilityGrid::new(64, 64);
+        for y in 30..=32i16 {
+            for x in 0..64i16 {
+                grid.set_terrain(CellCoord::new(x, y), TerrainKind::Water, 0);
+            }
+        }
+        for x in 30..=31i16 {
+            grid.set_terrain(CellCoord::new(x, 29), TerrainKind::Road, 0);
+            grid.set_terrain(CellCoord::new(x, 33), TerrainKind::Road, 0);
+            grid.set_bridge(CellCoord::new(x, 29), BridgeKind::Ramp);
+            grid.set_bridge(CellCoord::new(x, 33), BridgeKind::Ramp);
+            for y in 30..=32i16 {
+                grid.set_bridge(CellCoord::new(x, y), BridgeKind::Deck);
+            }
+        }
+
+        let rules = build_skirmish_preset_rules(EditionId::Ra2);
+        let mut world = SimWorld::with_grid(EditionId::Ra2, Arc::new(rules), Arc::new(grid), 909);
+        let player = world.add_house("Americans", 12_000, false);
+        let ai = world.add_house("Russians", 12_000, true);
+
+        // Player NW base across the river (4x4 CY).
+        let _p_cy = world
+            .place_building_direct("GACNST", player, CellCoord::new(20, 18), 4, 4)
+            .unwrap();
+
+        // AI SE base with full production infrastructure + 5 combat vanguard units.
+        let _e_cy = world
+            .place_building_direct("NACNST", ai, CellCoord::new(40, 42), 4, 4)
+            .unwrap();
+        let _e_pow = world
+            .place_building_direct("NAPOWR", ai, CellCoord::new(36, 42), 2, 2)
+            .unwrap();
+        let _e_ref = world
+            .place_building_direct("NAREFN", ai, CellCoord::new(40, 47), 3, 2)
+            .unwrap();
+        let _e_bar = world
+            .place_building_direct("NAHAND", ai, CellCoord::new(45, 42), 2, 2)
+            .unwrap();
+        let _e_wf = world
+            .place_building_direct("NAWEAP", ai, CellCoord::new(40, 37), 3, 2)
+            .unwrap();
+        for k in 0..3i16 {
+            let _ = world.spawn_unit("E2", ai, CellCoord::new(31 + k, 35).to_lepton_center(0));
+        }
+        for k in 0..2i16 {
+            let _ = world.spawn_unit("HTNK", ai, CellCoord::new(30 + k, 37).to_lepton_center(0));
+        }
+
+        // Simulate 40 seconds at 30 Hz (1200 ticks).
+        let mut crossed_north_bank = false;
+        for _ in 0..1200 {
+            world.step_tick(&[]);
+            for i in 0..world.units.len() {
+                if world.units.is_alive(i)
+                    && world.units.house_id[i] == ai
+                    && !world.units.has_flag(i, UNIT_FLAG_BUILDING)
+                    && world.units.coord_at(i).to_cell().y <= 29
+                {
+                    crossed_north_bank = true;
+                }
+            }
+        }
+
+        let ai_director = world
+            .ai_directors
+            .iter()
+            .find(|d| d.house_id == ai)
+            .unwrap();
+        assert!(
+            ai_director.decision_interval_ticks >= 60,
+            "AI decision cadence should be >= 60 ticks at 30Hz"
+        );
+        assert!(
+            ai_director.waves_launched >= 1,
+            "AI must launch at least one attack wave across the bridge"
+        );
+        assert!(
+            crossed_north_bank,
+            "AI attack wave must cross the bridge onto the north bank"
+        );
+
+        let ai_mobile_units = (0..world.units.len())
+            .filter(|&i| {
+                world.units.is_alive(i)
+                    && world.units.house_id[i] == ai
+                    && !world.units.has_flag(i, UNIT_FLAG_BUILDING)
+            })
+            .count();
+        assert!(
+            ai_mobile_units <= 20,
+            "AI must not spam 45 units in 40s (got {ai_mobile_units})"
+        );
+        assert!(
+            world.house(ai).unwrap().credits >= 1000,
+            "AI must respect credit reserve floor instead of dumping all $12,000 immediately (got {})",
+            world.house(ai).unwrap().credits
+        );
+    }
+
+    #[test]
+    fn crusher_never_crushes_friendly_or_allied_infantry_but_crushes_hostiles() {
+        let rules = build_skirmish_preset_rules(EditionId::Ra2);
+        let mut world = SimWorld::new(EditionId::Ra2, rules, 32, 32, 1313);
+        let h0 = world.add_house("Russians", 5_000, false);
+        let h1 = world.add_house("Americans", 5_000, false);
+        let h2 = world.add_house("Confederation", 5_000, false);
+        world.set_allied(h0, h1, true);
+
+        // APOC (`Crusher=yes`) drives directly across same-house GI, allied GI, and hostile PLA.
+        let apoc = world.spawn_unit("APOC", h0, CellCoord::new(6, 10).to_lepton_center(0));
+        let friendly_inf = world.spawn_unit("E2", h0, CellCoord::new(8, 10).to_lepton_center(0));
+        let allied_inf = world.spawn_unit("E1", h1, CellCoord::new(10, 10).to_lepton_center(0));
+        let hostile_inf = world.spawn_unit("PLA", h2, CellCoord::new(12, 10).to_lepton_center(0));
+        // Disarm hostile infantry and crusher so we isolate pure crushing mechanics.
+        for &u in &[apoc, friendly_inf, allied_inf, hostile_inf] {
+            let idx = world.units.resolve_index(u).unwrap();
+            world.units.range_leptons[idx] = 0;
+        }
+
+        world.step_tick(&[SimCommand::Move {
+            units: vec![apoc],
+            dest: CellCoord::new(15, 10).to_lepton_center(0),
+            on_bridge: false,
+            group_id: 0,
+        }]);
+        for _ in 0..160 {
+            world.step_tick(&[]);
+        }
+
+        assert!(
+            world.entity_exists(friendly_inf),
+            "UNIT_FLAG_CRUSHER must NEVER crush same-house infantry"
+        );
+        assert!(
+            world.entity_exists(allied_inf),
+            "UNIT_FLAG_CRUSHER must NEVER crush allied (!is_hostile) infantry"
+        );
+        assert!(
+            !world.entity_exists(hostile_inf),
+            "UNIT_FLAG_CRUSHER should crush hostile infantry on contact"
+        );
+        assert!(world.events.events().iter().any(|e| matches!(
+            e,
+            SimEvent::UnitDestroyed { entity, house, .. } if *entity == hostile_inf && *house == h2
+        )));
+    }
+
+    #[test]
+    fn friendly_splash_safety_bridge_survival_and_damage_loss_events() {
+        let grid = build_bridge_grid();
+        let rules = build_skirmish_preset_rules(EditionId::Ra2);
+        let mut world = SimWorld::with_grid(EditionId::Ra2, Arc::new(rules), Arc::new(grid), 2027);
+        let player = world.add_house("Americans", 10_000, false);
+        let enemy = world.add_house("Russians", 10_000, false);
+
+        // 1. Friendly AP splash (`CellSpread=1.5`) fired at an adjacent enemy must NOT hurt allies!
+        let friendly_tank =
+            world.spawn_unit("MTNK", player, CellCoord::new(8, 8).to_lepton_center(0));
+        let friendly_gi = world.spawn_unit("E1", player, CellCoord::new(10, 8).to_lepton_center(0));
+        let enemy_dummy =
+            world.spawn_unit("NACNST", enemy, CellCoord::new(11, 8).to_lepton_center(0));
+        // Enemy structure has no weapon, so any damage on friendly_gi could ONLY be friendly splash.
+        let gi_hp0 = world.entity_hp(friendly_gi).unwrap().0;
+        let tank_hp0 = world.entity_hp(friendly_tank).unwrap().0;
+        let dummy_hp0 = world.entity_hp(enemy_dummy).unwrap().0;
+
+        for _ in 0..90 {
+            world.step_tick(&[]);
+        }
+        assert_eq!(
+            world.entity_hp(friendly_gi).unwrap().0,
+            gi_hp0,
+            "friendly GI adjacent to enemy target must not suffer lethal friendly-fire splash"
+        );
+        assert_eq!(
+            world.entity_hp(friendly_tank).unwrap().0,
+            tank_hp0,
+            "firing friendly tank must not splash itself"
+        );
+        assert!(
+            world
+                .entity_hp(enemy_dummy)
+                .is_none_or(|(hp, _)| hp < dummy_hp0),
+            "friendly weapons must still damage the hostile target"
+        );
+        assert!(
+            world.events.events().iter().any(|e| matches!(
+                e,
+                SimEvent::UnitDamaged {
+                    entity,
+                    house,
+                    attacker_house,
+                    damage,
+                    ..
+                } if *entity == enemy_dummy && *house == enemy && *attacker_house == player && *damage > 0
+            )),
+            "SimEvent::UnitDamaged must record victim house, attacker house, damage, and coords"
+        );
+
+        // 2. Ground units crossing bridge ramps/decks survive intact with 0 damage.
+        let bridge_gi = world.spawn_unit("E1", player, CellCoord::new(16, 17).to_lepton_center(0));
+        let bridge_tank =
+            world.spawn_unit("MTNK", player, CellCoord::new(17, 17).to_lepton_center(0));
+        let b_gi_hp0 = world.entity_hp(bridge_gi).unwrap().0;
+        let b_tank_hp0 = world.entity_hp(bridge_tank).unwrap().0;
+        world.step_tick(&[SimCommand::Move {
+            units: vec![bridge_gi, bridge_tank],
+            dest: CellCoord::new(16, 26).to_lepton_center(0),
+            on_bridge: false,
+            group_id: 1,
+        }]);
+        for _ in 0..160 {
+            world.step_tick(&[]);
+        }
+        assert_eq!(world.entity_hp(bridge_gi).map(|(h, _)| h), Some(b_gi_hp0));
+        assert_eq!(
+            world.entity_hp(bridge_tank).map(|(h, _)| h),
+            Some(b_tank_hp0)
+        );
+        assert!(world.entity_position(bridge_gi).unwrap().to_cell().y >= 24);
+        assert!(world.entity_position(bridge_tank).unwrap().to_cell().y >= 24);
+
+        // 3. Hostile fire on an off-screen friendly unit records both UnitDamaged and UnitDestroyed.
+        world.events.clear();
+        let scout = world.spawn_unit("E1", player, CellCoord::new(36, 36).to_lepton_center(0));
+        let sniper = world.spawn_unit("HTNK", enemy, CellCoord::new(38, 36).to_lepton_center(0));
+        let scout_idx = world.units.resolve_index(scout).unwrap();
+        world.units.range_leptons[scout_idx] = 0;
+        for _ in 0..240 {
+            world.step_tick(&[]);
+        }
+        assert!(!world.entity_exists(scout));
+        let has_damaged = world.events.events().iter().any(|e| {
+            matches!(
+                e,
+                SimEvent::UnitDamaged {
+                    entity,
+                    house,
+                    attacker_house,
+                    ..
+                } if *entity == scout && *house == player && *attacker_house == enemy
+            )
+        });
+        let has_destroyed = world.events.events().iter().any(|e| {
+            matches!(
+                e,
+                SimEvent::UnitDestroyed {
+                    entity,
+                    house,
+                    killer,
+                    ..
+                } if *entity == scout && *house == player && *killer == sniper
+            )
+        });
+        assert!(
+            has_damaged,
+            "expected SimEvent::UnitDamaged for player scout"
+        );
+        assert!(
+            has_destroyed,
+            "expected SimEvent::UnitDestroyed for player scout"
+        );
+    }
 }

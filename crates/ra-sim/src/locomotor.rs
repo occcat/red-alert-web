@@ -11,7 +11,10 @@ use ra_core::{
     GenerationalId, BRIDGE_HEIGHT, I32F32, LEPTONS_PER_CELL, LEVEL_HEIGHT,
 };
 use ra_ini::LocomotorKind as IniLocomotorKind;
-use ra_path::{MovementZone, PassabilityGrid, PathfindingEngine, SubCell, SUBCELL_ALL_MASK};
+use ra_path::{
+    chebyshev_distance, MovementZone, PassabilityGrid, PathNode, PathfindingEngine, SubCell,
+    SUBCELL_ALL_MASK,
+};
 
 use crate::ecs::{
     UnitColdSoA, UnitHotSoA, UNIT_FLAG_AIRBORNE, UNIT_FLAG_CHRONO_FROZEN, UNIT_FLAG_CLOAKED,
@@ -139,6 +142,7 @@ pub enum LocomotorState {
     Mech {
         turn_rate: u8,
         stride_phase: u8,
+        stuck_ticks: u16,
         next_cell: CellCoord,
         next_on_bridge: bool,
         has_step: bool,
@@ -217,6 +221,7 @@ impl LocomotorState {
             LocoId::Mech => Self::Mech {
                 turn_rate: turn,
                 stride_phase: 0,
+                stuck_ticks: 0,
                 next_cell: CellCoord::ZERO,
                 next_on_bridge: false,
                 has_step: false,
@@ -339,6 +344,7 @@ impl LocomotorState {
             Self::Mech {
                 turn_rate,
                 stride_phase,
+                stuck_ticks,
                 next_cell,
                 next_on_bridge,
                 has_step,
@@ -349,6 +355,7 @@ impl LocomotorState {
                     u8::from(next_on_bridge),
                     u8::from(has_step),
                 ]);
+                hasher.update(&stuck_ticks.to_le_bytes());
                 hasher.update(&next_cell.x.to_le_bytes());
                 hasher.update(&next_cell.y.to_le_bytes());
             }
@@ -458,18 +465,89 @@ impl PiggybackStack {
 }
 
 /// Compact rollback-fast dynamic cell & 5-subcell occupancy table (`O(N_units)` memory).
+///
+/// Tracks per-entity ownership in flat `Copy` `Vec`s indexed by `entity.index` so `SimWorld::clone()`
+/// stays a single contiguous `memcpy` while preventing ghost reservation leaks on movement or death.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CellReservations {
     /// `(packed_cell_u16, on_bridge)` -> reserving vehicle `GenerationalId`.
     vehicles: BTreeMap<(u16, bool), GenerationalId>,
+    /// Flat `O(1)` reverse index by `entity.index`: `(generation, packed_cell, on_bridge)` (`generation == 0` = empty).
+    vehicle_owner_cell: Vec<(u32, u16, bool)>,
     /// `(packed_cell_u16, on_bridge)` -> `(mask_5bit, [owner; 5])`.
     infantry: BTreeMap<(u16, bool), (u8, [GenerationalId; 5])>,
+    /// Flat `O(1)` reverse index by `entity.index`: `(generation, packed_cell, on_bridge, subcell)` (`generation == 0` = empty).
+    infantry_owner_slot: Vec<(u32, u16, bool, u8)>,
 }
 
 impl CellReservations {
     #[inline]
     fn pack(cell: CellCoord) -> u16 {
         (((cell.y as u16) & 0xFF) << 8) | ((cell.x as u16) & 0xFF)
+    }
+
+    #[inline]
+    fn set_vehicle_slot(
+        &mut self,
+        entity: GenerationalId,
+        key: (u16, bool),
+    ) -> Option<(u16, bool)> {
+        let slot = entity.index as usize;
+        if slot >= self.vehicle_owner_cell.len() {
+            self.vehicle_owner_cell.resize(slot + 1, (0, 0, false));
+        }
+        let prev = self.vehicle_owner_cell[slot];
+        self.vehicle_owner_cell[slot] = (entity.generation, key.0, key.1);
+        if prev.0 == entity.generation {
+            Some((prev.1, prev.2))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn take_vehicle_slot(&mut self, entity: GenerationalId) -> Option<(u16, bool)> {
+        let slot = entity.index as usize;
+        let entry = self.vehicle_owner_cell.get_mut(slot)?;
+        if entry.0 == entity.generation {
+            let prev = (entry.1, entry.2);
+            *entry = (0, 0, false);
+            Some(prev)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn set_infantry_slot(
+        &mut self,
+        entity: GenerationalId,
+        slot_val: (u16, bool, u8),
+    ) -> Option<(u16, bool, u8)> {
+        let slot = entity.index as usize;
+        if slot >= self.infantry_owner_slot.len() {
+            self.infantry_owner_slot.resize(slot + 1, (0, 0, false, 0));
+        }
+        let prev = self.infantry_owner_slot[slot];
+        self.infantry_owner_slot[slot] = (entity.generation, slot_val.0, slot_val.1, slot_val.2);
+        if prev.0 == entity.generation {
+            Some((prev.1, prev.2, prev.3))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn take_infantry_slot(&mut self, entity: GenerationalId) -> Option<(u16, bool, u8)> {
+        let slot = entity.index as usize;
+        let entry = self.infantry_owner_slot.get_mut(slot)?;
+        if entry.0 == entity.generation {
+            let prev = (entry.1, entry.2, entry.3);
+            *entry = (0, 0, false, 0);
+            Some(prev)
+        } else {
+            None
+        }
     }
 
     pub fn try_reserve_vehicle(
@@ -479,13 +557,21 @@ impl CellReservations {
         entity: GenerationalId,
     ) -> bool {
         let key = (Self::pack(cell), on_bridge);
-        match self.vehicles.get(&key) {
-            Some(&owner) => owner == entity,
-            None => {
-                self.vehicles.insert(key, entity);
-                true
+        if let Some(&owner) = self.vehicles.get(&key) {
+            if owner == entity {
+                let _ = self.set_vehicle_slot(entity, key);
+                return true;
+            }
+            return false;
+        }
+        // Atomically transfer reservation from any previously held cell to avoid ghost locks.
+        if let Some(prev_key) = self.set_vehicle_slot(entity, key) {
+            if prev_key != key && self.vehicles.get(&prev_key) == Some(&entity) {
+                self.vehicles.remove(&prev_key);
             }
         }
+        self.vehicles.insert(key, entity);
+        true
     }
 
     pub fn release_vehicle(&mut self, cell: CellCoord, on_bridge: bool, entity: GenerationalId) {
@@ -493,55 +579,40 @@ impl CellReservations {
         if self.vehicles.get(&key) == Some(&entity) {
             self.vehicles.remove(&key);
         }
+        let slot = entity.index as usize;
+        if let Some(entry) = self.vehicle_owner_cell.get_mut(slot) {
+            if entry.0 == entity.generation && (entry.1, entry.2) == key {
+                *entry = (0, 0, false);
+            }
+        }
     }
 
     pub fn vehicle_owner(&self, cell: CellCoord, on_bridge: bool) -> Option<GenerationalId> {
         self.vehicles.get(&(Self::pack(cell), on_bridge)).copied()
     }
 
-    pub fn try_reserve_subcell(
-        &mut self,
+    pub fn is_infantry_cell_full(
+        &self,
         cell: CellCoord,
         on_bridge: bool,
-        preferred: Option<SubCell>,
         entity: GenerationalId,
-    ) -> Option<SubCell> {
+    ) -> bool {
         let key = (Self::pack(cell), on_bridge);
-        let entry = self
-            .infantry
-            .entry(key)
-            .or_insert((0u8, [GenerationalId::INVALID; 5]));
-
-        for sc in SubCell::ALL {
-            if (entry.0 & sc.bit()) != 0 && entry.1[sc as usize] == entity {
-                return Some(sc);
-            }
+        let Some(&(mask, owners)) = self.infantry.get(&key) else {
+            return false;
+        };
+        if (mask & SUBCELL_ALL_MASK) != SUBCELL_ALL_MASK {
+            return false;
         }
-        if let Some(pref) = preferred {
-            if (entry.0 & pref.bit()) == 0 {
-                entry.0 |= pref.bit();
-                entry.1[pref as usize] = entity;
-                return Some(pref);
-            }
-        }
-        let free = (!entry.0) & SUBCELL_ALL_MASK;
-        if free == 0 {
-            return None;
-        }
-        let sc = SubCell::from_index(free.trailing_zeros() as u8)?;
-        entry.0 |= sc.bit();
-        entry.1[sc as usize] = entity;
-        Some(sc)
+        !owners.contains(&entity)
     }
 
-    pub fn release_subcell(
+    fn release_subcell_by_key(
         &mut self,
-        cell: CellCoord,
-        on_bridge: bool,
+        key: (u16, bool),
         subcell: SubCell,
         entity: GenerationalId,
     ) {
-        let key = (Self::pack(cell), on_bridge);
         let remove = if let Some(entry) = self.infantry.get_mut(&key) {
             if (entry.0 & subcell.bit()) != 0 && entry.1[subcell as usize] == entity {
                 entry.0 &= !subcell.bit();
@@ -556,8 +627,89 @@ impl CellReservations {
         }
     }
 
-    /// Removes all vehicle or infantry reservations held by `entity` around `cell`.
+    pub fn try_reserve_subcell(
+        &mut self,
+        cell: CellCoord,
+        on_bridge: bool,
+        preferred: Option<SubCell>,
+        entity: GenerationalId,
+    ) -> Option<SubCell> {
+        let key = (Self::pack(cell), on_bridge);
+        let chosen = {
+            let entry = self
+                .infantry
+                .entry(key)
+                .or_insert((0u8, [GenerationalId::INVALID; 5]));
+
+            let mut existing = None;
+            for sc in SubCell::ALL {
+                if (entry.0 & sc.bit()) != 0 && entry.1[sc as usize] == entity {
+                    existing = Some(sc);
+                    break;
+                }
+            }
+            if let Some(sc) = existing {
+                sc
+            } else if let Some(pref) = preferred.filter(|p| (entry.0 & p.bit()) == 0) {
+                entry.0 |= pref.bit();
+                entry.1[pref as usize] = entity;
+                pref
+            } else {
+                let free = (!entry.0) & SUBCELL_ALL_MASK;
+                if free == 0 {
+                    return None;
+                }
+                let sc = SubCell::from_index(free.trailing_zeros() as u8)?;
+                entry.0 |= sc.bit();
+                entry.1[sc as usize] = entity;
+                sc
+            }
+        };
+
+        let new_slot = (key.0, key.1, chosen as u8);
+        if let Some((old_pack, old_br, old_sc_raw)) = self.set_infantry_slot(entity, new_slot) {
+            if (old_pack, old_br) != key {
+                if let Some(old_sc) = SubCell::from_index(old_sc_raw) {
+                    self.release_subcell_by_key((old_pack, old_br), old_sc, entity);
+                }
+            }
+        }
+        Some(chosen)
+    }
+
+    pub fn release_subcell(
+        &mut self,
+        cell: CellCoord,
+        on_bridge: bool,
+        subcell: SubCell,
+        entity: GenerationalId,
+    ) {
+        let key = (Self::pack(cell), on_bridge);
+        self.release_subcell_by_key(key, subcell, entity);
+        let slot = entity.index as usize;
+        if let Some(entry) = self.infantry_owner_slot.get_mut(slot) {
+            if entry.0 == entity.generation
+                && entry.1 == key.0
+                && entry.2 == key.1
+                && entry.3 == subcell as u8
+            {
+                *entry = (0, 0, false, 0);
+            }
+        }
+    }
+
+    /// Removes all vehicle or infantry reservations held by `entity` anywhere on the map.
     pub fn release_all_for_entity(&mut self, cell: CellCoord, entity: GenerationalId) {
+        if let Some(prev_key) = self.take_vehicle_slot(entity) {
+            if self.vehicles.get(&prev_key) == Some(&entity) {
+                self.vehicles.remove(&prev_key);
+            }
+        }
+        if let Some((old_pack, old_br, old_sc_raw)) = self.take_infantry_slot(entity) {
+            if let Some(old_sc) = SubCell::from_index(old_sc_raw) {
+                self.release_subcell_by_key((old_pack, old_br), old_sc, entity);
+            }
+        }
         for on_bridge in [false, true] {
             self.release_vehicle(cell, on_bridge, entity);
             for sc in SubCell::ALL {
@@ -608,6 +760,98 @@ pub fn step_vector_leptons(dx: i32, dy: i32, max_step: i32) -> (i32, i32, bool) 
     let sx = ((dx as i64) * (max_step as i64) / dist) as i32;
     let sy = ((dy as i64) * (max_step as i64) / dist) as i32;
     (sx, sy, false)
+}
+
+/// Attempts a short-range `avoid_occupied = true` A* lane-switch/detour step for congested
+/// vehicles or mechs at narrow bridge approaches and occupied goal perimeters.
+#[allow(clippy::too_many_arguments)]
+fn find_vehicle_detour_step(
+    grid: &PassabilityGrid,
+    pathfinder: &mut PathfindingEngine,
+    reservations: &CellReservations,
+    entity_id: GenerationalId,
+    cur_cell: CellCoord,
+    cur_on_bridge: bool,
+    dest_cell: CellCoord,
+    dest_bridge: bool,
+    zone: MovementZone,
+) -> (Option<PathNode>, bool) {
+    let (detour_goal, detour_bridge) = if chebyshev_distance(cur_cell, dest_cell) <= 8 {
+        (dest_cell, dest_bridge)
+    } else if let Some(wp) = pathfinder.trace_flow_waypoint(
+        grid,
+        cur_cell,
+        cur_on_bridge,
+        dest_cell,
+        dest_bridge,
+        zone,
+        6,
+    ) {
+        (wp.cell, wp.on_bridge)
+    } else {
+        (dest_cell, dest_bridge)
+    };
+
+    let detour = pathfinder.astar.find_path_with_occupancy(
+        grid,
+        cur_cell,
+        cur_on_bridge,
+        detour_goal,
+        detour_bridge,
+        zone,
+        true,
+        256,
+        |c, b| {
+            grid.is_vehicle_or_building_occupied(c, b)
+                || reservations
+                    .vehicle_owner(c, b)
+                    .is_some_and(|owner| owner != entity_id)
+        },
+    );
+    (detour.steps.first().copied(), detour.reached_goal)
+}
+
+/// Attempts a short-range `avoid_occupied = true` A* lane-switch step when all 5 infantry
+/// sub-cells of the next cell are temporarily full.
+#[allow(clippy::too_many_arguments)]
+fn find_infantry_detour_step(
+    grid: &PassabilityGrid,
+    pathfinder: &mut PathfindingEngine,
+    reservations: &CellReservations,
+    entity_id: GenerationalId,
+    cur_cell: CellCoord,
+    cur_on_bridge: bool,
+    dest_cell: CellCoord,
+    dest_bridge: bool,
+) -> Option<PathNode> {
+    let (detour_goal, detour_bridge) = if chebyshev_distance(cur_cell, dest_cell) <= 8 {
+        (dest_cell, dest_bridge)
+    } else if let Some(wp) = pathfinder.trace_flow_waypoint(
+        grid,
+        cur_cell,
+        cur_on_bridge,
+        dest_cell,
+        dest_bridge,
+        MovementZone::Infantry,
+        6,
+    ) {
+        (wp.cell, wp.on_bridge)
+    } else {
+        (dest_cell, dest_bridge)
+    };
+
+    let detour = pathfinder.astar.find_path_with_occupancy(
+        grid,
+        cur_cell,
+        cur_on_bridge,
+        detour_goal,
+        detour_bridge,
+        MovementZone::Infantry,
+        true,
+        256,
+        |c, b| reservations.is_infantry_cell_full(c, b, entity_id),
+    );
+    detour.steps.first().copied()
 }
 
 /// Advances entity `idx`'s active [`LocomotorState`] (inside its [`PiggybackStack`]) by 1 tick
@@ -663,6 +907,7 @@ pub fn step_unit_locomotor(
         } => {
             if !has_order || eff_speed <= 0 {
                 *has_step = false;
+                *stuck_ticks = 0;
                 return outcome;
             }
             let dest_cell = CoordStruct::new(dest_x, dest_y, 0).to_cell();
@@ -674,13 +919,14 @@ pub fn step_unit_locomotor(
                 if arrived {
                     cold.has_move_order[idx] = 0;
                     *has_step = false;
+                    *stuck_ticks = 0;
                     outcome.reached_destination = true;
                 }
                 return outcome;
             }
 
             let zone = LocoId::Drive.movement_zone(crusher, false);
-            if !*has_step || (*next_cell == cur_cell && *next_on_bridge == cur_on_bridge) {
+            if !*has_step {
                 if let Some(step) = pathfinder.steer_unit(
                     grid,
                     cur_cell,
@@ -702,11 +948,65 @@ pub fn step_unit_locomotor(
                         *stuck_ticks = 0;
                     } else {
                         *stuck_ticks = stuck_ticks.saturating_add(1);
-                        return outcome;
+                        if *stuck_ticks >= 6 && (*stuck_ticks).is_multiple_of(6) {
+                            let (detour_first, detour_reached) = find_vehicle_detour_step(
+                                grid,
+                                pathfinder,
+                                reservations,
+                                entity_id,
+                                cur_cell,
+                                cur_on_bridge,
+                                dest_cell,
+                                dest_bridge,
+                                zone,
+                            );
+                            if let Some(alt) = detour_first {
+                                if reservations.try_reserve_vehicle(
+                                    alt.cell,
+                                    alt.on_bridge,
+                                    entity_id,
+                                ) {
+                                    *next_cell = alt.cell;
+                                    *next_on_bridge = alt.on_bridge;
+                                    *has_step = true;
+                                    *stuck_ticks = 0;
+                                }
+                            }
+                            if !*has_step {
+                                let near_goal = (detour_reached && detour_first.is_none())
+                                    || chebyshev_distance(cur_cell, dest_cell) <= 2
+                                    || pathfinder.is_at_flow_goal(
+                                        grid,
+                                        step.next_cell,
+                                        step.next_on_bridge,
+                                        dest_cell,
+                                        dest_bridge,
+                                        zone,
+                                    );
+                                if near_goal && *stuck_ticks >= 18 {
+                                    cold.has_move_order[idx] = 0;
+                                    *stuck_ticks = 0;
+                                    outcome.reached_destination = true;
+                                }
+                            }
+                        }
+                        if !*has_step {
+                            return outcome;
+                        }
                     }
                 } else {
+                    let at_perimeter = pathfinder.is_at_flow_goal(
+                        grid,
+                        cur_cell,
+                        cur_on_bridge,
+                        dest_cell,
+                        dest_bridge,
+                        zone,
+                    );
                     cold.has_move_order[idx] = 0;
                     *has_step = false;
+                    *stuck_ticks = 0;
+                    outcome.reached_destination = at_perimeter;
                     return outcome;
                 }
             }
@@ -729,9 +1029,12 @@ pub fn step_unit_locomotor(
                 hot.pos_x[idx] = cur_x + sx;
                 hot.pos_y[idx] = cur_y + sy;
                 hot.pos_z[idx] = target_center.z;
-                if arrived_cell {
-                    reservations.release_vehicle(cur_cell, cur_on_bridge, entity_id);
+                let new_cell =
+                    CoordStruct::new(hot.pos_x[idx], hot.pos_y[idx], hot.pos_z[idx]).to_cell();
+                if new_cell == *next_cell || arrived_cell {
                     hot.set_flag(idx, UNIT_FLAG_ON_BRIDGE, *next_on_bridge);
+                }
+                if arrived_cell {
                     *has_step = false;
                 }
             }
@@ -786,19 +1089,38 @@ pub fn step_unit_locomotor(
                 false,
             ) {
                 let old_sc = SubCell::from_index(*sub_cell);
-                if let Some(new_sc) = reservations.try_reserve_subcell(
+                let reserved = if let Some(new_sc) = reservations.try_reserve_subcell(
                     step.next_cell,
                     step.next_on_bridge,
                     old_sc,
                     entity_id,
                 ) {
+                    Some((step.next_cell, step.next_on_bridge, new_sc))
+                } else if let Some(alt) = find_infantry_detour_step(
+                    grid,
+                    pathfinder,
+                    reservations,
+                    entity_id,
+                    cur_cell,
+                    cur_on_bridge,
+                    dest_cell,
+                    dest_bridge,
+                ) {
+                    reservations
+                        .try_reserve_subcell(alt.cell, alt.on_bridge, old_sc, entity_id)
+                        .map(|new_sc| (alt.cell, alt.on_bridge, new_sc))
+                } else {
+                    None
+                };
+
+                if let Some((target_cell, target_on_bridge, new_sc)) = reserved {
                     let (ox, oy) = new_sc.lepton_offset();
-                    let target_z = if step.next_on_bridge {
+                    let target_z = if target_on_bridge {
                         BRIDGE_HEIGHT
                     } else {
-                        i32::from(grid.elevation_at(step.next_cell)) * LEVEL_HEIGHT
+                        i32::from(grid.elevation_at(target_cell)) * LEVEL_HEIGHT
                     };
-                    let center = step.next_cell.to_lepton_center(target_z);
+                    let center = target_cell.to_lepton_center(target_z);
                     let dx = center.x + ox - cur_x;
                     let dy = center.y + oy - cur_y;
                     let dir = atan2_dir256(dx, dy);
@@ -808,24 +1130,25 @@ pub fn step_unit_locomotor(
                     hot.pos_x[idx] = cur_x + sx;
                     hot.pos_y[idx] = cur_y + sy;
                     hot.pos_z[idx] = target_z;
-                    if arrived {
-                        if let Some(prev) = old_sc {
-                            if cur_cell != step.next_cell || cur_on_bridge != step.next_on_bridge {
-                                reservations.release_subcell(
-                                    cur_cell,
-                                    cur_on_bridge,
-                                    prev,
-                                    entity_id,
-                                );
-                            }
-                        }
+                    let new_cell =
+                        CoordStruct::new(hot.pos_x[idx], hot.pos_y[idx], hot.pos_z[idx]).to_cell();
+                    if new_cell == target_cell || arrived {
                         *sub_cell = new_sc as u8;
                         cold.sub_cell[idx] = new_sc as u8;
-                        hot.set_flag(idx, UNIT_FLAG_ON_BRIDGE, step.next_on_bridge);
+                        hot.set_flag(idx, UNIT_FLAG_ON_BRIDGE, target_on_bridge);
                     }
                 }
             } else {
+                let at_perimeter = pathfinder.is_at_flow_goal(
+                    grid,
+                    cur_cell,
+                    cur_on_bridge,
+                    dest_cell,
+                    dest_bridge,
+                    zone,
+                );
                 cold.has_move_order[idx] = 0;
+                outcome.reached_destination = at_perimeter;
             }
         }
 
@@ -882,11 +1205,22 @@ pub fn step_unit_locomotor(
                 let (sx, sy, arrived) = step_vector_leptons(dx, dy, eff_speed);
                 hot.pos_x[idx] = cur_x + sx;
                 hot.pos_y[idx] = cur_y + sy;
-                if arrived {
+                let new_cell =
+                    CoordStruct::new(hot.pos_x[idx], hot.pos_y[idx], hot.pos_z[idx]).to_cell();
+                if new_cell == step.next_cell || arrived {
                     hot.set_flag(idx, UNIT_FLAG_ON_BRIDGE, step.next_on_bridge);
                 }
             } else {
+                let at_perimeter = pathfinder.is_at_flow_goal(
+                    grid,
+                    cur_cell,
+                    cur_on_bridge,
+                    dest_cell,
+                    dest_bridge,
+                    MovementZone::Hover,
+                );
                 cold.has_move_order[idx] = 0;
+                outcome.reached_destination = at_perimeter;
             }
         }
 
@@ -1037,7 +1371,16 @@ pub fn step_unit_locomotor(
                 hot.pos_y[idx] = cur_y + sy;
                 hot.pos_z[idx] = 0;
             } else {
+                let at_perimeter = pathfinder.is_at_flow_goal(
+                    grid,
+                    cur_cell,
+                    false,
+                    dest_cell,
+                    false,
+                    MovementZone::Water,
+                );
                 cold.has_move_order[idx] = 0;
+                outcome.reached_destination = at_perimeter;
             }
         }
 
@@ -1104,12 +1447,14 @@ pub fn step_unit_locomotor(
         LocomotorState::Mech {
             turn_rate,
             stride_phase,
+            stuck_ticks,
             next_cell,
             next_on_bridge,
             has_step,
         } => {
             if !has_order || eff_speed <= 0 {
                 *has_step = false;
+                *stuck_ticks = 0;
                 return outcome;
             }
             let dest_cell = CoordStruct::new(dest_x, dest_y, 0).to_cell();
@@ -1122,13 +1467,14 @@ pub fn step_unit_locomotor(
                 if arrived {
                     cold.has_move_order[idx] = 0;
                     *has_step = false;
+                    *stuck_ticks = 0;
                     outcome.reached_destination = true;
                 }
                 return outcome;
             }
 
             let zone = LocoId::Mech.movement_zone(crusher, false);
-            if !*has_step || (*next_cell == cur_cell && *next_on_bridge == cur_on_bridge) {
+            if !*has_step {
                 if let Some(step) = pathfinder.steer_unit(
                     grid,
                     cur_cell,
@@ -1147,12 +1493,68 @@ pub fn step_unit_locomotor(
                         *next_cell = step.next_cell;
                         *next_on_bridge = step.next_on_bridge;
                         *has_step = true;
+                        *stuck_ticks = 0;
                     } else {
-                        return outcome;
+                        *stuck_ticks = stuck_ticks.saturating_add(1);
+                        if *stuck_ticks >= 6 && (*stuck_ticks).is_multiple_of(6) {
+                            let (detour_first, detour_reached) = find_vehicle_detour_step(
+                                grid,
+                                pathfinder,
+                                reservations,
+                                entity_id,
+                                cur_cell,
+                                cur_on_bridge,
+                                dest_cell,
+                                dest_bridge,
+                                zone,
+                            );
+                            if let Some(alt) = detour_first {
+                                if reservations.try_reserve_vehicle(
+                                    alt.cell,
+                                    alt.on_bridge,
+                                    entity_id,
+                                ) {
+                                    *next_cell = alt.cell;
+                                    *next_on_bridge = alt.on_bridge;
+                                    *has_step = true;
+                                    *stuck_ticks = 0;
+                                }
+                            }
+                            if !*has_step {
+                                let near_goal = (detour_reached && detour_first.is_none())
+                                    || chebyshev_distance(cur_cell, dest_cell) <= 2
+                                    || pathfinder.is_at_flow_goal(
+                                        grid,
+                                        step.next_cell,
+                                        step.next_on_bridge,
+                                        dest_cell,
+                                        dest_bridge,
+                                        zone,
+                                    );
+                                if near_goal && *stuck_ticks >= 18 {
+                                    cold.has_move_order[idx] = 0;
+                                    *stuck_ticks = 0;
+                                    outcome.reached_destination = true;
+                                }
+                            }
+                        }
+                        if !*has_step {
+                            return outcome;
+                        }
                     }
                 } else {
+                    let at_perimeter = pathfinder.is_at_flow_goal(
+                        grid,
+                        cur_cell,
+                        cur_on_bridge,
+                        dest_cell,
+                        dest_bridge,
+                        zone,
+                    );
                     cold.has_move_order[idx] = 0;
                     *has_step = false;
+                    *stuck_ticks = 0;
+                    outcome.reached_destination = at_perimeter;
                     return outcome;
                 }
             }
@@ -1176,9 +1578,12 @@ pub fn step_unit_locomotor(
             hot.pos_y[idx] = cur_y + sy;
             hot.pos_z[idx] = target_center.z;
             *stride_phase = stride_phase.wrapping_add(16);
-            if arrived {
-                reservations.release_vehicle(cur_cell, cur_on_bridge, entity_id);
+            let new_cell =
+                CoordStruct::new(hot.pos_x[idx], hot.pos_y[idx], hot.pos_z[idx]).to_cell();
+            if new_cell == *next_cell || arrived {
                 hot.set_flag(idx, UNIT_FLAG_ON_BRIDGE, *next_on_bridge);
+            }
+            if arrived {
                 *has_step = false;
             }
         }

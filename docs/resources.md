@@ -7,7 +7,7 @@
 
 ## 四版本本地目录结构
 
-默认资源根目录为仓库根目录下的 `resources/`（已在 `.gitignore` 中永久屏蔽，绝不纳入版本控制），也可通过环境变量 `RA2_RESOURCES` 指向任意独立磁盘目录。各版本保留原始目录结构即可，在区分大小写的文件系统上请按如下目录名组织：
+默认资源根目录为仓库根目录下的 `resources/`（已在 `.gitignore` 中永久屏蔽，绝不纳入版本控制），也可通过环境变量 `RA_RESOURCES` 指向任意独立磁盘目录。各版本保留原始目录结构即可，在区分大小写的文件系统上请按如下目录名组织：
 
 ```text
 resources/
@@ -48,8 +48,24 @@ resources/
 
 ```bash
 # 如本地资源存放在仓库外部目录，可通过环境变量覆盖默认路径
-export RA2_RESOURCES="$HOME/Games/red-alert-resources"
+export RA_RESOURCES="$HOME/Games/red-alert-resources"
 ```
+
+### 打包并在本地运行
+
+`tools/build_assets.py` 只读访问资源目录，产物写入被忽略的 `dist/`；`tools/server.py` 默认监听回环地址 `127.0.0.1:18770`（避开同机兄弟项目 `lf2-web` 占用的 `18765`），端口被占用时可显式传入其他端口与可选的 dist 目录：
+
+```bash
+# 默认读取 resources/（或环境变量 RA_RESOURCES），--boot-only 仅生成启动包与清单，较快
+python3 tools/build_assets.py --dist dist --boot-only
+# 编译 Wasm 并同步网页壳到 dist/
+python3 tools/build_engine.py --release
+# 启动 http://127.0.0.1:18770/?edition=ra2|roc|yr|mo
+python3 tools/server.py
+# 自定义端口：python3 tools/server.py <port> [dist_dir]
+```
+
+未挂载任何本地资源（零资产）时，引擎回退到内置 `96×96` 合成战术地图，仅用于验证操作、渲染与确定性；挂载并打包本地资源后，遭遇战与战役会加载当前版本的真实地图与战役触发器。
 
 ## 内容寻址存储（CAS）打包规范
 
