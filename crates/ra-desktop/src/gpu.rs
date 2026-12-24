@@ -269,11 +269,11 @@ impl WgpuRenderer {
                 module: &sprite_shader,
                 entry_point: Some("vs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[wgpu::VertexBufferLayout {
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: core::mem::size_of::<SpriteInstance>() as wgpu::BufferAddress,
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &instance_attrs,
-                }],
+                })],
             },
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleStrip,
@@ -309,7 +309,8 @@ impl WgpuRenderer {
 
         let atlas_page_size = u32::from(app.visuals.atlas.page_size()).max(16);
         let atlas_layers = (app.visuals.atlas.page_count() as u32).max(1);
-        let (atlas_texture, atlas_view) = create_atlas_texture(device, atlas_page_size, atlas_layers);
+        let (atlas_texture, atlas_view) =
+            create_atlas_texture(device, atlas_page_size, atlas_layers);
 
         let lut_height = app.visuals.lut.texture_height().max(1);
         let (lut_texture, lut_view) = create_lut_texture(device, lut_height);
@@ -755,6 +756,7 @@ pub fn run_gpu_smoke(config: &DesktopConfig) -> Result<GpuSmokeReport, String> {
         power_preference: wgpu::PowerPreference::HighPerformance,
         compatible_surface: None,
         force_fallback_adapter: false,
+        apply_limit_buckets: false,
     }))
     .map_err(|e| {
         format!(

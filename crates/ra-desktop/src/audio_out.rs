@@ -220,22 +220,22 @@ impl NativeAudioOutput {
         let ring_cb = Arc::clone(&ring);
         let ch_usize = usize::from(channels).max(1);
 
-        let err_fn = |_err: cpal::StreamError| {};
+        let err_fn = |_err| {};
         let stream_res = match sample_format {
             cpal::SampleFormat::F32 => device.build_output_stream(
-                &stream_config,
+                stream_config,
                 move |data: &mut [f32], _| ring_cb.pop_into_f32(data, ch_usize),
                 err_fn,
                 None,
             ),
             cpal::SampleFormat::I16 => device.build_output_stream(
-                &stream_config,
+                stream_config,
                 move |data: &mut [i16], _| ring_cb.pop_into_i16(data, ch_usize),
                 err_fn,
                 None,
             ),
             cpal::SampleFormat::U16 => device.build_output_stream(
-                &stream_config,
+                stream_config,
                 move |data: &mut [u16], _| ring_cb.pop_into_u16(data, ch_usize),
                 err_fn,
                 None,

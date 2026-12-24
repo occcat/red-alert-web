@@ -105,6 +105,7 @@ impl DesktopWindowApp {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
+            apply_limit_buckets: false,
         }))
         .map_err(|e| format!("failed to select hardware GPU adapter: {e}"))?;
 
@@ -300,7 +301,7 @@ impl DesktopWindowApp {
             time_sec,
         );
         gpu.queue.submit(core::iter::once(encoder.finish()));
-        frame.present();
+        gpu.queue.present(frame);
         gpu.window.request_redraw();
     }
 }
@@ -363,17 +364,13 @@ impl ApplicationHandler for DesktopWindowApp {
                 if state == ElementState::Pressed && btn == 0 {
                     if let Some(ref gpu) = self.gpu {
                         let radar_dim = u32::from(self.app.visuals.radar.width());
-                        let (rx, ry, rdim) = radar_overlay_rect(gpu.surface_config.width, radar_dim);
+                        let (rx, ry, rdim) =
+                            radar_overlay_rect(gpu.surface_config.width, radar_dim);
                         let ux = x.max(0) as u32;
                         let uy = y.max(0) as u32;
                         if ux >= rx && ux < rx + rdim && uy >= ry && uy < ry + rdim {
-                            self.app.handle_pointer(
-                                4,
-                                0,
-                                (ux - rx) as i32,
-                                (uy - ry) as i32,
-                                mods,
-                            );
+                            self.app
+                                .handle_pointer(4, 0, (ux - rx) as i32, (uy - ry) as i32, mods);
                             return;
                         }
                     }

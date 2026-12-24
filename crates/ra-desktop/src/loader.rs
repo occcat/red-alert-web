@@ -162,8 +162,8 @@ pub fn collect_sorted_files(root: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 fn collect_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let entries =
-        fs::read_dir(dir).map_err(|e| format!("failed to list directory {}: {e}", dir.display()))?;
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("failed to list directory {}: {e}", dir.display()))?;
     let mut children = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| format!("failed to read dir entry: {e}"))?;
@@ -190,9 +190,13 @@ fn collect_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 /// Converts `child` under `base` into a clean relative POSIX path (`/` separators).
 pub fn to_posix_relative(base: &Path, child: &Path) -> Result<String, String> {
-    let rel = child
-        .strip_prefix(base)
-        .map_err(|e| format!("path {} not inside {}: {e}", child.display(), base.display()))?;
+    let rel = child.strip_prefix(base).map_err(|e| {
+        format!(
+            "path {} not inside {}: {e}",
+            child.display(),
+            base.display()
+        )
+    })?;
     let mut parts = Vec::new();
     for comp in rel.components() {
         let s = comp.as_os_str().to_string_lossy();

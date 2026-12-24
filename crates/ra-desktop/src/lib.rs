@@ -22,11 +22,13 @@ pub use audio_out::{
 };
 pub use cli::{json_escape, parse_cli_args, usage_text, DesktopConfig, GpuBackendPref};
 #[cfg(feature = "gui")]
-pub use gpu::{backends_from_pref, radar_overlay_rect, run_gpu_smoke, GpuSmokeReport, WgpuRenderer};
+pub use gpu::{
+    backends_from_pref, radar_overlay_rect, run_gpu_smoke, GpuSmokeReport, WgpuRenderer,
+};
 pub use headless::{run_headless_session, HeadlessRunReport};
+pub use hot_watcher::LuaReloadQueue;
 #[cfg(feature = "gui")]
 pub use hot_watcher::ModHotWatcher;
-pub use hot_watcher::LuaReloadQueue;
 pub use loader::{
     collect_sorted_files, load_local_resources, load_lua_mods_dir, mount_pack_from_path,
     to_posix_relative, LoadedResourcesReport,
@@ -127,10 +129,8 @@ mod tests {
     impl TempDirGuard {
         fn new(tag: &str) -> Self {
             let id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "ra_desktop_test_{tag}_{}_{id}",
-                std::process::id()
-            ));
+            let dir = std::env::temp_dir()
+                .join(format!("ra_desktop_test_{tag}_{}_{id}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             if let Err(e) = fs::create_dir_all(&dir) {
                 panic!("failed to create test temp dir {}: {e}", dir.display());

@@ -53,8 +53,12 @@ impl LuaReloadQueue {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| String::from("mod.lua"))
         });
-        let source = fs::read_to_string(file_path)
-            .map_err(|e| format!("failed to read updated Lua script {}: {e}", file_path.display()))?;
+        let source = fs::read_to_string(file_path).map_err(|e| {
+            format!(
+                "failed to read updated Lua script {}: {e}",
+                file_path.display()
+            )
+        })?;
         self.push_script(logical, source);
         Ok(true)
     }
