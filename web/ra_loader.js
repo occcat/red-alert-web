@@ -96,6 +96,122 @@
     return null;
   }
 
+  function hasRa2PackMagic(bytes) {
+    if (!bytes || bytes.byteLength < 12) return false;
+    return (
+      bytes[0] === 0x52 && // R
+      bytes[1] === 0x41 && // A
+      bytes[2] === 0x32 && // 2
+      bytes[3] === 0x50 && // P
+      bytes[4] === 0x41 && // A
+      bytes[5] === 0x43 && // C
+      bytes[6] === 0x4b && // K
+      bytes[7] === 0x31    // 1
+    );
+  }
+
+  /**
+   * Pure-JS RFC 8878 Zstd RLE + Raw block decoder used only as a fallback when
+   * `ra_vfs_mount_bundle` is not exported by an older Wasm binary.
+   * Returns `null` if a Huffman/FSE compressed block is encountered.
+   */
+  function decompressZstdRleRaw(frame) {
+    if (!frame || frame.byteLength < 8) return null;
+    if (frame[0] !== 0x28 || frame[1] !== 0xb5 || frame[2] !== 0x2f || frame[3] !== 0xfd) {
+      return null;
+    }
+    const fhd = frame[4];
+    const fcsFlag = (fhd >> 6) & 0x03;
+    const singleSeg = (fhd >> 5) & 0x01;
+    let pos = 5;
+    if (!singleSeg) pos += 1;
+    const fcsSizes = [singleSeg ? 1 : 0, 2, 4, 8];
+    pos += fcsSizes[fcsFlag];
+    const chunks = [];
+    let totalLen = 0;
+    while (pos + 3 <= frame.byteLength) {
+      const hdr = frame[pos] | (frame[pos + 1] << 8) | (frame[pos + 2] << 16);
+      pos += 3;
+      const isLast = hdr & 1;
+      const btype = (hdr >> 1) & 0x03;
+      const bsize = hdr >>> 3;
+      if (btype === 0) {
+        if (pos + bsize > frame.byteLength) return null;
+        chunks.push(frame.subarray(pos, pos + bsize));
+        totalLen += bsize;
+        pos += bsize;
+      } else if (btype === 1) {
+        if (pos + 1 > frame.byteLength) return null;
+        const fill = new Uint8Array(bsize);
+        fill.fill(frame[pos]);
+        chunks.push(fill);
+        totalLen += bsize;
+        pos += 1;
+      } else {
+        // Compressed FSE/Huffman block requires native Rust `ruzstd` (`ra_vfs_mount_bundle`).
+        return null;
+      }
+      if (isLast) break;
+    }
+    const out = new Uint8Array(totalLen);
+    let offset = 0;
+    for (const c of chunks) {
+      out.set(c, offset);
+      offset += c.byteLength;
+    }
+    return out;
+  }
+
+  /**
+   * Parses an `RA2PACK1` binary boot bundle into `{ logicalPath, codec, bytes, rawBytes }[]`.
+   */
+  function parseRa2PackBundle(input) {
+    const u8 = input instanceof Uint8Array ? input : new Uint8Array(input);
+    if (!hasRa2PackMagic(u8)) {
+      throw new Error('无效的 RA2PACK1 资源包头');
+    }
+    const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    const count = view.getUint32(8, true);
+    let pos = 12;
+    const entries = [];
+    for (let i = 0; i < count; i += 1) {
+      if (pos + 2 > u8.byteLength) {
+        throw new Error(`RA2PACK1 条目 #${i} 路径长度截断`);
+      }
+      const pathLen = view.getUint16(pos, true);
+      pos += 2;
+      if (pos + pathLen + 5 > u8.byteLength) {
+        throw new Error(`RA2PACK1 条目 #${i} 头部截断`);
+      }
+      const logicalPath = decodeUtf8(u8.subarray(pos, pos + pathLen));
+      pos += pathLen;
+      const codec = u8[pos];
+      const storedLen = view.getUint32(pos + 1, true);
+      pos += 5;
+      if (pos + storedLen > u8.byteLength) {
+        throw new Error(`RA2PACK1 条目 ${logicalPath} 数据截断`);
+      }
+      const payload = u8.subarray(pos, pos + storedLen);
+      pos += storedLen;
+      let rawBytes = null;
+      if (codec === 0) {
+        rawBytes = payload;
+      } else if (codec === 1) {
+        rawBytes = decompressZstdRleRaw(payload);
+      }
+      entries.push({ logicalPath, codec, payload, rawBytes });
+    }
+    return entries;
+  }
+
+  function resolveRelativeUrl(baseUrl, relPath) {
+    if (!relPath) return null;
+    if (/^(https?:)?\//.test(relPath)) return relPath;
+    const cleanRel = String(relPath).replace(/^\.\//, '');
+    if (!baseUrl || baseUrl === '.') return cleanRel;
+    return `${String(baseUrl).replace(/\/$/, '')}/${cleanRel}`;
+  }
+
   /**
    * Persistent IndexedDB CAS store (`ra-cas-v1`) with automatic in-memory fallback.
    */
@@ -529,6 +645,11 @@
       this.audio = null;
       this.cas = new CasStore();
       this.mountedHashByPath = new Map();
+      this.cameoUrlCache = new Map();
+      this._cameoCanvas = null;
+      this._cameoCtx = null;
+      this._cameoImageData = null;
+      this.lastBootPackEntries = 0;
       this.assetBaseUrl = null;
       this.edition = 'ra2';
       this.width = 960;
@@ -569,7 +690,15 @@
       const wasmUrl = options.wasmUrl || 'ra_web.wasm';
       this.width = options.width || 960;
       this.height = options.height || 540;
-      this.assetBaseUrl = options.assetBaseUrl || null;
+      const isHttpBrowser =
+        typeof fetch === 'function' &&
+        Boolean(
+          global.location &&
+            typeof global.location.protocol === 'string' &&
+            /^https?:/.test(global.location.protocol)
+        );
+      this.assetBaseUrl =
+        options.assetBaseUrl !== undefined ? options.assetBaseUrl : isHttpBrowser ? '.' : null;
       this.edition = this._resolveInitialEdition(options.edition);
 
       const response = await fetch(wasmUrl);
@@ -617,9 +746,25 @@
       this.audio = new AudioDriver((frames) => this._pullAudioPcm(frames));
       this._bindKeyboardInput();
 
-      // Render frame 0 immediately so the canvas & radar are live on first paint.
-      this.renderNow(0);
-      this.refreshSnapshots(true);
+      // Auto-mount edition boot bundle before frame 0 so real RA2/RoC/YR/MO assets render immediately.
+      let bootMountInfo = null;
+      if (this.assetBaseUrl || options.manifestUrl || options.bootPackUrl) {
+        try {
+          bootMountInfo = await this.mountEdition(
+            this.edition,
+            options.manifestUrl,
+            options.bootPackUrl
+          );
+        } catch (err) {
+          this._emit('log', `启动资源包挂载回退为内置规则：${err && err.message ? err.message : err}`);
+        }
+      }
+
+      if (!bootMountInfo) {
+        // Render frame 0 immediately so the canvas & radar are live on first paint.
+        this.renderNow(0);
+        this.refreshSnapshots(true);
+      }
       this._startLoop();
 
       return {
@@ -627,6 +772,7 @@
         edition: this.edition,
         renderBackend: this.presenter ? this.presenter.backend : 'headless',
         wasmBytes: bytes.byteLength,
+        bootPackEntries: bootMountInfo ? bootMountInfo.bootPackEntries : 0,
       };
     }
 
@@ -703,10 +849,102 @@
     }
 
     /**
-     * Switches between `ra2 | roc | yr | mo` with incremental CAS manifest diffing.
-     * Shared blobs whose SHA-256 already matches `mountedHashByPath` are skipped with zero fetch.
+     * Mounts an `RA2PACK1` binary boot bundle into Wasm VFS.
+     * Uses native `ra_vfs_mount_bundle` (single-call Rust `ruzstd` decompression) when exported,
+     * falling back cleanly to a pure-JS `RA2PACK1` parser + `ra_vfs_write` on older Wasm binaries.
      */
-    async mountEdition(slug, manifestUrl) {
+    mountBootBundle(packBytes) {
+      if (!this.exports) return 0;
+      const u8 = packBytes instanceof Uint8Array ? packBytes : new Uint8Array(packBytes);
+      if (!hasRa2PackMagic(u8)) {
+        return 0;
+      }
+      this.cameoUrlCache.clear();
+      if (typeof this.exports.ra_vfs_mount_bundle === 'function') {
+        const buf = this._allocCopyBytes(u8);
+        try {
+          const mounted = this.exports.ra_vfs_mount_bundle(buf.ptr, buf.len) >>> 0;
+          this.lastBootPackEntries = mounted;
+          return mounted;
+        } finally {
+          this._free(buf);
+        }
+      }
+
+      // Pure-JS fallback parser for older Wasm binaries without `ra_vfs_mount_bundle`.
+      const parsed = parseRa2PackBundle(u8);
+      let written = 0;
+      for (const entry of parsed) {
+        if (!entry.rawBytes) continue;
+        if (this.vfsWrite(entry.logicalPath, entry.rawBytes)) {
+          written += 1;
+        }
+      }
+      if (written > 0 && typeof this.exports.ra_vfs_reload_assets === 'function') {
+        this.exports.ra_vfs_reload_assets();
+      }
+      this.lastBootPackEntries = written;
+      return written;
+    }
+
+    /**
+     * Extracts a `60×48` RGBA8 Westwood cameo icon from Wasm as a cached `data:image/png` URL.
+     * Returns `null` gracefully if the Wasm binary does not export `ra_cameo_rgba_ptr` or no cameo exists.
+     */
+    getCameoDataUrl(technoOrSwId) {
+      if (!technoOrSwId || !this.exports || typeof this.exports.ra_cameo_rgba_ptr !== 'function') {
+        return null;
+      }
+      const id = String(technoOrSwId);
+      const cacheKey = `${this.edition}:${id}`;
+      if (this.cameoUrlCache.has(cacheKey)) {
+        return this.cameoUrlCache.get(cacheKey);
+      }
+      const idBuf = this._allocCopyBytes(encodeUtf8(id));
+      let ptr = 0;
+      try {
+        ptr = this.exports.ra_cameo_rgba_ptr(idBuf.ptr, idBuf.len);
+      } finally {
+        this._free(idBuf);
+      }
+      if (!ptr) {
+        this.cameoUrlCache.set(cacheKey, null);
+        return null;
+      }
+      const w = typeof this.exports.ra_cameo_width === 'function' ? this.exports.ra_cameo_width() : 60;
+      const h = typeof this.exports.ra_cameo_height === 'function' ? this.exports.ra_cameo_height() : 48;
+      if (!w || !h) {
+        this.cameoUrlCache.set(cacheKey, null);
+        return null;
+      }
+      const doc = global.document;
+      if (!doc || typeof doc.createElement !== 'function') {
+        return null;
+      }
+      if (!this._cameoCanvas || this._cameoCanvas.width !== w || this._cameoCanvas.height !== h) {
+        this._cameoCanvas = doc.createElement('canvas');
+        this._cameoCanvas.width = w;
+        this._cameoCanvas.height = h;
+        this._cameoCtx = this._cameoCanvas.getContext('2d');
+        this._cameoImageData = this._cameoCtx ? this._cameoCtx.createImageData(w, h) : null;
+      }
+      if (!this._cameoCtx || !this._cameoImageData) {
+        return null;
+      }
+      const rgba = new Uint8Array(this.memory.buffer, ptr, w * h * 4);
+      this._cameoImageData.data.set(rgba);
+      this._cameoCtx.putImageData(this._cameoImageData, 0, 0);
+      const dataUrl = this._cameoCanvas.toDataURL('image/png');
+      this.cameoUrlCache.set(cacheKey, dataUrl);
+      return dataUrl;
+    }
+
+    /**
+     * Switches between `ra2 | roc | yr | mo` with single-request `RA2PACK1` boot pack caching
+     * (version-keyed in IndexedDB `ra-cas-v1` by `boot_pack_blake3`) plus incremental CAS manifest
+     * diffing supporting both `ra2.edition.v1` (`manifest.entries`) and legacy `manifest.assets`.
+     */
+    async mountEdition(slug, manifestUrl, bootPackUrl) {
       const normalized = String(slug || 'ra2').toLowerCase();
       if (!Object.prototype.hasOwnProperty.call(EDITION_TO_ID, normalized)) {
         throw new Error(`不支持的版本标识: ${slug}`);
@@ -715,65 +953,146 @@
       let deltaFetched = 0;
       let cacheHits = 0;
       let skippedShared = 0;
+      let bootPackEntries = 0;
+      let mountedViaBootPack = false;
+
+      this.cameoUrlCache.clear();
 
       const resolvedManifestUrl =
-        manifestUrl || (this.assetBaseUrl ? `${this.assetBaseUrl}/manifests/${normalized}.json` : null);
+        manifestUrl ||
+        (this.assetBaseUrl
+          ? resolveRelativeUrl(this.assetBaseUrl, `manifests/${normalized}.json`)
+          : null);
 
-      if (resolvedManifestUrl) {
+      let manifest = null;
+      if (resolvedManifestUrl && typeof fetch === 'function') {
         try {
-          const res = await fetch(resolvedManifestUrl);
-          if (res.ok) {
-            const manifest = await res.json();
-            const entries = Array.isArray(manifest.assets) ? manifest.assets : [];
-            const nextPaths = new Set();
-            const baseDir = resolvedManifestUrl.replace(/\/[^/]*$/, '');
-            const blobRoot = manifest.blobBaseUrl || `${baseDir}/../blobs`;
-
-            for (const entry of entries) {
-              const p = entry.logical_path || entry.path;
-              const sha = entry.sha256;
-              if (!p || !sha) continue;
-              nextPaths.add(p);
-              if (this.mountedHashByPath.get(p) === sha) {
-                skippedShared += 1;
-                continue;
-              }
-              let blobBytes = await this.cas.getBlob(sha);
-              if (blobBytes) {
-                cacheHits += 1;
-              } else {
-                const bRes = await fetch(`${blobRoot}/${sha}`);
-                if (!bRes.ok) continue;
-                blobBytes = new Uint8Array(await bRes.arrayBuffer());
-                const digest = await sha256HexOptional(blobBytes);
-                if (digest && digest !== sha.toLowerCase()) {
-                  throw new Error(`CAS 摘要校验失败: ${p}`);
-                }
-                await this.cas.putBlob(sha, blobBytes);
-                deltaFetched += 1;
-              }
-              if (this.vfsWrite(p, blobBytes)) {
-                this.mountedHashByPath.set(p, sha);
-              }
-            }
-
-            // Unlink paths removed in the target edition.
-            for (const oldPath of Array.from(this.mountedHashByPath.keys())) {
-              if (!nextPaths.has(oldPath)) {
-                this.vfsUnlink(oldPath);
-                this.mountedHashByPath.delete(oldPath);
-              }
-            }
-            this.exports.ra_vfs_reload_assets();
+          const res = await fetch(resolvedManifestUrl, { cache: 'no-cache' });
+          if (res && res.ok) {
+            manifest = await res.json();
           }
         } catch (err) {
-          this._emit('log', `可选资源清单回退为内置规则包：${err.message || err}`);
+          this._emit('log', `可选资源清单回退：${err && err.message ? err.message : err}`);
         }
       }
 
+      // 1. Prefer single-request binary `RA2PACK1` boot bundle with hash-versioned IndexedDB cache.
+      const manifestBaseDir = resolvedManifestUrl ? resolvedManifestUrl.replace(/\/[^/]*$/, '') : '';
+      let resolvedBootPackUrl = bootPackUrl || null;
+      if (!resolvedBootPackUrl && manifest && manifest.boot_pack) {
+        resolvedBootPackUrl = this.assetBaseUrl
+          ? resolveRelativeUrl(this.assetBaseUrl, manifest.boot_pack)
+          : resolveRelativeUrl(`${manifestBaseDir}/..`, manifest.boot_pack);
+      } else if (!resolvedBootPackUrl && this.assetBaseUrl && !manifestUrl) {
+        resolvedBootPackUrl = resolveRelativeUrl(this.assetBaseUrl, `packs/${normalized}_boot.pack`);
+      }
+
+      const bootPackHash =
+        (manifest && (manifest.boot_pack_blake3 || manifest.boot_pack_sha256)) || null;
+      if (resolvedBootPackUrl && typeof fetch === 'function') {
+        try {
+          const cacheKey = bootPackHash ? `bootpack:${normalized}:${bootPackHash}` : null;
+          let packBytes = cacheKey ? await this.cas.getBlob(cacheKey) : null;
+          if (packBytes && hasRa2PackMagic(packBytes)) {
+            cacheHits += 1;
+          } else {
+            const pRes = await fetch(resolvedBootPackUrl, { cache: 'no-cache' });
+            if (pRes && pRes.ok) {
+              packBytes = new Uint8Array(await pRes.arrayBuffer());
+              if (hasRa2PackMagic(packBytes)) {
+                deltaFetched += 1;
+                if (cacheKey) {
+                  await this.cas.putBlob(cacheKey, packBytes);
+                }
+              } else {
+                packBytes = null;
+              }
+            } else {
+              packBytes = null;
+            }
+          }
+          if (packBytes) {
+            bootPackEntries = this.mountBootBundle(packBytes);
+            mountedViaBootPack = bootPackEntries > 0;
+          }
+        } catch (err) {
+          this._emit('log', `快速启动包加载回退：${err && err.message ? err.message : err}`);
+        }
+      }
+
+      // 2. Fallback to entry-by-entry incremental CAS manifest diffing (`ra2.edition.v1` or legacy).
+      if (!mountedViaBootPack && manifest && typeof fetch === 'function') {
+        try {
+          const isEditionV1 =
+            manifest.entries && typeof manifest.entries === 'object' && !Array.isArray(manifest.entries);
+          const entries = isEditionV1
+            ? Object.values(manifest.entries)
+            : Array.isArray(manifest.assets)
+              ? manifest.assets
+              : [];
+          const nextPaths = new Set();
+          const defaultRoot = isEditionV1 ? `${manifestBaseDir}/../cas` : `${manifestBaseDir}/../blobs`;
+          const blobRoot = manifest.blobBaseUrl || defaultRoot;
+
+          for (const entry of entries) {
+            const p = entry.logical_path || entry.path;
+            const blobKey = isEditionV1 ? entry.blake3 || entry.sha256 : entry.sha256;
+            if (!p || !blobKey) continue;
+            nextPaths.add(p);
+            if (this.mountedHashByPath.get(p) === blobKey) {
+              skippedShared += 1;
+              continue;
+            }
+            let blobBytes = await this.cas.getBlob(blobKey);
+            if (blobBytes) {
+              cacheHits += 1;
+            } else {
+              const bRes = await fetch(`${blobRoot}/${blobKey}`);
+              if (!bRes || !bRes.ok) continue;
+              blobBytes = new Uint8Array(await bRes.arrayBuffer());
+              const isRaw = !entry.codec || entry.codec === 'raw';
+              if (isRaw && entry.sha256) {
+                const digest = await sha256HexOptional(blobBytes);
+                if (digest && digest !== entry.sha256.toLowerCase()) {
+                  throw new Error(`CAS 摘要校验失败: ${p}`);
+                }
+              }
+              await this.cas.putBlob(blobKey, blobBytes);
+              deltaFetched += 1;
+            }
+            let writeBytes = blobBytes;
+            if (entry.codec === 'zstd') {
+              const decoded = decompressZstdRleRaw(blobBytes);
+              if (decoded) {
+                writeBytes = decoded;
+              }
+            }
+            if (this.vfsWrite(p, writeBytes)) {
+              this.mountedHashByPath.set(p, blobKey);
+            }
+          }
+
+          // Unlink paths removed in the target edition.
+          for (const oldPath of Array.from(this.mountedHashByPath.keys())) {
+            if (!nextPaths.has(oldPath)) {
+              this.vfsUnlink(oldPath);
+              this.mountedHashByPath.delete(oldPath);
+            }
+          }
+          if (entries.length > 0 && typeof this.exports.ra_vfs_reload_assets === 'function') {
+            this.exports.ra_vfs_reload_assets();
+          }
+        } catch (err) {
+          this._emit('log', `可选资源清单回退为内置规则包：${err && err.message ? err.message : err}`);
+        }
+      }
+
+      // Switch edition AFTER mounting the target edition's pack so `load_edition_data`,
+      // `apply_edition_theme`, `populate_audio_bank`, and `start_skirmish(0, 0)` run on real assets!
       const id = EDITION_TO_ID[normalized];
       const activeId = this.exports.ra_switch_edition(id);
       this.edition = ID_TO_EDITION[activeId] || normalized;
+      this.cameoUrlCache.clear();
 
       // Keep URL query parameter synchronized (?edition=ra2|roc|yr|mo).
       try {
@@ -794,6 +1113,8 @@
         deltaFetched,
         cacheHits,
         skippedShared,
+        bootPackEntries,
+        mountedViaBootPack,
         elapsedMs,
       };
     }
@@ -837,6 +1158,7 @@
       }
       const elapsedMs = Number((performance.now() - t0).toFixed(3));
       const error = ok ? '' : this.getLastError();
+      if (ok) this.cameoUrlCache.clear();
       this.refreshSnapshots(true);
       return {
         ok,
@@ -892,6 +1214,7 @@
       const elapsedMs = Number((performance.now() - t0).toFixed(2));
       const ok = count > 0;
       const error = ok ? '' : this.getLastError();
+      if (ok) this.cameoUrlCache.clear();
       this.refreshSnapshots(true);
       return {
         ok,
@@ -912,6 +1235,7 @@
       }
       const ok = count > 0;
       const error = ok ? '' : this.getLastError();
+      if (ok) this.cameoUrlCache.clear();
       this.refreshSnapshots(true);
       return { ok, mountedAssets: count, error };
     }
@@ -1249,7 +1573,10 @@
     EDITIONS: EDITION_TO_ID,
     KEYBIND_PRESETS,
     boot: (opts) => runtime.boot(opts),
-    mountEdition: (slug, url) => runtime.mountEdition(slug, url),
+    mountEdition: (slug, url, bootPackUrl) => runtime.mountEdition(slug, url, bootPackUrl),
+    mountBootBundle: (bytes) => runtime.mountBootBundle(bytes),
+    parseRa2Pack: parseRa2PackBundle,
+    getCameoDataUrl: (id) => runtime.getCameoDataUrl(id),
     evalLuaMod: (name, src) => runtime.evalLuaMod(name, src),
     mountRemotePack: (url) => runtime.mountRemotePack(url),
     mountInlinePackJson: (jsonStr) => runtime.mountInlinePackJson(jsonStr),

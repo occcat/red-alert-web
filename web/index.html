@@ -428,7 +428,8 @@
     }
     .cameo-grid {
       display: grid;
-      grid-template-columns: 1fr 1fr;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      grid-auto-rows: max-content;
       gap: 5px;
       overflow-y: auto;
       flex: 1;
@@ -436,16 +437,21 @@
       align-content: start;
     }
     .cameo-btn {
+      -webkit-appearance: none;
+      appearance: none;
       display: flex;
       flex-direction: column;
       justify-content: space-between;
+      align-items: stretch;
       text-align: left;
-      padding: 6px;
-      min-height: 56px;
+      padding: 5px 6px;
+      min-height: 88px;
+      overflow: visible;
       border-radius: 6px;
       border: 1px solid var(--border);
       background: linear-gradient(180deg, #1b273d, #11192a);
       cursor: pointer;
+      gap: 4px;
     }
     .cameo-btn:hover { border-color: var(--accent); background: #20314e; }
     .cameo-btn.mod { border-color: #06b6d4; }
@@ -460,10 +466,62 @@
     .cameo-btn.unaffordable {
       opacity: 0.56;
     }
-    .cameo-btn .c-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 4px; }
-    .cameo-btn .c-name { font-size: 11px; font-weight: 700; color: #f1f5f9; }
+    .cameo-thumb {
+      width: 60px;
+      height: 48px;
+      image-rendering: pixelated;
+      border-radius: 4px;
+      border: 1px solid #2f4366;
+      background: #080d16;
+      display: block;
+      flex-shrink: 0;
+    }
+    .cameo-art-wrap {
+      position: relative;
+      width: 60px;
+      height: 48px;
+      margin: 0 auto;
+    }
+    .cameo-overlay {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 4px;
+      background: rgba(8, 12, 20, 0.6);
+      color: #86efac;
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 700;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.12s;
+    }
+    .cameo-btn.building .cameo-overlay,
+    .cameo-btn.ready .cameo-overlay {
+      opacity: 1;
+    }
+    .cameo-btn.ready .cameo-overlay {
+      background: rgba(20, 83, 45, 0.72);
+      color: #dcfce7;
+    }
+    .cameo-btn .c-head { display: flex; justify-content: space-between; align-items: center; gap: 4px; min-width: 0; width: 100%; }
+    .cameo-btn .c-name {
+      display: block;
+      width: 100%;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      text-align: center;
+      font-size: 11px;
+      font-weight: 700;
+      color: #f1f5f9;
+    }
     .cameo-btn .c-badge { font-size: 10px; font-family: var(--mono); color: #86efac; white-space: nowrap; }
-    .cameo-btn .c-meta { display: flex; justify-content: space-between; font-size: 10.5px; color: var(--gold); font-family: var(--mono); }
+    .cameo-btn .c-badge:empty { display: none; }
+    .cameo-btn .c-meta { display: flex; justify-content: space-between; font-size: 10.5px; color: var(--gold); font-family: var(--mono); width: 100%; }
 
     .sw-list {
       display: flex;
@@ -475,14 +533,22 @@
     .sw-btn {
       width: 100%;
       display: flex;
-      flex-direction: column;
-      gap: 3px;
+      flex-direction: row;
+      align-items: center;
+      gap: 7px;
       padding: 5px 7px;
       border-radius: 6px;
       border: 1px solid var(--border-hi);
       background: #171f33;
       cursor: pointer;
       text-align: left;
+    }
+    .sw-btn .sw-body {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
     }
     .sw-btn.ready {
       border-color: #f43f5e;
@@ -529,6 +595,14 @@
       border-radius: 7px;
       border: 1px solid var(--border);
       background: rgba(16, 24, 39, 0.9);
+      display: flex;
+      flex-direction: row;
+      align-items: flex-start;
+      gap: 8px;
+    }
+    .codex-item .ci-body {
+      flex: 1;
+      min-width: 0;
       display: flex;
       flex-direction: column;
       gap: 4px;
@@ -913,6 +987,7 @@ ra.define_unit({
       const $ = (id) => document.getElementById(id);
       let activeQueueIdx = 0;
       let codexFilter = 'all';
+      let showAllCodex = false;
       let latestCodex = null;
       let latestState = null;
       let lastEditionRendered = '';
@@ -936,6 +1011,7 @@ ra.define_unit({
         const info = state.edition_info;
         if (!info || lastEditionRendered === state.edition) return;
         lastEditionRendered = state.edition;
+        showAllCodex = false;
         applyEditionAccent(info);
 
         const facSel = $('factionSelect');
@@ -980,7 +1056,8 @@ ra.define_unit({
 
         const items = (state.build_items || []).filter((it) => it.queue_index === activeQueueIdx);
         const cameoGrid = $('cameoGrid');
-        const cameoSig = `${state.edition}|${activeQueueIdx}|` + items
+        const assetGen = `${state.hot_reload_gen || 0}:${(state.mounted_packs || []).length}:${(window.RaEngine.runtime && window.RaEngine.runtime.lastBootPackEntries) || 0}`;
+        const cameoSig = `${state.edition}|${activeQueueIdx}|${assetGen}|` + items
           .map((it) => `${it.id}:${it.display_name}:${it.cost}:${it.is_mod ? 1 : 0}`)
           .join(',');
 
@@ -1004,12 +1081,36 @@ ra.define_unit({
               btn.dataset.q = String(activeQueueIdx);
               btn.dataset.idx = String(idx);
               btn.dataset.id = it.id;
+              btn.title = `${it.display_name} ($${it.cost} · ${it.id})`;
+
+              const cameoUrl =
+                typeof window.RaEngine.getCameoDataUrl === 'function'
+                  ? window.RaEngine.getCameoDataUrl(it.id)
+                  : null;
+              if (cameoUrl) {
+                const artWrap = document.createElement('span');
+                artWrap.className = 'cameo-art-wrap';
+                const img = document.createElement('img');
+                img.className = 'cameo-thumb';
+                img.src = cameoUrl;
+                img.alt = it.display_name;
+                img.width = 60;
+                img.height = 48;
+                const ov = document.createElement('span');
+                ov.className = 'cameo-overlay';
+                artWrap.appendChild(img);
+                artWrap.appendChild(ov);
+                btn.appendChild(artWrap);
+              }
 
               const head = document.createElement('span');
               head.className = 'c-head';
               const nameEl = document.createElement('span');
               nameEl.className = 'c-name';
-              nameEl.textContent = it.display_name;
+              const rawName = String(it.display_name || it.id);
+              nameEl.textContent = /[\u4e00-\u9fff]/.test(rawName)
+                ? rawName.replace(/\s*\([A-Za-z0-9 _.\-]+\)\s*$/, '').trim() || rawName
+                : rawName;
               const badgeEl = document.createElement('span');
               badgeEl.className = 'c-badge';
               head.appendChild(nameEl);
@@ -1045,22 +1146,24 @@ ra.define_unit({
           btn.classList.toggle('unaffordable', credits < it.cost && !isActive);
           btn.classList.toggle('building', isActive && !isReady);
           btn.classList.toggle('ready', isReady);
+          const nextBadge = isActive
+            ? isReady
+              ? '就绪'
+              : `${curQ.progress_pct}% ×${curQ.count}`
+            : '';
           const badgeEl = btn.querySelector('.c-badge');
-          if (badgeEl) {
-            const nextBadge = isActive
-              ? isReady
-                ? '就绪'
-                : `${curQ.progress_pct}% ×${curQ.count}`
-              : '';
-            if (badgeEl.textContent !== nextBadge) {
-              badgeEl.textContent = nextBadge;
-            }
+          if (badgeEl && badgeEl.textContent !== nextBadge) {
+            badgeEl.textContent = nextBadge;
+          }
+          const overlayEl = btn.querySelector('.cameo-overlay');
+          if (overlayEl && overlayEl.textContent !== nextBadge) {
+            overlayEl.textContent = nextBadge;
           }
         }
 
         const sws = state.superweapons || [];
         const swList = $('swList');
-        const swSig = `${state.edition}|` + sws.map((sw) => `${sw.sw_id}:${sw.display_name}`).join(',');
+        const swSig = `${state.edition}|${assetGen}|` + sws.map((sw) => `${sw.sw_id}:${sw.display_name}`).join(',');
         if (swSig !== lastSwSig) {
           lastSwSig = swSig;
           swList.textContent = '';
@@ -1072,6 +1175,23 @@ ra.define_unit({
             btn.className = 'sw-btn';
             btn.dataset.sw = String(idx);
             btn.dataset.swId = sw.sw_id;
+
+            const swCameoUrl =
+              typeof window.RaEngine.getCameoDataUrl === 'function'
+                ? window.RaEngine.getCameoDataUrl(sw.sw_id)
+                : null;
+            if (swCameoUrl) {
+              const img = document.createElement('img');
+              img.className = 'cameo-thumb';
+              img.src = swCameoUrl;
+              img.alt = sw.display_name;
+              img.width = 60;
+              img.height = 48;
+              btn.appendChild(img);
+            }
+
+            const swBody = document.createElement('div');
+            swBody.className = 'sw-body';
 
             const topRow = document.createElement('div');
             topRow.className = 'row';
@@ -1091,8 +1211,9 @@ ra.define_unit({
             bar.className = 'progress-bar';
             track.appendChild(bar);
 
-            btn.appendChild(topRow);
-            btn.appendChild(track);
+            swBody.appendChild(topRow);
+            swBody.appendChild(track);
+            btn.appendChild(swBody);
             swFrag.appendChild(btn);
           }
           swList.appendChild(swFrag);
@@ -1187,7 +1308,7 @@ ra.define_unit({
           superweapon: '超级武器',
         };
 
-        const cards = [];
+        const matched = [];
         for (const e of entries) {
           const cat = String(e.kind || '').toLowerCase();
           const isMod = Boolean(e.is_mod_injected);
@@ -1201,36 +1322,67 @@ ra.define_unit({
               : '';
           const hay = `${e.id} ${e.display_name} ${e.primary_weapon || ''} ${swTypeStr} ${(e.owners || []).join(' ')} ${(e.prerequisites || []).join(' ')} ${e.armor || ''}`.toLowerCase();
           if (q && !hay.includes(q)) continue;
+          matched.push({ e, cat, isMod, swTypeStr });
+        }
+
+        const renderLimit = showAllCodex ? matched.length : q === '' ? 120 : 200;
+        const visible = matched.slice(0, renderLimit);
+        const cards = [];
+        for (const item of visible) {
+          const { e, cat, isMod, swTypeStr } = item;
+          const cameoUrl =
+            typeof window.RaEngine.getCameoDataUrl === 'function'
+              ? window.RaEngine.getCameoDataUrl(e.id)
+              : null;
+          const thumbHtml = cameoUrl
+            ? `<img class="cameo-thumb" src="${escapeHtml(cameoUrl)}" alt="" width="60" height="48" />`
+            : '';
 
           if (cat === 'superweapon') {
             cards.push(`
               <div class="codex-item ${isMod ? 'mod' : ''}">
-                <div class="ci-head">
-                  <span class="ci-name">⚡ ${escapeHtml(e.display_name || e.id)}</span>
-                  <span class="badge warn">${isMod ? 'LUA SW' : '超级武器'}</span>
+                ${thumbHtml}
+                <div class="ci-body">
+                  <div class="ci-head">
+                    <span class="ci-name">⚡ ${escapeHtml(e.display_name || e.id)}</span>
+                    <span class="badge warn">${isMod ? 'LUA SW' : '超级武器'}</span>
+                  </div>
+                  <div class="ci-id">${escapeHtml(e.id)}${swTypeStr ? ` · 类型 ${escapeHtml(swTypeStr)}` : ''}${e.prerequisites && e.prerequisites.length ? ` · 前置 ${escapeHtml(e.prerequisites.join(','))}` : ''}</div>
                 </div>
-                <div class="ci-id">${escapeHtml(e.id)}${swTypeStr ? ` · 类型 ${escapeHtml(swTypeStr)}` : ''}${e.prerequisites && e.prerequisites.length ? ` · 前置 ${escapeHtml(e.prerequisites.join(','))}` : ''}</div>
               </div>
             `);
           } else {
             cards.push(`
               <div class="codex-item ${isMod ? 'mod' : ''}">
-                <div class="ci-head">
-                  <span class="ci-name">${escapeHtml(e.display_name || e.id)}</span>
-                  <span class="badge ${isMod ? 'ok' : ''}">${isMod ? 'LUA MOD' : (kindLabel[cat] || escapeHtml(cat || 'unit'))}</span>
-                </div>
-                <div class="ci-id">${escapeHtml(e.id)} · 护甲 ${escapeHtml(e.armor || 'none')} · 武器 ${escapeHtml(e.primary_weapon || '无')}</div>
-                <div class="codex-stats">
-                  <span>$${e.cost}</span>
-                  <span>HP ${e.strength}</span>
-                  <span>SPD ${e.speed}</span>
+                ${thumbHtml}
+                <div class="ci-body">
+                  <div class="ci-head">
+                    <span class="ci-name">${escapeHtml(e.display_name || e.id)}</span>
+                    <span class="badge ${isMod ? 'ok' : ''}">${isMod ? 'LUA MOD' : (kindLabel[cat] || escapeHtml(cat || 'unit'))}</span>
+                  </div>
+                  <div class="ci-id">${escapeHtml(e.id)} · 护甲 ${escapeHtml(e.armor || 'none')} · 武器 ${escapeHtml(e.primary_weapon || '无')}</div>
+                  <div class="codex-stats">
+                    <span>$${e.cost}</span>
+                    <span>HP ${e.strength}</span>
+                    <span>SPD ${e.speed}</span>
+                  </div>
                 </div>
               </div>
             `);
           }
         }
 
-        $('codexCountBadge').textContent = `${cards.length} 项`;
+        if (matched.length > visible.length) {
+          const rest = matched.length - visible.length;
+          cards.push(
+            `<button type="button" class="btn sm" id="btnShowAllCodex">展开其余 ${rest} 项（或输入关键字即时检索全部 ${entries.length} 项）</button>`
+          );
+        }
+
+        $('codexCountBadge').textContent =
+          matched.length === entries.length
+            ? `${matched.length} 项`
+            : `${matched.length} / ${entries.length} 项`;
         listEl.innerHTML = cards.join('') || '<div class="hint" style="padding:10px">无匹配科技树条目</div>';
       }
 
@@ -1358,12 +1510,19 @@ ra.define_unit({
         });
         $('btnCloseCutscene').addEventListener('click', () => window.RaEngine.closeCutscene());
 
-        // Codex live search + ⌘K / Ctrl+K
+        // Codex live search + ⌘K / Ctrl+K + expand-all delegation
         $('codexSearch').addEventListener('input', renderCodex);
+        $('codexList').addEventListener('click', (ev) => {
+          const btn = ev.target.closest('#btnShowAllCodex');
+          if (!btn) return;
+          showAllCodex = true;
+          renderCodex();
+        });
         $('codexFilters').addEventListener('click', (ev) => {
           const pill = ev.target.closest('.pill');
           if (!pill) return;
           codexFilter = pill.dataset.cat || 'all';
+          showAllCodex = false;
           document.querySelectorAll('.pill').forEach((p) => p.classList.toggle('active', p === pill));
           renderCodex();
         });
@@ -1417,6 +1576,7 @@ ra.define_unit({
         try {
           const bootInfo = await window.RaEngine.boot({
             wasmUrl: 'ra_web.wasm',
+            assetBaseUrl: '.',
             canvas: $('battleCanvas'),
             radarCanvas: $('radarCanvas'),
             videoEl: $('cutsceneVideo'),
@@ -1424,7 +1584,8 @@ ra.define_unit({
             width: 960,
             height: 540,
           });
-          $('switchTiming').textContent = `?edition=${bootInfo.edition} · ${(bootInfo.wasmBytes / 1024).toFixed(0)} KiB`;
+          const packNote = bootInfo.bootPackEntries ? ` · ${bootInfo.bootPackEntries} 资源` : '';
+          $('switchTiming').textContent = `?edition=${bootInfo.edition} · ${(bootInfo.wasmBytes / 1024).toFixed(0)} KiB${packNote}`;
         } catch (err) {
           $('missionTitle').textContent = 'Wasm 引擎启动失败';
           $('missionSub').textContent = String(err && err.message ? err.message : err);
