@@ -32,9 +32,18 @@ impl ProjectileKind {
             return Self::Hitscan;
         }
         let low = name.to_ascii_lowercase();
-        if low.contains("aa") || low.contains("heat") || low.contains("missile") || low.contains("torp") {
+        if low.contains("aa")
+            || low.contains("heat")
+            || low.contains("missile")
+            || low.contains("torp")
+        {
             Self::Missile
-        } else if low.contains("lob") || low.contains("art") || low.contains("arc") || low.contains("mortar") || low.contains("cannon") {
+        } else if low.contains("lob")
+            || low.contains("art")
+            || low.contains("arc")
+            || low.contains("mortar")
+            || low.contains("cannon")
+        {
             Self::Ballistic
         } else {
             Self::Hitscan
@@ -223,7 +232,11 @@ impl ProjectileSoA {
                 if arrived || self.ttl[i] <= 1 {
                     self.alive[i] = 0;
                     impacts.push(ImpactEvent {
-                        coord: CoordStruct::new(self.target_x[i], self.target_y[i], self.target_z[i]),
+                        coord: CoordStruct::new(
+                            self.target_x[i],
+                            self.target_y[i],
+                            self.target_z[i],
+                        ),
                         target_id: GenerationalId::from_u64(self.target_id[i]),
                         source_id: GenerationalId::from_u64(self.source_id[i]),
                         owner_house: self.owner_house[i],
@@ -244,7 +257,11 @@ impl ProjectileSoA {
                 if self.ttl[i] <= 1 {
                     self.alive[i] = 0;
                     impacts.push(ImpactEvent {
-                        coord: CoordStruct::new(self.target_x[i], self.target_y[i], self.target_z[i]),
+                        coord: CoordStruct::new(
+                            self.target_x[i],
+                            self.target_y[i],
+                            self.target_z[i],
+                        ),
                         target_id: GenerationalId::from_u64(self.target_id[i]),
                         source_id: GenerationalId::from_u64(self.source_id[i]),
                         owner_house: self.owner_house[i],

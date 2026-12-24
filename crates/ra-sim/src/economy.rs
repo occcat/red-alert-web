@@ -203,7 +203,10 @@ impl ProductionQueue {
             return ProductionTickEvent::None;
         }
 
-        let remaining_ticks = front.total_ticks.saturating_sub(front.progress_ticks).max(1);
+        let remaining_ticks = front
+            .total_ticks
+            .saturating_sub(front.progress_ticks)
+            .max(1);
         let remaining_cost = front.total_cost.saturating_sub(front.paid_cost);
         let step_cost = if remaining_cost > 0 {
             ((remaining_cost as u32).div_ceil(remaining_ticks)) as i32
@@ -702,10 +705,7 @@ impl HouseEconomy {
                         .owned_counts
                         .keys()
                         .any(|k| k.contains("pile") || k.contains("hand") || k.contains("barr")),
-                    "factory" => self
-                        .owned_counts
-                        .keys()
-                        .any(|k| k.contains("weap")),
+                    "factory" => self.owned_counts.keys().any(|k| k.contains("weap")),
                     "radar" => self.has_radar_building,
                     _ => false,
                 }
@@ -819,15 +819,19 @@ impl AiSkirmishDirector {
             }
         }
         // 2. Need refinery if none owned.
-        let has_refinery = rules.building_ids.iter().filter_map(|id| rules.techno(id)).any(|t| {
-            t.refinery
-                && house
-                    .owned_counts
-                    .get(&t.id.to_ascii_lowercase())
-                    .copied()
-                    .unwrap_or(0)
-                    > 0
-        });
+        let has_refinery = rules
+            .building_ids
+            .iter()
+            .filter_map(|id| rules.techno(id))
+            .any(|t| {
+                t.refinery
+                    && house
+                        .owned_counts
+                        .get(&t.id.to_ascii_lowercase())
+                        .copied()
+                        .unwrap_or(0)
+                        > 0
+            });
         if !has_refinery {
             if let Some(refb) = rules
                 .building_ids
@@ -839,17 +843,21 @@ impl AiSkirmishDirector {
             }
         }
         // 3. Need barracks or war factory.
-        let has_inf_fac = rules.building_ids.iter().filter_map(|id| rules.techno(id)).any(|t| {
-            t.factory
-                .as_deref()
-                .is_some_and(|f| f.eq_ignore_ascii_case("InfantryType"))
-                && house
-                    .owned_counts
-                    .get(&t.id.to_ascii_lowercase())
-                    .copied()
-                    .unwrap_or(0)
-                    > 0
-        });
+        let has_inf_fac = rules
+            .building_ids
+            .iter()
+            .filter_map(|id| rules.techno(id))
+            .any(|t| {
+                t.factory
+                    .as_deref()
+                    .is_some_and(|f| f.eq_ignore_ascii_case("InfantryType"))
+                    && house
+                        .owned_counts
+                        .get(&t.id.to_ascii_lowercase())
+                        .copied()
+                        .unwrap_or(0)
+                        > 0
+            });
         if !has_inf_fac {
             if let Some(bar) = rules
                 .building_ids
@@ -865,17 +873,21 @@ impl AiSkirmishDirector {
                 return Some(bar);
             }
         }
-        let has_veh_fac = rules.building_ids.iter().filter_map(|id| rules.techno(id)).any(|t| {
-            t.factory
-                .as_deref()
-                .is_some_and(|f| f.eq_ignore_ascii_case("UnitType"))
-                && house
-                    .owned_counts
-                    .get(&t.id.to_ascii_lowercase())
-                    .copied()
-                    .unwrap_or(0)
-                    > 0
-        });
+        let has_veh_fac = rules
+            .building_ids
+            .iter()
+            .filter_map(|id| rules.techno(id))
+            .any(|t| {
+                t.factory
+                    .as_deref()
+                    .is_some_and(|f| f.eq_ignore_ascii_case("UnitType"))
+                    && house
+                        .owned_counts
+                        .get(&t.id.to_ascii_lowercase())
+                        .copied()
+                        .unwrap_or(0)
+                        > 0
+            });
         if !has_veh_fac {
             if let Some(wf) = rules
                 .building_ids
@@ -907,16 +919,9 @@ impl AiSkirmishDirector {
             [&rules.infantry_ids, &rules.vehicle_ids]
         };
         for list in lists {
-            if let Some(unit) = list
-                .iter()
-                .filter_map(|id| rules.techno(id))
-                .find(|t| {
-                    t.primary.is_some()
-                        && !t.harvester
-                        && t.deploy_to.is_none()
-                        && house.can_produce(t)
-                })
-            {
+            if let Some(unit) = list.iter().filter_map(|id| rules.techno(id)).find(|t| {
+                t.primary.is_some() && !t.harvester && t.deploy_to.is_none() && house.can_produce(t)
+            }) {
                 return Some(unit);
             }
         }

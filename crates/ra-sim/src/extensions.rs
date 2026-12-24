@@ -117,7 +117,10 @@ impl CaptureManager {
     pub fn step_overload(&mut self) -> Vec<(GenerationalId, i32)> {
         let mut dmg_events = Vec::new();
         for entry in self.controllers.values_mut() {
-            let excess = entry.captured.len().saturating_sub(usize::from(entry.safe_limit));
+            let excess = entry
+                .captured
+                .len()
+                .saturating_sub(usize::from(entry.safe_limit));
             if excess > 0 {
                 entry.overload_ticks = entry.overload_ticks.saturating_add(1);
                 if entry.overload_ticks.is_multiple_of(15) {
@@ -515,7 +518,11 @@ impl ShieldComponent {
             powered: rules.powered,
             absorb_over_damage: rules.absorb_over_damage,
             broken: init <= 0,
-            respawn_amount: if rules.respawn > 0 { rules.respawn } else { max },
+            respawn_amount: if rules.respawn > 0 {
+                rules.respawn
+            } else {
+                max
+            },
             respawn_rate: (rules.respawn_rate.max(15)) as u16,
             respawn_timer: 0,
             self_heal_amount: rules.self_healing.max(0),
@@ -727,10 +734,9 @@ impl AttachEffectList {
         for e in &self.effects {
             m.speed_permille = ((m.speed_permille as i64 * e.speed_mult_permille as i64) / 1000)
                 .clamp(100, 5000) as i32;
-            m.firepower_permille = ((m.firepower_permille as i64
-                * e.firepower_mult_permille as i64)
-                / 1000)
-                .clamp(100, 5000) as i32;
+            m.firepower_permille =
+                ((m.firepower_permille as i64 * e.firepower_mult_permille as i64) / 1000)
+                    .clamp(100, 5000) as i32;
             m.armor_permille = ((m.armor_permille as i64 * e.armor_mult_permille as i64) / 1000)
                 .clamp(100, 5000) as i32;
             m.rof_permille = ((m.rof_permille as i64 * e.rof_mult_permille as i64) / 1000)
@@ -919,9 +925,10 @@ impl EditionExtensions {
     }
 
     pub fn effective_modifiers(&self, id: GenerationalId) -> EffectiveModifiers {
-        self.attach_effects
-            .get(&id.to_u64())
-            .map_or_else(EffectiveModifiers::default, AttachEffectList::effective_modifiers)
+        self.attach_effects.get(&id.to_u64()).map_or_else(
+            EffectiveModifiers::default,
+            AttachEffectList::effective_modifiers,
+        )
     }
 
     pub fn hash_into(&self, hasher: &mut Blake3Hasher) {

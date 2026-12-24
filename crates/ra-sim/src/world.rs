@@ -7,9 +7,8 @@ use std::sync::Arc;
 
 use ra_core::{
     atan2_dir256, Blake3Hasher, CellCoord, CoordStruct, Dir256, EditionId, EntityBlackboard,
-    GenerationalId, MissionBlackboard, ModCrateDef, ModSuperWeaponDef, ModUnitDef,
-    ModWarheadDef, ModWeaponDef, SimAction, SimRng, SimWorldBridge, VisualRng, LEPTONS_PER_CELL,
-    LEVEL_HEIGHT,
+    GenerationalId, MissionBlackboard, ModCrateDef, ModSuperWeaponDef, ModUnitDef, ModWarheadDef,
+    ModWeaponDef, SimAction, SimRng, SimWorldBridge, VisualRng, LEPTONS_PER_CELL, LEVEL_HEIGHT,
 };
 use ra_ini::{
     IniDocument, LocomotorKind as IniLocomotorKind, MissionIr, RulesRegistry, SuperWeaponType,
@@ -34,8 +33,8 @@ use crate::ecs::{
     UNIT_FLAG_AIRBORNE, UNIT_FLAG_ALIVE, UNIT_FLAG_BUILDING, UNIT_FLAG_CHRONO_FROZEN,
     UNIT_FLAG_CLOAKED, UNIT_FLAG_CRUSHER, UNIT_FLAG_DEPLOYED, UNIT_FLAG_EMP_DISABLED,
     UNIT_FLAG_FORCE_SHIELD, UNIT_FLAG_GARRISONED, UNIT_FLAG_HARVESTER, UNIT_FLAG_IMMUNE_PSIONICS,
-    UNIT_FLAG_IRON_CURTAIN, UNIT_FLAG_MIND_CONTROLLED, UNIT_FLAG_OPEN_TOPPED,
-    UNIT_FLAG_REPAIRING, UNIT_FLAG_SENSORS, UNIT_FLAG_SUBMERGED,
+    UNIT_FLAG_IRON_CURTAIN, UNIT_FLAG_MIND_CONTROLLED, UNIT_FLAG_OPEN_TOPPED, UNIT_FLAG_REPAIRING,
+    UNIT_FLAG_SENSORS, UNIT_FLAG_SUBMERGED,
 };
 use crate::extensions::{
     ActiveSuperWeaponEffect, AttachEffectInstance, EditionExtensions, EmpState, GarrisonKind,
@@ -258,12 +257,7 @@ impl SimWorld {
     }
 
     /// Adds a house (`0..8`) with starting credits and optional skirmish AI director.
-    pub fn add_house(
-        &mut self,
-        country_id: &str,
-        starting_credits: i32,
-        is_ai: bool,
-    ) -> u8 {
+    pub fn add_house(&mut self, country_id: &str, starting_credits: i32, is_ai: bool) -> u8 {
         let house_id = (self.houses.len().min(MAX_HOUSES - 1)) as u8;
         let side_id = self
             .rules
@@ -506,8 +500,10 @@ impl SimWorld {
         if immune_psionics {
             flags |= UNIT_FLAG_IMMUNE_PSIONICS;
         }
-        if matches!(effective_loco, LocoId::Fly | LocoId::Jumpjet | LocoId::Rocket | LocoId::DropPod)
-            && coord.z > 0
+        if matches!(
+            effective_loco,
+            LocoId::Fly | LocoId::Jumpjet | LocoId::Rocket | LocoId::DropPod
+        ) && coord.z > 0
         {
             flags |= UNIT_FLAG_AIRBORNE;
         }
@@ -550,7 +546,11 @@ impl SimWorld {
             self.cold.tag_id[i] = 0;
             self.cold.mission_state[i] = MissionState::Guard as u8;
             self.cold.original_house[i] = house_id;
-            self.cold.sub_cell[i] = if category == TechnoCategory::Infantry { 0 } else { 255 };
+            self.cold.sub_cell[i] = if category == TechnoCategory::Infantry {
+                0
+            } else {
+                255
+            };
             self.cold.move_dest_x[i] = coord.x;
             self.cold.move_dest_y[i] = coord.y;
             self.cold.move_dest_on_bridge[i] = 0;
@@ -591,7 +591,11 @@ impl SimWorld {
             self.cold.original_house.push(house_id);
             self.cold
                 .sub_cell
-                .push(if category == TechnoCategory::Infantry { 0 } else { 255 });
+                .push(if category == TechnoCategory::Infantry {
+                    0
+                } else {
+                    255
+                });
             self.cold.move_dest_x.push(coord.x);
             self.cold.move_dest_y.push(coord.y);
             self.cold.move_dest_on_bridge.push(0);
@@ -663,7 +667,9 @@ impl SimWorld {
         if resource_gatherer && resource_destination {
             self.extensions.slaves.register_miner(id, "SLAV", 5);
         } else if is_harvester && category == TechnoCategory::Vehicle {
-            let ref_id = self.find_nearest_refinery(house_id, coord).unwrap_or(GenerationalId::INVALID);
+            let ref_id = self
+                .find_nearest_refinery(house_id, coord)
+                .unwrap_or(GenerationalId::INVALID);
             self.harvesters
                 .insert(idx as u32, HarvesterState::new(is_teleporter, ref_id));
         }
@@ -739,7 +745,8 @@ impl SimWorld {
         self.cold.has_move_order[idx] = 0;
         self.harvesters.remove(&(idx as u32));
         self.free_slots.push(idx as u32);
-        self.reservations.release_all_for_entity(coord.to_cell(), id);
+        self.reservations
+            .release_all_for_entity(coord.to_cell(), id);
         if was_building {
             let origin = CellCoord::new(
                 coord.to_cell().x - i16::from(fw / 2),
@@ -915,7 +922,10 @@ impl SimWorld {
         let idx = self.units.resolve_index(unit)?;
         let house_id = self.units.house_id[idx];
         let coord = self.units.coord_at(idx);
-        let type_name = self.type_names.get(self.cold.type_id[idx] as usize)?.clone();
+        let type_name = self
+            .type_names
+            .get(self.cold.type_id[idx] as usize)?
+            .clone();
         let deploy_target = self
             .rules
             .techno(&type_name)
@@ -1295,7 +1305,8 @@ impl SimWorld {
                 for occ in evicted {
                     if let Some(oidx) = self.units.resolve_index(occ) {
                         self.units.set_flag(oidx, UNIT_FLAG_GARRISONED, false);
-                        self.units.set_coord(oidx, hcoord.offset(LEPTONS_PER_CELL, 0, 0));
+                        self.units
+                            .set_coord(oidx, hcoord.offset(LEPTONS_PER_CELL, 0, 0));
                     }
                 }
             }
@@ -1378,10 +1389,11 @@ impl SimWorld {
                         .as_deref()
                         .is_some_and(|f| f.eq_ignore_ascii_case(wanted))
                 }) {
-                    return self
-                        .units
-                        .coord_at(i)
-                        .offset(2 * LEPTONS_PER_CELL, 2 * LEPTONS_PER_CELL, 0);
+                    return self.units.coord_at(i).offset(
+                        2 * LEPTONS_PER_CELL,
+                        2 * LEPTONS_PER_CELL,
+                        0,
+                    );
                 }
             }
         }
@@ -1423,7 +1435,10 @@ impl SimWorld {
         for (house_id, q_kind, tech_id) in completed_units {
             let spawn_coord = self.find_factory_exit(house_id, q_kind);
             let unit_id = self.spawn_unit(&tech_id, house_id, spawn_coord);
-            if let Some(rally) = self.houses.get(usize::from(house_id)).and_then(|h| h.rally_point)
+            if let Some(rally) = self
+                .houses
+                .get(usize::from(house_id))
+                .and_then(|h| h.rally_point)
             {
                 if let Some(idx) = self.units.resolve_index(unit_id) {
                     let rc = rally.to_lepton_center(0);
@@ -1773,7 +1788,8 @@ impl SimWorld {
                 VeterancyRank::Veteran => 1150,
                 VeterancyRank::Elite => 1250,
             };
-            let speed_mult = ((i64::from(mods.speed_permille) * i64::from(vet_speed)) / 1000) as i32;
+            let speed_mult =
+                ((i64::from(mods.speed_permille) * i64::from(vet_speed)) / 1000) as i32;
             let outcome = step_unit_locomotor(
                 i,
                 speed_mult,
@@ -1967,12 +1983,15 @@ impl SimWorld {
             match eff.sw_type {
                 SuperWeaponType::LightningStorm => {
                     if eff.ticks_remaining.is_multiple_of(10) {
-                        let ox = self.rng.next_ranged(-eff.radius_leptons, eff.radius_leptons);
-                        let oy = self.rng.next_ranged(-eff.radius_leptons, eff.radius_leptons);
+                        let ox = self
+                            .rng
+                            .next_ranged(-eff.radius_leptons, eff.radius_leptons);
+                        let oy = self
+                            .rng
+                            .next_ranged(-eff.radius_leptons, eff.radius_leptons);
                         let strike = eff.target.offset(ox, oy, 0);
-                        let wh_idx = self.intern_warhead(
-                            eff.warhead_id.as_deref().unwrap_or("default"),
-                        );
+                        let wh_idx =
+                            self.intern_warhead(eff.warhead_id.as_deref().unwrap_or("default"));
                         self.resolve_impact(ImpactEvent {
                             coord: strike,
                             target_id: GenerationalId::INVALID,
@@ -1986,9 +2005,8 @@ impl SimWorld {
                 }
                 SuperWeaponType::Nuke => {
                     if eff.ticks_remaining == 0 {
-                        let wh_idx = self.intern_warhead(
-                            eff.warhead_id.as_deref().unwrap_or("default"),
-                        );
+                        let wh_idx =
+                            self.intern_warhead(eff.warhead_id.as_deref().unwrap_or("default"));
                         self.resolve_impact(ImpactEvent {
                             coord: eff.target,
                             target_id: GenerationalId::INVALID,
@@ -2001,11 +2019,7 @@ impl SimWorld {
                     }
                 }
                 SuperWeaponType::PsychicDominator if eff.ticks_remaining == 0 => {
-                    self.detonate_psychic_dominator(
-                        eff.house_id,
-                        eff.target,
-                        eff.radius_leptons,
-                    );
+                    self.detonate_psychic_dominator(eff.house_id, eff.target, eff.radius_leptons);
                 }
                 _ => {}
             }
@@ -2382,7 +2396,10 @@ impl SimWorld {
             self.units.hp[vidx] = (self.units.hp[vidx] - raw_damage).min(self.cold.max_hp[vidx]);
             return;
         }
-        if self.units.has_flag(vidx, UNIT_FLAG_IRON_CURTAIN | UNIT_FLAG_FORCE_SHIELD) {
+        if self
+            .units
+            .has_flag(vidx, UNIT_FLAG_IRON_CURTAIN | UNIT_FLAG_FORCE_SHIELD)
+        {
             return;
         }
 
@@ -2456,10 +2473,8 @@ impl SimWorld {
         self.units.house_id[vidx] = ctrl_house;
         self.units.set_flag(vidx, UNIT_FLAG_MIND_CONTROLLED, true);
         self.cold.mission_state[vidx] = MissionState::Captured as u8;
-        self.events.push(SimEvent::MindControlCaptured {
-            controller,
-            victim,
-        });
+        self.events
+            .push(SimEvent::MindControlCaptured { controller, victim });
         true
     }
 
@@ -2516,7 +2531,11 @@ impl SimWorld {
             .waypoints
             .get(&waypoint)
             .copied()
-            .or_else(|| team_def.waypoint.and_then(|w| ir.waypoints.get(&w).copied()))
+            .or_else(|| {
+                team_def
+                    .waypoint
+                    .and_then(|w| ir.waypoints.get(&w).copied())
+            })
             .unwrap_or_else(|| CellCoord::new(4, 4));
         let house_id = self.resolve_house_by_name(&team_def.house);
         let mut members = Vec::new();
@@ -2580,22 +2599,24 @@ impl SimWorld {
             slot.consume_fire();
             t
         } else {
-            self.rules
-                .superweapon(sw_id)
-                .map_or_else(|| SuperWeaponType::from_ini_str(sw_id), |s| s.sw_type.clone())
+            self.rules.superweapon(sw_id).map_or_else(
+                || SuperWeaponType::from_ini_str(sw_id),
+                |s| s.sw_type.clone(),
+            )
         };
 
         let sw_rules = self.rules.superweapon(sw_id).cloned();
-        let sw_damage = sw_rules.as_ref().map_or(500, |s| if s.sw_damage > 0 { s.sw_damage } else { 500 });
-        let sw_radius = sw_rules
-            .as_ref()
-            .map_or(4 * LEPTONS_PER_CELL, |s| {
-                if s.range_leptons > 0 {
-                    s.range_leptons
-                } else {
-                    4 * LEPTONS_PER_CELL
-                }
-            });
+        let sw_damage =
+            sw_rules
+                .as_ref()
+                .map_or(500, |s| if s.sw_damage > 0 { s.sw_damage } else { 500 });
+        let sw_radius = sw_rules.as_ref().map_or(4 * LEPTONS_PER_CELL, |s| {
+            if s.range_leptons > 0 {
+                s.range_leptons
+            } else {
+                4 * LEPTONS_PER_CELL
+            }
+        });
         let sw_wh = sw_rules.as_ref().and_then(|s| s.sw_warhead.clone());
 
         match &sw_type {
@@ -2798,9 +2819,13 @@ impl SimWorld {
                 }
             }
             SuperWeaponType::Battery => {
-                let bonus_money = sw_rules
-                    .as_ref()
-                    .map_or(1000, |s| if s.money_amount > 0 { s.money_amount } else { 1000 });
+                let bonus_money = sw_rules.as_ref().map_or(1000, |s| {
+                    if s.money_amount > 0 {
+                        s.money_amount
+                    } else {
+                        1000
+                    }
+                });
                 if let Some(h) = self.houses.get_mut(usize::from(house_id)) {
                     h.add_credits(bonus_money);
                     h.bonus_power_output = h.bonus_power_output.saturating_add(200);

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use ra_core::{
     atan2_dir256, isqrt_u64, turn_towards_dir256, Blake3Hasher, CellCoord, CoordStruct, Dir256,
-    GenerationalId, I32F32, BRIDGE_HEIGHT, LEPTONS_PER_CELL, LEVEL_HEIGHT,
+    GenerationalId, BRIDGE_HEIGHT, I32F32, LEPTONS_PER_CELL, LEVEL_HEIGHT,
 };
 use ra_ini::LocomotorKind as IniLocomotorKind;
 use ra_path::{MovementZone, PassabilityGrid, PathfindingEngine, SubCell, SUBCELL_ALL_MASK};
@@ -629,13 +629,16 @@ pub fn step_unit_locomotor(
     }
 
     // EMP disables all non-DropPod locomotion; Chrono Freeze pauses movement until timer expires.
-    if hot.has_flag(idx, UNIT_FLAG_EMP_DISABLED) && !matches!(stack.active, LocomotorState::DropPod { .. }) {
+    if hot.has_flag(idx, UNIT_FLAG_EMP_DISABLED)
+        && !matches!(stack.active, LocomotorState::DropPod { .. })
+    {
         return outcome;
     }
 
     let entity_id = hot.id_at(idx);
     let base_speed = i32::from(hot.speed_leptons[idx]);
-    let eff_speed = ((base_speed * speed_mult_permille.max(0)) / 1000).max(if base_speed > 0 { 1 } else { 0 });
+    let eff_speed =
+        ((base_speed * speed_mult_permille.max(0)) / 1000).max(if base_speed > 0 { 1 } else { 0 });
     let has_order = cold.has_move_order[idx] != 0;
     let dest_x = cold.move_dest_x[idx];
     let dest_y = cold.move_dest_y[idx];
@@ -664,7 +667,8 @@ pub fn step_unit_locomotor(
             }
             let dest_cell = CoordStruct::new(dest_x, dest_y, 0).to_cell();
             if cur_cell == dest_cell && cur_on_bridge == dest_bridge {
-                let (sx, sy, arrived) = step_vector_leptons(dest_x - cur_x, dest_y - cur_y, eff_speed);
+                let (sx, sy, arrived) =
+                    step_vector_leptons(dest_x - cur_x, dest_y - cur_y, eff_speed);
                 hot.pos_x[idx] = cur_x + sx;
                 hot.pos_y[idx] = cur_y + sy;
                 if arrived {
@@ -687,7 +691,11 @@ pub fn step_unit_locomotor(
                     group_size,
                     false,
                 ) {
-                    if reservations.try_reserve_vehicle(step.next_cell, step.next_on_bridge, entity_id) {
+                    if reservations.try_reserve_vehicle(
+                        step.next_cell,
+                        step.next_on_bridge,
+                        entity_id,
+                    ) {
                         *next_cell = step.next_cell;
                         *next_on_bridge = step.next_on_bridge;
                         *has_step = true;
@@ -744,7 +752,11 @@ pub fn step_unit_locomotor(
             if !has_order || eff_speed <= 0 {
                 return outcome;
             }
-            let walk_speed = if *prone { (eff_speed / 2).max(1) } else { eff_speed };
+            let walk_speed = if *prone {
+                (eff_speed / 2).max(1)
+            } else {
+                eff_speed
+            };
             let dest_cell = CoordStruct::new(dest_x, dest_y, 0).to_cell();
             let zone = MovementZone::Infantry;
 
@@ -774,9 +786,12 @@ pub fn step_unit_locomotor(
                 false,
             ) {
                 let old_sc = SubCell::from_index(*sub_cell);
-                if let Some(new_sc) =
-                    reservations.try_reserve_subcell(step.next_cell, step.next_on_bridge, old_sc, entity_id)
-                {
+                if let Some(new_sc) = reservations.try_reserve_subcell(
+                    step.next_cell,
+                    step.next_on_bridge,
+                    old_sc,
+                    entity_id,
+                ) {
                     let (ox, oy) = new_sc.lepton_offset();
                     let target_z = if step.next_on_bridge {
                         BRIDGE_HEIGHT
@@ -796,7 +811,12 @@ pub fn step_unit_locomotor(
                     if arrived {
                         if let Some(prev) = old_sc {
                             if cur_cell != step.next_cell || cur_on_bridge != step.next_on_bridge {
-                                reservations.release_subcell(cur_cell, cur_on_bridge, prev, entity_id);
+                                reservations.release_subcell(
+                                    cur_cell,
+                                    cur_on_bridge,
+                                    prev,
+                                    entity_id,
+                                );
                             }
                         }
                         *sub_cell = new_sc as u8;
@@ -828,7 +848,8 @@ pub fn step_unit_locomotor(
             }
             let dest_cell = CoordStruct::new(dest_x, dest_y, 0).to_cell();
             if cur_cell == dest_cell {
-                let (sx, sy, arrived) = step_vector_leptons(dest_x - cur_x, dest_y - cur_y, eff_speed);
+                let (sx, sy, arrived) =
+                    step_vector_leptons(dest_x - cur_x, dest_y - cur_y, eff_speed);
                 hot.pos_x[idx] = cur_x + sx;
                 hot.pos_y[idx] = cur_y + sy;
                 if arrived {
@@ -943,7 +964,8 @@ pub fn step_unit_locomotor(
                     let dx = dest_x - cur_x;
                     let dy = dest_y - cur_y;
                     let dir = atan2_dir256(dx, dy);
-                    hot.body_facing[idx] = turn_towards_dir256(Dir256::new(hot.body_facing[idx]), dir, 16).raw();
+                    hot.body_facing[idx] =
+                        turn_towards_dir256(Dir256::new(hot.body_facing[idx]), dir, 16).raw();
                     hot.turret_facing[idx] = hot.body_facing[idx];
                     let (sx, sy, arrived) = step_vector_leptons(dx, dy, eff_speed.max(1));
                     hot.pos_x[idx] = cur_x + sx;
@@ -980,7 +1002,8 @@ pub fn step_unit_locomotor(
             }
             let dest_cell = CoordStruct::new(dest_x, dest_y, 0).to_cell();
             if cur_cell == dest_cell {
-                let (sx, sy, arrived) = step_vector_leptons(dest_x - cur_x, dest_y - cur_y, eff_speed);
+                let (sx, sy, arrived) =
+                    step_vector_leptons(dest_x - cur_x, dest_y - cur_y, eff_speed);
                 hot.pos_x[idx] = cur_x + sx;
                 hot.pos_y[idx] = cur_y + sy;
                 if arrived {
@@ -1091,7 +1114,8 @@ pub fn step_unit_locomotor(
             }
             let dest_cell = CoordStruct::new(dest_x, dest_y, 0).to_cell();
             if cur_cell == dest_cell && cur_on_bridge == dest_bridge {
-                let (sx, sy, arrived) = step_vector_leptons(dest_x - cur_x, dest_y - cur_y, eff_speed);
+                let (sx, sy, arrived) =
+                    step_vector_leptons(dest_x - cur_x, dest_y - cur_y, eff_speed);
                 hot.pos_x[idx] = cur_x + sx;
                 hot.pos_y[idx] = cur_y + sy;
                 *stride_phase = stride_phase.wrapping_add(16);
@@ -1115,7 +1139,11 @@ pub fn step_unit_locomotor(
                     group_size,
                     false,
                 ) {
-                    if reservations.try_reserve_vehicle(step.next_cell, step.next_on_bridge, entity_id) {
+                    if reservations.try_reserve_vehicle(
+                        step.next_cell,
+                        step.next_on_bridge,
+                        entity_id,
+                    ) {
                         *next_cell = step.next_cell;
                         *next_on_bridge = step.next_on_bridge;
                         *has_step = true;
@@ -1233,7 +1261,8 @@ pub fn step_unit_locomotor(
             if do_warp && *cooldown_ticks == 0 {
                 let tx = if *pending_warp { *warp_dest_x } else { dest_x };
                 let ty = if *pending_warp { *warp_dest_y } else { dest_y };
-                let dist = CoordStruct::new(cur_x, cur_y, 0).distance_2d(CoordStruct::new(tx, ty, 0));
+                let dist =
+                    CoordStruct::new(cur_x, cur_y, 0).distance_2d(CoordStruct::new(tx, ty, 0));
                 let dest_cell = CoordStruct::new(tx, ty, 0).to_cell();
                 let target_z = i32::from(grid.elevation_at(dest_cell)) * LEVEL_HEIGHT;
 

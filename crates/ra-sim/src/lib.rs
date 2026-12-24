@@ -101,7 +101,10 @@ mod tests {
         assert_eq!((world.units.pos_x.as_slice().as_ptr() as usize) % 64, 0);
         assert_eq!((world.units.hp.as_slice().as_ptr() as usize) % 64, 0);
         assert_eq!((world.units.target_id.as_slice().as_ptr() as usize) % 64, 0);
-        assert_eq!((world.units.flags_loco.as_slice().as_ptr() as usize) % 64, 0);
+        assert_eq!(
+            (world.units.flags_loco.as_slice().as_ptr() as usize) % 64,
+            0
+        );
 
         let h_before = world.world_blake3();
         // Mutating purely cosmetic VisualInterpSoA & VisualRng MUST NOT change world_blake3!
@@ -161,7 +164,8 @@ mod tests {
         // 5. Jumpjet climbing to cruise_z and moving over obstacles
         let jj = world.spawn_unit("E1", h0, CellCoord::new(5, 10).to_lepton_center(0));
         let jj_idx = world.units.resolve_index(jj).unwrap();
-        world.locomotors[jj_idx] = PiggybackStack::new(LocomotorState::for_kind(LocoId::Jumpjet, 16));
+        world.locomotors[jj_idx] =
+            PiggybackStack::new(LocomotorState::for_kind(LocoId::Jumpjet, 16));
 
         // 6. Ship (Submarine) sailing beneath bridge + stealth submerge
         let sub = world.spawn_unit("SUB", h1, CellCoord::new(14, 21).to_lepton_center(0));
@@ -191,7 +195,8 @@ mod tests {
         // 10. Teleport Chrono Legionnaire jump + freeze
         let chrono = world.spawn_unit("E1", h0, CellCoord::new(30, 10).to_lepton_center(0));
         let c_idx = world.units.resolve_index(chrono).unwrap();
-        world.locomotors[c_idx] = PiggybackStack::new(LocomotorState::for_kind(LocoId::Teleport, 12));
+        world.locomotors[c_idx] =
+            PiggybackStack::new(LocomotorState::for_kind(LocoId::Teleport, 12));
 
         // 11. DropPod piggybacking over Walk infantry -> restores Walk via end_piggyback()!
         let pod_land = CellCoord::new(34, 10).to_lepton_center(0);
@@ -201,11 +206,13 @@ mod tests {
             CoordStruct::new(pod_land.x, pod_land.y, 5 * LEVEL_HEIGHT),
         );
         let dp_idx = world.units.resolve_index(droppod_inf).unwrap();
-        assert!(world.locomotors[dp_idx].push_piggyback(LocomotorState::DropPod {
-            descent_speed: 64,
-            landing_x: pod_land.x,
-            landing_y: pod_land.y,
-        }));
+        assert!(
+            world.locomotors[dp_idx].push_piggyback(LocomotorState::DropPod {
+                descent_speed: 64,
+                landing_x: pod_land.x,
+                landing_y: pod_land.y,
+            })
+        );
         assert!(world.locomotors[dp_idx].is_piggybacking());
 
         // Issue movement commands across all locomotors
@@ -288,15 +295,24 @@ mod tests {
         }
         // Jumpjet climbed airborne and reached destination
         assert!(world.entity_position(jj).unwrap().z > 0);
-        assert_eq!(world.entity_position(jj).unwrap().to_cell(), CellCoord::new(10, 10));
+        assert_eq!(
+            world.entity_position(jj).unwrap().to_cell(),
+            CellCoord::new(10, 10)
+        );
         // Submarine sailed under bridge across x = 16..=17 to x >= 19
         assert!(world.entity_position(sub).unwrap().to_cell().x >= 19);
         // Rocket ascended, cruised, dived, impacted, and self-destructed
         assert!(!world.entity_exists(rocket));
         // Mech walked and incremented stride phase
-        assert_eq!(world.entity_position(mech).unwrap().to_cell(), CellCoord::new(25, 10));
+        assert_eq!(
+            world.entity_position(mech).unwrap().to_cell(),
+            CellCoord::new(25, 10)
+        );
         // Tunnel burrowed, transited underground, and emerged at (29, 10)
-        assert_eq!(world.entity_position(tunnel).unwrap().to_cell(), CellCoord::new(29, 10));
+        assert_eq!(
+            world.entity_position(tunnel).unwrap().to_cell(),
+            CellCoord::new(29, 10)
+        );
         assert_eq!(world.entity_position(tunnel).unwrap().z, 0);
         // DropPod landed at z = 0 and called end_piggyback() restoring Walk!
         assert!(!world.locomotors[dp_idx].is_piggybacking());
@@ -356,12 +372,30 @@ mod tests {
 
         // 3. Test all 6 factory queues + Hold + Cancel refund!
         let train_cmds = vec![
-            SimCommand::Train { house_id: h0, techno_id: String::from("GAPOWR") }, // Building
-            SimCommand::Train { house_id: h0, techno_id: String::from("GAPILL") }, // Defense
-            SimCommand::Train { house_id: h0, techno_id: String::from("E1") },     // Infantry
-            SimCommand::Train { house_id: h0, techno_id: String::from("MTNK") },   // Vehicle
-            SimCommand::Train { house_id: h0, techno_id: String::from("ORCA") },   // Aircraft
-            SimCommand::Train { house_id: h0, techno_id: String::from("DEST") },   // Naval
+            SimCommand::Train {
+                house_id: h0,
+                techno_id: String::from("GAPOWR"),
+            }, // Building
+            SimCommand::Train {
+                house_id: h0,
+                techno_id: String::from("GAPILL"),
+            }, // Defense
+            SimCommand::Train {
+                house_id: h0,
+                techno_id: String::from("E1"),
+            }, // Infantry
+            SimCommand::Train {
+                house_id: h0,
+                techno_id: String::from("MTNK"),
+            }, // Vehicle
+            SimCommand::Train {
+                house_id: h0,
+                techno_id: String::from("ORCA"),
+            }, // Aircraft
+            SimCommand::Train {
+                house_id: h0,
+                techno_id: String::from("DEST"),
+            }, // Naval
         ];
         world.step_tick(&train_cmds);
         for qk in ProductionQueueKind::ALL {
@@ -374,15 +408,26 @@ mod tests {
         }
         let creds_before_cancel = world.house(h0).unwrap().credits;
         world.step_tick(&[
-            SimCommand::HoldProduction { house_id: h0, queue: ProductionQueueKind::Vehicle },
-            SimCommand::CancelProduction { house_id: h0, queue: ProductionQueueKind::Aircraft },
+            SimCommand::HoldProduction {
+                house_id: h0,
+                queue: ProductionQueueKind::Vehicle,
+            },
+            SimCommand::CancelProduction {
+                house_id: h0,
+                queue: ProductionQueueKind::Aircraft,
+            },
         ]);
         assert!(world.house(h0).unwrap().credits > creds_before_cancel);
-        assert!(world.house(h0).unwrap().queues[ProductionQueueKind::Vehicle.index()].orders[0].on_hold);
+        assert!(
+            world.house(h0).unwrap().queues[ProductionQueueKind::Vehicle.index()].orders[0].on_hold
+        );
 
         // 4. Sell Power Plant -> triggers Low Power -> Radar goes offline!
         let creds_pre_sell = world.house(h0).unwrap().credits;
-        world.step_tick(&[SimCommand::SellBuilding { house_id: h0, building: pp }]);
+        world.step_tick(&[SimCommand::SellBuilding {
+            house_id: h0,
+            building: pp,
+        }]);
         assert!(world.house(h0).unwrap().credits > creds_pre_sell);
         assert!(world.house(h0).unwrap().low_power);
         assert!(!world.house(h0).unwrap().radar_online);
@@ -396,7 +441,11 @@ mod tests {
             world.house(h0).unwrap().total_earned,
             earned_pre_crate + 2000
         );
-        assert!(world.house(h0).unwrap().shroud_explored.is_set(CellCoord::new(25, 25)));
+        assert!(world
+            .house(h0)
+            .unwrap()
+            .shroud_explored
+            .is_set(CellCoord::new(25, 25)));
         let _ = scout;
     }
 
@@ -424,8 +473,16 @@ mod tests {
         }
 
         // Both AI directors deployed their MCVs into GACNST / CACNST and constructed economy buildings!
-        assert!(world.house(allied).unwrap().owned_counts.contains_key("gacnst"));
-        assert!(world.house(china).unwrap().owned_counts.contains_key("cacnst"));
+        assert!(world
+            .house(allied)
+            .unwrap()
+            .owned_counts
+            .contains_key("gacnst"));
+        assert!(world
+            .house(china)
+            .unwrap()
+            .owned_counts
+            .contains_key("cacnst"));
         assert!(world.house(allied).unwrap().total_spent > 0);
         assert!(world.house(china).unwrap().total_spent > 0);
         // Combat occurred via SpatialBitsetIndex + ProjectileSoA with real kills!
@@ -487,7 +544,10 @@ mod tests {
         let gi = world.spawn_unit("E1", allied, CellCoord::new(28, 28).to_lepton_center(0));
         let target = world.spawn_unit("BRUTE", yuri, CellCoord::new(30, 28).to_lepton_center(0));
         let target_hp0 = world.entity_hp(target).unwrap().0;
-        world.step_tick(&[SimCommand::EnterGarrison { occupant: gi, host: bfrt }]);
+        world.step_tick(&[SimCommand::EnterGarrison {
+            occupant: gi,
+            host: bfrt,
+        }]);
         for _ in 0..15 {
             world.step_tick(&[]);
         }
@@ -538,16 +598,39 @@ mod tests {
         let foehn = world.spawn_unit("FOEHNTNK", h1, CellCoord::new(12, 12).to_lepton_center(0));
         let apoc = world.spawn_unit("APOC", h0, CellCoord::new(10, 12).to_lepton_center(0));
         let hull_hp0 = world.entity_hp(foehn).unwrap().0;
-        assert_eq!(world.extensions.shields.get(&foehn.to_u64()).unwrap().current, 300);
+        assert_eq!(
+            world
+                .extensions
+                .shields
+                .get(&foehn.to_u64())
+                .unwrap()
+                .current,
+            300
+        );
 
         // Hit with 120 dmg -> absorbed entirely by 300-point shield, hull HP untouched!
         world.apply_direct_damage(foehn, 120, None, apoc);
         assert_eq!(world.entity_hp(foehn).unwrap().0, hull_hp0);
-        assert_eq!(world.extensions.shields.get(&foehn.to_u64()).unwrap().current, 180);
+        assert_eq!(
+            world
+                .extensions
+                .shields
+                .get(&foehn.to_u64())
+                .unwrap()
+                .current,
+            180
+        );
 
         // Hit with 250 dmg -> breaks shield (180 absorbed, 70 overflow hits hull)
         world.apply_direct_damage(foehn, 250, None, apoc);
-        assert!(world.extensions.shields.get(&foehn.to_u64()).unwrap().broken);
+        assert!(
+            world
+                .extensions
+                .shields
+                .get(&foehn.to_u64())
+                .unwrap()
+                .broken
+        );
         assert_eq!(world.entity_hp(foehn).unwrap().0, hull_hp0 - 70);
 
         // Respawn timer ticks down -> shield regenerates!
@@ -563,9 +646,16 @@ mod tests {
         let foehn2 = world.spawn_unit("FOEHNTNK", h1, CellCoord::new(30, 30).to_lepton_center(0));
         let creds_before = world.house(h0).unwrap().credits;
         assert!(world.destroy_entity(foehn2, apoc));
-        assert!(world.house(h0).unwrap().credits > creds_before, "Bounty must award credits");
         assert!(
-            world.house(h0).unwrap().reverse_engineered.contains("foehntnk"),
+            world.house(h0).unwrap().credits > creds_before,
+            "Bounty must award credits"
+        );
+        assert!(
+            world
+                .house(h0)
+                .unwrap()
+                .reverse_engineered
+                .contains("foehntnk"),
             "Reverse Engineering must unlock FOEHNTNK"
         );
 
@@ -603,7 +693,8 @@ mod tests {
         ];
         let mut fired_count = 0usize;
         for (k, sw_id) in all_sws.iter().enumerate() {
-            let target = CellCoord::new(15 + (k as i16 % 10), 15 + (k as i16 / 10)).to_lepton_center(0);
+            let target =
+                CellCoord::new(15 + (k as i16 % 10), 15 + (k as i16 / 10)).to_lepton_center(0);
             if world.fire_superweapon_internal(h0, sw_id, target, true) {
                 fired_count += 1;
             }
@@ -680,14 +771,32 @@ mod tests {
         world.load_mission_ir(ir);
 
         // Enqueue campaign SimActions via SimWorldBridge
-        world.enqueue_action(SimAction::SetLocalVar { index: 7, value: 42 });
-        world.enqueue_action(SimAction::SetGlobalVar { index: 3, value: 99 });
+        world.enqueue_action(SimAction::SetLocalVar {
+            index: 7,
+            value: 42,
+        });
+        world.enqueue_action(SimAction::SetGlobalVar {
+            index: 3,
+            value: 99,
+        });
         world.enqueue_action(SimAction::StartMissionTimer { ticks: 60 });
-        world.enqueue_action(SimAction::PlayEva { speech_id: String::from("EVA_REINFORCEMENTS") });
-        world.enqueue_action(SimAction::ShowSubtitle { csf_key: String::from("TXT_OBJ_1"), duration_ticks: 90 });
-        world.enqueue_action(SimAction::PanCamera { coord: CellCoord::new(10, 10).to_lepton_center(0) });
-        world.enqueue_action(SimAction::ReinforceTeam { team_id: String::from("TEAM_MOD"), waypoint: 0 });
-        world.enqueue_action(SimAction::SetMissionOutcome { outcome: MissionOutcome::Victory });
+        world.enqueue_action(SimAction::PlayEva {
+            speech_id: String::from("EVA_REINFORCEMENTS"),
+        });
+        world.enqueue_action(SimAction::ShowSubtitle {
+            csf_key: String::from("TXT_OBJ_1"),
+            duration_ticks: 90,
+        });
+        world.enqueue_action(SimAction::PanCamera {
+            coord: CellCoord::new(10, 10).to_lepton_center(0),
+        });
+        world.enqueue_action(SimAction::ReinforceTeam {
+            team_id: String::from("TEAM_MOD"),
+            waypoint: 0,
+        });
+        world.enqueue_action(SimAction::SetMissionOutcome {
+            outcome: MissionOutcome::Victory,
+        });
 
         for _ in 0..45 {
             world.step_tick(&[]);
@@ -695,13 +804,20 @@ mod tests {
 
         assert_eq!(world.mission_blackboard().get_local(7), 42);
         assert_eq!(world.mission_blackboard().get_global(3), 99);
-        assert_eq!(world.mission_blackboard().outcome(), MissionOutcome::Victory);
+        assert_eq!(
+            world.mission_blackboard().outcome(),
+            MissionOutcome::Victory
+        );
         assert!(world.mission_blackboard().mission_timer_ticks < 60);
         assert_eq!(world.house_unit_count(h0), 2);
         // TeamScriptVm looped back to step 0 via 1-indexed JumpToLine (`opcode=6, param=1`)!
         assert_eq!(world.team_vm.teams.len(), 1);
         assert!(world.team_vm.teams[0].jump_count >= 1);
-        assert!(world.events.events().iter().any(|e| matches!(e, SimEvent::EvaCue { .. })));
+        assert!(world
+            .events
+            .events()
+            .iter()
+            .any(|e| matches!(e, SimEvent::EvaCue { .. })));
     }
 
     #[test]
@@ -717,7 +833,11 @@ mod tests {
                 let x = (k % 20) as i16 + 2;
                 let y = (k / 20) as i16 + 2;
                 let _ = w.spawn_unit("MTNK", h0, CellCoord::new(x, y).to_lepton_center(0));
-                let _ = w.spawn_unit("HTNK", h1, CellCoord::new(x + 22, y + 22).to_lepton_center(0));
+                let _ = w.spawn_unit(
+                    "HTNK",
+                    h1,
+                    CellCoord::new(x + 22, y + 22).to_lepton_center(0),
+                );
             }
         }
         assert_eq!(world_a.alive_unit_count(), 500);
