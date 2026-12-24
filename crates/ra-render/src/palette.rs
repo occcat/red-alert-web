@@ -474,6 +474,19 @@ impl PaletteLightingLut {
         &self.rgba8_texels
     }
 
+    /// Returns the `256 × 4 = 1024`-byte pre-shaded `RGBA8` LUT row for
+    /// `(palette_id, house_id, shade_level)` so software scanline blitters can index directly.
+    #[inline]
+    pub fn row_rgba8(&self, palette_id: u8, house_id: u8, shade_level: u8) -> Option<&[u8]> {
+        if self.rgba8_texels.is_empty() {
+            return None;
+        }
+        let row = self.row_index(palette_id, house_id, shade_level) as usize;
+        let start = row.checked_mul(PALETTE_ENTRIES * 4)?;
+        let end = start.checked_add(PALETTE_ENTRIES * 4)?;
+        self.rgba8_texels.get(start..end)
+    }
+
     /// Returns `true` if the LUT changed since the last `clear_dirty()` upload acknowledgement.
     #[inline]
     pub fn is_dirty(&self) -> bool {
@@ -634,6 +647,20 @@ mod tests {
         ] {
             let sampled = lut.sample(unremapped_id, preset as u8, 16, 16);
             assert_eq!(sampled, expected_green);
+        }
+
+        // Verify `row_rgba8` matches `sample` bit-for-bit across all 256 entries.
+        let Some(row) = lut.row_rgba8(remapped_id, HouseColorPreset::Blue as u8, 16) else {
+            panic!("row_rgba8 returned None for valid palette");
+        };
+        assert_eq!(row.len(), PALETTE_ENTRIES * 4);
+        assert_eq!(&row[0..4], &[0, 0, 0, 0]);
+        for idx in 1..=255u8 {
+            let off = (idx as usize) * 4;
+            assert_eq!(
+                &row[off..off + 4],
+                &lut.sample(remapped_id, HouseColorPreset::Blue as u8, 16, idx)
+            );
         }
     }
 }

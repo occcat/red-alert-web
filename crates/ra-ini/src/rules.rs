@@ -1475,6 +1475,16 @@ impl RulesRegistry {
         art: Option<&ArtRegistry>,
         csf_labels: &BTreeMap<String, String>,
     ) -> CodexCatalog {
+        let already_lower = csf_labels
+            .keys()
+            .all(|k| !k.bytes().any(|b| b.is_ascii_uppercase()));
+        if already_lower {
+            return self.build_codex(art, |key| {
+                csf_labels
+                    .get(&key.to_ascii_lowercase())
+                    .map(String::as_str)
+            });
+        }
         let lower_map: BTreeMap<String, &str> = csf_labels
             .iter()
             .map(|(k, v)| (k.to_ascii_lowercase(), v.as_str()))

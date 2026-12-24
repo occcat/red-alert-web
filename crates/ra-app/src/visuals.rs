@@ -167,6 +167,9 @@ pub struct TacticalVisuals {
     terrain_bank: TerrainAssetBank,
     techno_cache: BTreeMap<String, CachedTechnoArt>,
     frame_counter: u64,
+    last_radar_tick: Option<u32>,
+    last_radar_origin: [i32; 2],
+    last_radar_shroud: bool,
     radar_terrain_scratch: Vec<RadarTerrainCell>,
     radar_blips_scratch: Vec<RadarBlip>,
     items_scratch: Vec<RenderableItem>,
@@ -237,6 +240,9 @@ impl TacticalVisuals {
             terrain_bank,
             techno_cache: BTreeMap::new(),
             frame_counter: 0,
+            last_radar_tick: None,
+            last_radar_origin: [i32::MIN, i32::MIN],
+            last_radar_shroud: false,
             radar_terrain_scratch: Vec::with_capacity(usize::from(map_w) * usize::from(map_h)),
             radar_blips_scratch: Vec::with_capacity(256),
             items_scratch: Vec::with_capacity(512),
@@ -334,6 +340,13 @@ impl TacticalVisuals {
         );
         self.camera.snap_to_target();
         self.radar_pings.clear();
+        self.last_radar_tick = None;
+    }
+
+    /// Forces the radar minimap to resynthesize on the next `render_world` call.
+    #[inline]
+    pub fn invalidate_radar(&mut self) {
+        self.last_radar_tick = None;
     }
 
     /// Updates house faction colors on both the palette LUT and radar minimap synthesizer.
@@ -343,6 +356,7 @@ impl TacticalVisuals {
         let rgb = preset.rgb();
         self.lut.set_house_color(house_id, rgb);
         self.radar.set_house_color(house_id, rgb);
+        self.last_radar_tick = None;
     }
 
     /// Adds an animated radar ping beacon (e.g., attack alert or superweapon fire).
@@ -1138,8 +1152,18 @@ impl TacticalVisuals {
             }
         }
 
-        // 5. Synthesize 128x128 isometric diamond radar minimap.
-        self.synthesize_radar(world, player_house, viewport, shroud_revealed);
+        // 5. Synthesize 128x128 isometric diamond radar minimap (throttled to simulation ticks,
+        //    camera pans, or shroud changes so 60 FPS sub-tick interpolation avoids redundant work).
+        let radar_origin = [viewport.origin_x, viewport.origin_y];
+        if self.last_radar_tick != Some(world.tick)
+            || self.last_radar_origin != radar_origin
+            || self.last_radar_shroud != shroud_revealed
+        {
+            self.synthesize_radar(world, player_house, viewport, shroud_revealed);
+            self.last_radar_tick = Some(world.tick);
+            self.last_radar_origin = radar_origin;
+            self.last_radar_shroud = shroud_revealed;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2433,11 +2457,21 @@ fn pick_sprite_for_unit(
 fn map_pixel_bounds(map_w: u16, map_h: u16) -> ([i32; 2], [i32; 2]) {
     let mw = i32::from(map_w);
     let mh = i32::from(map_h);
-    let min_x = -mh * (ISO_TILE_WIDTH / 2) - 120;
-    let max_x = mw * (ISO_TILE_WIDTH / 2) + 120;
-    let min_y = -120;
-    let max_y = (mw + mh) * (ISO_TILE_HEIGHT / 2) + 120;
-    ([min_x, min_y], [max_x, max_y])
+    if mw >= 48 && mh >= 48 {
+        // Clamp camera inside Westwood's playable LocalSize interior so 960x540+ viewports
+        // fill edge-to-edge with terrain with zero black void triangles.
+        let min_y = 260;
+        let max_y = ((mw + mh) * (ISO_TILE_HEIGHT / 2) - 260).max(540);
+        let min_x = -((mh * (ISO_TILE_WIDTH / 2)) - 480).max(480);
+        let max_x = ((mw * (ISO_TILE_WIDTH / 2)) - 480).max(480);
+        ([min_x, min_y], [max_x, max_y])
+    } else {
+        let min_x = -mh * (ISO_TILE_WIDTH / 2) - 120;
+        let max_x = mw * (ISO_TILE_WIDTH / 2) + 120;
+        let min_y = -120;
+        let max_y = (mw + mh) * (ISO_TILE_HEIGHT / 2) + 120;
+        ([min_x, min_y], [max_x, max_y])
+    }
 }
 
 fn build_procedural_palette(edition: EditionId) -> PaletteData {

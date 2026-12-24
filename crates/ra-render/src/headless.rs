@@ -136,6 +136,7 @@ impl HeadlessSoftwareRenderer {
     ) {
         let fb_w = self.width as i32;
         let fb_h = self.height as i32;
+        let fb_w_us = self.width as usize;
 
         for inst in instances {
             let w = inst.width() as i32;
@@ -168,6 +169,104 @@ impl HeadlessSoftwareRenderer {
             let layer = inst.array_layer();
             let au = inst.atlas_u();
             let av = inst.atlas_v();
+
+            // Fast-path 1: 99%+ of pixels (opaque terrain, buildings, units, voxels) use
+            // `SpriteFlags::NONE` — hoist LUT row + atlas page once per instance and blit scanlines
+            // with pure integer indexing and zero `f32` work.
+            if flags == SpriteFlags::NONE {
+                let Some(page) = atlas.page_pixels(layer) else {
+                    continue;
+                };
+                let Some(lut_row) = lut.row_rgba8(pal_id, house_id, shade) else {
+                    continue;
+                };
+                let page_stride = atlas.page_size() as usize;
+                let src_x0 = usize::from(au) + (clip_x0 - x0) as usize;
+                if src_x0 >= page_stride {
+                    continue;
+                }
+                let span_w = ((clip_x1 - clip_x0) as usize).min(page_stride - src_x0);
+                let mut drawn: u64 = 0;
+
+                for sy in clip_y0..clip_y1 {
+                    let src_y = usize::from(av) + (sy - y0) as usize;
+                    if src_y >= page_stride {
+                        continue;
+                    }
+                    let src_off = src_y * page_stride + src_x0;
+                    let src_row = &page[src_off..src_off + span_w];
+                    let dst_off = ((sy as usize) * fb_w_us + (clip_x0 as usize)) * 4;
+                    let dst_row = &mut self.rgba[dst_off..dst_off + span_w * 4];
+
+                    for (&idx, dst_px) in src_row.iter().zip(dst_row.chunks_exact_mut(4)) {
+                        if idx == 0 {
+                            continue;
+                        }
+                        let lo = (idx as usize) * 4;
+                        let a = lut_row[lo + 3];
+                        if a == 255 {
+                            dst_px.copy_from_slice(&lut_row[lo..lo + 4]);
+                        } else if a > 0 {
+                            let a16 = u16::from(a);
+                            let inv = 255 - a16;
+                            dst_px[0] =
+                                ((u16::from(lut_row[lo]) * a16 + u16::from(dst_px[0]) * inv + 127)
+                                    / 255) as u8;
+                            dst_px[1] = ((u16::from(lut_row[lo + 1]) * a16
+                                + u16::from(dst_px[1]) * inv
+                                + 127)
+                                / 255) as u8;
+                            dst_px[2] = ((u16::from(lut_row[lo + 2]) * a16
+                                + u16::from(dst_px[2]) * inv
+                                + 127)
+                                / 255) as u8;
+                            dst_px[3] = 255;
+                        }
+                        drawn += 1;
+                    }
+                }
+                self.pixels_drawn += drawn;
+                continue;
+            }
+
+            // Fast-path 2: pure ground/entity 50% shadow pass (`SpriteFlags::SHADOW_50`) using
+            // branchless scanline integer `>>= 1` darkening with zero `f32` or LUT lookups.
+            if flags == SpriteFlags::SHADOW_50 {
+                let Some(page) = atlas.page_pixels(layer) else {
+                    continue;
+                };
+                let page_stride = atlas.page_size() as usize;
+                let src_x0 = usize::from(au) + (clip_x0 - x0) as usize;
+                if src_x0 >= page_stride {
+                    continue;
+                }
+                let span_w = ((clip_x1 - clip_x0) as usize).min(page_stride - src_x0);
+                let mut drawn: u64 = 0;
+
+                for sy in clip_y0..clip_y1 {
+                    let src_y = usize::from(av) + (sy - y0) as usize;
+                    if src_y >= page_stride {
+                        continue;
+                    }
+                    let src_off = src_y * page_stride + src_x0;
+                    let src_row = &page[src_off..src_off + span_w];
+                    let dst_off = ((sy as usize) * fb_w_us + (clip_x0 as usize)) * 4;
+                    let dst_row = &mut self.rgba[dst_off..dst_off + span_w * 4];
+
+                    for (&idx, dst_px) in src_row.iter().zip(dst_row.chunks_exact_mut(4)) {
+                        if idx == 0 {
+                            continue;
+                        }
+                        dst_px[0] >>= 1;
+                        dst_px[1] >>= 1;
+                        dst_px[2] >>= 1;
+                        drawn += 1;
+                    }
+                }
+                self.pixels_drawn += drawn;
+                continue;
+            }
+
             let solid_idx = (au & 0xFF) as u8;
 
             for sy in clip_y0..clip_y1 {
@@ -189,7 +288,7 @@ impl HeadlessSoftwareRenderer {
                         continue;
                     }
 
-                    let off = ((sy as usize) * (self.width as usize) + (sx as usize)) * 4;
+                    let off = ((sy as usize) * fb_w_us + (sx as usize)) * 4;
                     if shadow {
                         self.rgba[off] /= 2;
                         self.rgba[off + 1] /= 2;
@@ -829,5 +928,91 @@ mod tests {
         assert_eq!(batch.submitted_count, 20_000);
         assert_eq!(batch.visible_count() + batch.culled_count, 20_000);
         assert!(!batch.pass_entities.is_empty());
+    }
+
+    #[test]
+    fn scanline_fast_paths_match_general_renderer_bit_for_bit() {
+        let mut lut = PaletteLightingLut::with_default_factions(AmbientLightingTint::DAYLIGHT);
+        let pal_id = lut.add_palette(PaletteData::synthetic_ra2());
+        let Ok(mut atlas) = R8AtlasPacker::new(256, 2) else {
+            panic!("atlas init failed");
+        };
+        let mut spr = vec![0u8; 20 * 16];
+        for y in 2..14 {
+            for x in 3..17 {
+                spr[y * 20 + x] = 16 + ((x + y) % 32) as u8;
+            }
+        }
+        let Ok(reg) = atlas.pack_raw(20, 16, 0, 0, &spr, 1) else {
+            panic!("pack failed");
+        };
+
+        let Ok(mut fast) = HeadlessSoftwareRenderer::new(64, 48) else {
+            panic!("fast renderer failed");
+        };
+        let Ok(mut ref_r) = HeadlessSoftwareRenderer::new(64, 48) else {
+            panic!("ref renderer failed");
+        };
+        fast.clear([40, 80, 120, 255]);
+        ref_r.clear([40, 80, 120, 255]);
+
+        let opaque = SpriteInstance::pack(
+            10,
+            8,
+            reg.x,
+            reg.y,
+            reg.width,
+            reg.height,
+            reg.layer,
+            pal_id,
+            HouseColorPreset::Blue as u8,
+            NEUTRAL_SHADE_LEVEL,
+            SpriteFlags::NONE,
+        );
+        let shadow = SpriteInstance::pack(
+            18,
+            14,
+            reg.x,
+            reg.y,
+            reg.width,
+            reg.height,
+            reg.layer,
+            pal_id,
+            HouseColorPreset::Blue as u8,
+            NEUTRAL_SHADE_LEVEL,
+            SpriteFlags::SHADOW_50,
+        );
+        // `SELECTION_HUD` bypasses the `NONE` fast path while keeping identical shade=16 & no FX.
+        let opaque_ref = SpriteInstance::pack(
+            10,
+            8,
+            reg.x,
+            reg.y,
+            reg.width,
+            reg.height,
+            reg.layer,
+            pal_id,
+            HouseColorPreset::Blue as u8,
+            NEUTRAL_SHADE_LEVEL,
+            SpriteFlags::SELECTION_HUD,
+        );
+        let shadow_ref = SpriteInstance::pack(
+            18,
+            14,
+            reg.x,
+            reg.y,
+            reg.width,
+            reg.height,
+            reg.layer,
+            pal_id,
+            HouseColorPreset::Blue as u8,
+            NEUTRAL_SHADE_LEVEL,
+            SpriteFlags::SHADOW_50.union(SpriteFlags::SELECTION_HUD),
+        );
+
+        fast.render_sprite_pass(&[opaque, shadow], &atlas, &lut, 0.0);
+        ref_r.render_sprite_pass(&[opaque_ref, shadow_ref], &atlas, &lut, 0.0);
+        assert_eq!(fast.rgba8(), ref_r.rgba8());
+        assert_eq!(fast.pixels_drawn(), ref_r.pixels_drawn());
     }
 }

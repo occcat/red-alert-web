@@ -392,4 +392,130 @@ mod tests {
         assert_eq!(westwood_dir8_from_dir256(Dir256::new(32)), 4); // S
         assert_eq!(westwood_dir8_from_dir256(Dir256::new(0)), 5); // SE
     }
+
+    #[test]
+    fn edge_to_edge_framing_faction_sidebar_filter_and_fast_csf() {
+        // 1. Edge-to-edge 960x540 framing: zero background void `[10, 14, 20, 255]` in any corner!
+        let mut app = GameApp::new(EditionId::Ra2, 960, 540);
+        let frame = app.render_frame_rgba8(65_535);
+        assert_eq!(frame.len(), 960 * 540 * 4);
+        let bg = [10u8, 14, 20, 255];
+        let mut void_pixels = 0usize;
+        for px in frame.chunks_exact(4) {
+            if px == bg {
+                void_pixels += 1;
+            }
+        }
+        assert_eq!(
+            void_pixels, 0,
+            "expected 100% edge-to-edge terrain fill at 960x540, found {void_pixels} void pixels"
+        );
+
+        // Verify all `csf_labels` keys are normalized lowercase for O(log N) lookups.
+        assert!(app
+            .csf_labels
+            .keys()
+            .all(|k| !k.bytes().any(|b| b.is_ascii_uppercase())));
+
+        // Verify radar throttling preserves valid 128x128 minimap across sub-tick renders.
+        let radar_a = app.radar_rgba8().to_vec();
+        assert_eq!(radar_a.len(), 128 * 128 * 4);
+        assert!(radar_a.iter().any(|&b| b > 20));
+        let _ = app.render_frame_rgba8(32_768);
+        assert_eq!(app.radar_rgba8(), radar_a.as_slice());
+
+        // 2. Westwood `Owner=` vs `Prerequisite=` faction filtering + `TechLevel=1..=10` guard.
+        let ra2_rules_ini = b"\
+            [Sides]\nGDI=Americans\nNod=Russians\n\
+            [Countries]\n0=Americans\n1=Russians\n\
+            [Americans]\nSide=GDI\nMultiplay=yes\n\
+            [Russians]\nSide=Nod\nMultiplay=yes\n\
+            [BuildingTypes]\n0=GACNST\n1=GAPOWR\n2=GAPILE\n3=GAWEAP\n4=GAPILL\n5=NACNST\n6=NAPOWR\n7=NATECH\n8=CIVDUMMY\n\
+            [InfantryTypes]\n0=E1\n1=E2\n\
+            [VehicleTypes]\n0=MTNK\n1=HTNK\n\
+            [GACNST]\nName=Allied CY\nOwner=Americans,Russians\nCost=2500\nStrength=1500\nTechLevel=-1\nConstructionYard=yes\n\
+            [GAPOWR]\nName=Power Plant\nUIName=Name:GAPOWR\nOwner=Americans,Russians\nCost=800\nStrength=750\nTechLevel=1\nPower=200\nPrerequisite=GACNST\n\
+            [GAPILE]\nName=Barracks\nOwner=Americans,Russians\nCost=500\nStrength=600\nTechLevel=1\nFactory=InfantryType\nPrerequisite=GAPOWR\n\
+            [GAWEAP]\nName=War Factory\nOwner=Americans,Russians\nCost=2000\nStrength=1000\nTechLevel=1\nFactory=UnitType\nPrerequisite=GAPOWR\n\
+            [GAPILL]\nName=Pillbox\nOwner=Americans,Russians\nCost=500\nStrength=400\nTechLevel=2\nPrimary=M60\nPrerequisite=GAPILE\n\
+            [NACNST]\nName=Soviet CY\nOwner=Americans,Russians\nCost=2500\nStrength=1500\nTechLevel=-1\nConstructionYard=yes\n\
+            [NAPOWR]\nName=Tesla Reactor\nOwner=Americans,Russians\nCost=600\nStrength=750\nTechLevel=1\nPower=150\nPrerequisite=NACNST\n\
+            [NATECH]\nName=Soviet Battle Lab\nOwner=Americans,Russians\nCost=2000\nStrength=600\nTechLevel=7\nPrerequisite=NAWEAP,NARADR\n\
+            [CIVDUMMY]\nName=Unbuildable Tech11\nOwner=Americans\nCost=1000\nStrength=500\nTechLevel=11\nPrerequisite=GACNST\n\
+            [E1]\nName=GI\nOwner=Americans\nCost=200\nStrength=125\nSpeed=5\nTechLevel=1\nPrerequisite=GAPILE\n\
+            [E2]\nName=Conscript\nOwner=Russians\nCost=100\nStrength=125\nSpeed=5\nTechLevel=1\nPrerequisite=NAHAND\n\
+            [MTNK]\nName=Grizzly\nOwner=Americans\nCost=700\nStrength=300\nSpeed=7\nTechLevel=1\nPrerequisite=GAWEAP\n\
+            [HTNK]\nName=Rhino\nOwner=Russians\nCost=900\nStrength=400\nSpeed=6\nTechLevel=1\nPrerequisite=NAWEAP\n";
+        let bundle = build_ra2pack1(&[("rules.ini", 0, ra2_rules_ini)]);
+        assert_eq!(app.mount_boot_bundle(&bundle), Ok(1));
+
+        let snap: AppStateSnapshot = match serde_json::from_str(app.state_json()) {
+            Ok(s) => s,
+            Err(e) => panic!("state_json parse failed: {e}"),
+        };
+        let ids: Vec<&str> = snap.build_items.iter().map(|i| i.id.as_str()).collect();
+        assert!(ids.contains(&"GAPOWR"));
+        assert!(ids.contains(&"GAPILE"));
+        assert!(ids.contains(&"GAWEAP"));
+        assert!(ids.contains(&"GAPILL"));
+        assert!(ids.contains(&"E1"));
+        assert!(ids.contains(&"MTNK"));
+        assert!(
+            !ids.contains(&"NAPOWR"),
+            "Allied sidebar must exclude Soviet NAPOWR: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"NATECH"),
+            "Allied sidebar must exclude Soviet NATECH: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"CIVDUMMY"),
+            "Sidebar must exclude TechLevel=11 structures: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"GACNST"),
+            "Sidebar must exclude TechLevel=-1 Construction Yard: {ids:?}"
+        );
+
+        // 3. Mental Omega Foehn country resolution (`Foehn` -> `Guild1`) & pure Foehn build list.
+        let mo_rules_ini = b"\
+            [Sides]\nAllied=UnitedStates\nSoviet=USSR\nEpsilon=PsiCorps\nFoehn=Guild1\n\
+            [Countries]\n0=Americans\n1=UnitedStates\n2=USSR\n3=PsiCorps\n4=Guild1\n\
+            [Americans]\nSide=Allied\nMultiplay=no\n\
+            [UnitedStates]\nSide=Allied\nMultiplay=yes\n\
+            [USSR]\nSide=Soviet\nMultiplay=yes\n\
+            [PsiCorps]\nSide=Epsilon\nMultiplay=yes\n\
+            [Guild1]\nSide=Foehn\nMultiplay=yes\n\
+            [BuildingTypes]\n0=FACNST\n1=FAPOWR\n2=FABARR\n3=FAWEAP\n4=FAGUN\n5=GACNST\n6=GAPOWR\n\
+            [InfantryTypes]\n0=KNIGHT\n\
+            [VehicleTypes]\n0=JACKAL\n\
+            [FACNST]\nName=Foehn CY\nOwner=Guild1\nCost=2500\nStrength=1500\nTechLevel=-1\nConstructionYard=yes\n\
+            [FAPOWR]\nName=Windtrap\nOwner=Guild1,UnitedStates\nCost=600\nStrength=750\nTechLevel=1\nPower=200\nPrerequisite=FACNST\n\
+            [FABARR]\nName=Foehn Barracks\nOwner=Guild1\nCost=500\nStrength=600\nTechLevel=1\nFactory=InfantryType\nPrerequisite=FAPOWR\n\
+            [FAWEAP]\nName=Foehn War Factory\nOwner=Guild1\nCost=2000\nStrength=1000\nTechLevel=1\nFactory=UnitType\nPrerequisite=FAPOWR\n\
+            [FAGUN]\nName=Railgun Tower\nOwner=Guild1\nCost=800\nStrength=500\nTechLevel=3\nPrimary=M60\nPrerequisite=FABARR\n\
+            [GACNST]\nName=Allied CY\nOwner=UnitedStates,Guild1\nCost=2500\nStrength=1500\nTechLevel=-1\nConstructionYard=yes\n\
+            [GAPOWR]\nName=Allied Power\nOwner=UnitedStates,Guild1\nCost=800\nStrength=750\nTechLevel=1\nPrerequisite=GACNST\n\
+            [KNIGHT]\nName=Knightframe\nOwner=Guild1\nCost=300\nStrength=180\nSpeed=5\nTechLevel=1\nPrerequisite=FABARR\n\
+            [JACKAL]\nName=Jackal Racer\nOwner=Guild1\nCost=750\nStrength=350\nSpeed=8\nTechLevel=1\nPrerequisite=FAWEAP\n";
+        app.switch_edition(EditionId::Mo);
+        let mo_bundle = build_ra2pack1(&[("rulesmo.ini", 0, mo_rules_ini)]);
+        assert_eq!(app.mount_boot_bundle(&mo_bundle), Ok(1));
+
+        let mo_snap: AppStateSnapshot = match serde_json::from_str(app.state_json()) {
+            Ok(s) => s,
+            Err(e) => panic!("mo state_json parse failed: {e}"),
+        };
+        assert_eq!(mo_snap.player_country, "Guild1");
+        let mo_ids: Vec<&str> = mo_snap.build_items.iter().map(|i| i.id.as_str()).collect();
+        assert!(mo_ids.contains(&"FAPOWR"));
+        assert!(mo_ids.contains(&"FABARR"));
+        assert!(mo_ids.contains(&"FAWEAP"));
+        assert!(mo_ids.contains(&"KNIGHT"));
+        assert!(mo_ids.contains(&"JACKAL"));
+        assert!(
+            !mo_ids.contains(&"GAPOWR"),
+            "Foehn Guild1 sidebar must exclude Allied GAPOWR: {mo_ids:?}"
+        );
+    }
 }
