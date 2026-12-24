@@ -1220,7 +1220,13 @@ impl SimWorld {
                 let build_speed = self.rules.general.build_speed_permille;
                 if let Some(house) = self.houses.get_mut(usize::from(*house_id)) {
                     if house.can_produce(&tr) {
-                        house.queues[q_kind.index()].enqueue(&tr.id, tr.cost, build_speed);
+                        let factory_count = house.factory_count_for(q_kind, &self.rules);
+                        house.queues[q_kind.index()].enqueue_with_factories(
+                            &tr.id,
+                            tr.cost,
+                            build_speed,
+                            factory_count,
+                        );
                     }
                 }
             }
@@ -1498,12 +1504,19 @@ impl SimWorld {
     }
 
     fn step_skirmish_ai(&mut self) {
+        for dir in &mut self.ai_directors {
+            dir.train_cooldown_ticks = dir.train_cooldown_ticks.saturating_sub(1);
+            dir.wave_cooldown_ticks = dir.wave_cooldown_ticks.saturating_sub(1);
+        }
+
         let directors = self.ai_directors.clone();
         let mut cmds: Vec<SimCommand> = Vec::new();
+        let mut trained_houses: Vec<u8> = Vec::new();
         let mut launched_houses: Vec<u8> = Vec::new();
 
         for dir in &directors {
-            if !self.tick.is_multiple_of(dir.decision_interval_ticks.max(1)) {
+            let interval = dir.decision_interval_ticks.max(1);
+            if !self.tick.is_multiple_of(interval) {
                 continue;
             }
             let hid = dir.house_id;
@@ -1561,21 +1574,8 @@ impl SimWorld {
                 }
             }
 
-            // 3. Train combat infantry/vehicles when factories exist and credits allow.
-            if house.credits >= 200 {
-                let prefer_veh = self.tick.is_multiple_of(30);
-                if let Some(unit_rule) = dir.pick_next_combat_unit(house, &self.rules, prefer_veh) {
-                    let qk = ProductionQueueKind::classify(unit_rule);
-                    if house.queues[qk.index()].orders.is_empty() {
-                        cmds.push(SimCommand::Train {
-                            house_id: hid,
-                            techno_id: unit_rule.id.clone(),
-                        });
-                    }
-                }
-            }
-
-            // 4. Dispatch attack wave toward nearest enemy when squad threshold met.
+            // Count live mobile combat units and idle wave candidates owned by this AI house.
+            let mut total_combat_units = 0usize;
             let mut idle_attackers = Vec::new();
             for i in 0..self.units.len() {
                 if self.units.is_alive(i)
@@ -1583,12 +1583,39 @@ impl SimWorld {
                     && !self.units.has_flag(i, UNIT_FLAG_BUILDING)
                     && !self.units.has_flag(i, UNIT_FLAG_HARVESTER)
                     && self.units.range_leptons[i] > 0
-                    && self.cold.has_move_order[i] == 0
                 {
-                    idle_attackers.push(self.units.id_at(i));
+                    total_combat_units += 1;
+                    if self.cold.has_move_order[i] == 0 {
+                        idle_attackers.push(self.units.id_at(i));
+                    }
                 }
             }
-            if idle_attackers.len() >= dir.attack_wave_threshold {
+
+            // 3. Train combat infantry/vehicles at a realistic cadence while respecting reserve credits.
+            if dir.train_cooldown_ticks == 0 && total_combat_units < dir.max_combat_units {
+                let prefer_veh = (self.tick / interval).is_multiple_of(2);
+                if let Some(unit_rule) = dir.pick_next_combat_unit(house, &self.rules, prefer_veh) {
+                    let qk = ProductionQueueKind::classify(unit_rule);
+                    let emergency_defense =
+                        total_combat_units < 3 && house.credits >= unit_rule.cost.max(100);
+                    let above_reserve = house.credits
+                        >= dir
+                            .min_credit_reserve
+                            .saturating_add(unit_rule.cost.min(1000));
+                    if house.queues[qk.index()].orders.is_empty()
+                        && (above_reserve || emergency_defense)
+                    {
+                        cmds.push(SimCommand::Train {
+                            house_id: hid,
+                            techno_id: unit_rule.id.clone(),
+                        });
+                        trained_houses.push(hid);
+                    }
+                }
+            }
+
+            // 4. Dispatch coordinated attack wave toward nearest reachable enemy cell.
+            if dir.wave_cooldown_ticks == 0 && idle_attackers.len() >= dir.attack_wave_threshold {
                 let anchor_cell = idle_attackers
                     .first()
                     .and_then(|&id| self.units.resolve_index(id))
@@ -1608,9 +1635,15 @@ impl SimWorld {
         for cmd in &cmds {
             self.apply_command(cmd);
         }
+        for hid in trained_houses {
+            if let Some(d) = self.ai_directors.iter_mut().find(|d| d.house_id == hid) {
+                d.train_cooldown_ticks = 90;
+            }
+        }
         for hid in launched_houses {
             if let Some(d) = self.ai_directors.iter_mut().find(|d| d.house_id == hid) {
                 d.waves_launched = d.waves_launched.saturating_add(1);
+                d.wave_cooldown_ticks = 300;
             }
         }
     }

@@ -957,4 +957,158 @@ mod tests {
             "squad must engage and damage/destroy the enemy 4x4 Construction Yard"
         );
     }
+
+    #[test]
+    fn calibrated_30hz_production_timing_and_multi_factory_bonus() {
+        for speed in [700, 800, 1000] {
+            let mut q = ProductionQueue::default();
+            q.enqueue("E2", 100, speed);
+            let t100 = q.orders[0].total_ticks;
+            assert!(
+                (75..=95).contains(&t100),
+                "$100 infantry at speed={speed} took {t100} ticks"
+            );
+
+            let mut q2 = ProductionQueue::default();
+            q2.enqueue("E1", 200, speed);
+            let t200 = q2.orders[0].total_ticks;
+            assert!(
+                (125..=155).contains(&t200),
+                "$200 GI at speed={speed} took {t200} ticks"
+            );
+
+            let mut q3 = ProductionQueue::default();
+            q3.enqueue("GAPOWR", 800, speed);
+            let t800 = q3.orders[0].total_ticks;
+            assert!(
+                (420..=485).contains(&t800),
+                "$800 Power Plant at speed={speed} took {t800} ticks"
+            );
+
+            let mut q4 = ProductionQueue::default();
+            q4.enqueue("GAWEAP", 2000, speed);
+            let t2000 = q4.orders[0].total_ticks;
+            assert!(
+                (820..=960).contains(&t2000),
+                "$2000 War Factory at speed={speed} took {t2000} ticks"
+            );
+        }
+
+        // Multiple factories accelerate production (~0.85x per extra factory, floor 0.5x).
+        let mut q_one = ProductionQueue::default();
+        q_one.enqueue_with_factories("MTNK", 2000, 800, 1);
+        let t_one = q_one.orders[0].total_ticks;
+
+        let mut q_two = ProductionQueue::default();
+        q_two.enqueue_with_factories("MTNK", 2000, 800, 2);
+        let t_two = q_two.orders[0].total_ticks;
+        assert_eq!(t_two, (t_one * 850) / 1000);
+
+        let mut q_many = ProductionQueue::default();
+        q_many.enqueue_with_factories("MTNK", 2000, 800, 8);
+        let t_many = q_many.orders[0].total_ticks;
+        assert_eq!(t_many, t_one / 2);
+    }
+
+    #[test]
+    fn skirmish_ai_respects_pacing_reserve_and_launches_bridge_attack_wave() {
+        let mut grid = PassabilityGrid::new(64, 64);
+        for y in 30..=32i16 {
+            for x in 0..64i16 {
+                grid.set_terrain(CellCoord::new(x, y), TerrainKind::Water, 0);
+            }
+        }
+        for x in 30..=31i16 {
+            grid.set_terrain(CellCoord::new(x, 29), TerrainKind::Road, 0);
+            grid.set_terrain(CellCoord::new(x, 33), TerrainKind::Road, 0);
+            grid.set_bridge(CellCoord::new(x, 29), BridgeKind::Ramp);
+            grid.set_bridge(CellCoord::new(x, 33), BridgeKind::Ramp);
+            for y in 30..=32i16 {
+                grid.set_bridge(CellCoord::new(x, y), BridgeKind::Deck);
+            }
+        }
+
+        let rules = build_skirmish_preset_rules(EditionId::Ra2);
+        let mut world = SimWorld::with_grid(EditionId::Ra2, Arc::new(rules), Arc::new(grid), 909);
+        let player = world.add_house("Americans", 12_000, false);
+        let ai = world.add_house("Russians", 12_000, true);
+
+        // Player NW base across the river (4x4 CY).
+        let _p_cy = world
+            .place_building_direct("GACNST", player, CellCoord::new(20, 18), 4, 4)
+            .unwrap();
+
+        // AI SE base with full production infrastructure + 5 combat vanguard units.
+        let _e_cy = world
+            .place_building_direct("NACNST", ai, CellCoord::new(40, 42), 4, 4)
+            .unwrap();
+        let _e_pow = world
+            .place_building_direct("NAPOWR", ai, CellCoord::new(36, 42), 2, 2)
+            .unwrap();
+        let _e_ref = world
+            .place_building_direct("NAREFN", ai, CellCoord::new(40, 47), 3, 2)
+            .unwrap();
+        let _e_bar = world
+            .place_building_direct("NAHAND", ai, CellCoord::new(45, 42), 2, 2)
+            .unwrap();
+        let _e_wf = world
+            .place_building_direct("NAWEAP", ai, CellCoord::new(40, 37), 3, 2)
+            .unwrap();
+        for k in 0..3i16 {
+            let _ = world.spawn_unit("E2", ai, CellCoord::new(31 + k, 35).to_lepton_center(0));
+        }
+        for k in 0..2i16 {
+            let _ = world.spawn_unit("HTNK", ai, CellCoord::new(30 + k, 37).to_lepton_center(0));
+        }
+
+        // Simulate 40 seconds at 30 Hz (1200 ticks).
+        let mut crossed_north_bank = false;
+        for _ in 0..1200 {
+            world.step_tick(&[]);
+            for i in 0..world.units.len() {
+                if world.units.is_alive(i)
+                    && world.units.house_id[i] == ai
+                    && !world.units.has_flag(i, UNIT_FLAG_BUILDING)
+                    && world.units.coord_at(i).to_cell().y <= 29
+                {
+                    crossed_north_bank = true;
+                }
+            }
+        }
+
+        let ai_director = world
+            .ai_directors
+            .iter()
+            .find(|d| d.house_id == ai)
+            .unwrap();
+        assert!(
+            ai_director.decision_interval_ticks >= 60,
+            "AI decision cadence should be >= 60 ticks at 30Hz"
+        );
+        assert!(
+            ai_director.waves_launched >= 1,
+            "AI must launch at least one attack wave across the bridge"
+        );
+        assert!(
+            crossed_north_bank,
+            "AI attack wave must cross the bridge onto the north bank"
+        );
+
+        let ai_mobile_units = (0..world.units.len())
+            .filter(|&i| {
+                world.units.is_alive(i)
+                    && world.units.house_id[i] == ai
+                    && !world.units.has_flag(i, UNIT_FLAG_BUILDING)
+            })
+            .count();
+        assert!(
+            ai_mobile_units <= 20,
+            "AI must not spam 45 units in 40s (got {ai_mobile_units})"
+        );
+        assert!(
+            world.house(ai).unwrap().credits >= 1000,
+            "AI must respect credit reserve floor instead of dumping all $12,000 immediately (got {})",
+            world.house(ai).unwrap().credits
+        );
+    }
 }

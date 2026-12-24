@@ -466,24 +466,88 @@ impl PiggybackStack {
 
 /// Compact rollback-fast dynamic cell & 5-subcell occupancy table (`O(N_units)` memory).
 ///
-/// Tracks per-entity ownership reverse indexes so every vehicle holds at most one cell and every
-/// infantry holds at most one sub-cell, preventing ghost reservation leaks on movement or death.
+/// Tracks per-entity ownership in flat `Copy` `Vec`s indexed by `entity.index` so `SimWorld::clone()`
+/// stays a single contiguous `memcpy` while preventing ghost reservation leaks on movement or death.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CellReservations {
     /// `(packed_cell_u16, on_bridge)` -> reserving vehicle `GenerationalId`.
     vehicles: BTreeMap<(u16, bool), GenerationalId>,
-    /// Reverse index: `entity.to_u64()` -> currently reserved `(packed_cell_u16, on_bridge)`.
-    vehicle_owner_cell: BTreeMap<u64, (u16, bool)>,
+    /// Flat `O(1)` reverse index by `entity.index`: `(generation, packed_cell, on_bridge)` (`generation == 0` = empty).
+    vehicle_owner_cell: Vec<(u32, u16, bool)>,
     /// `(packed_cell_u16, on_bridge)` -> `(mask_5bit, [owner; 5])`.
     infantry: BTreeMap<(u16, bool), (u8, [GenerationalId; 5])>,
-    /// Reverse index: `entity.to_u64()` -> currently reserved `(packed_cell_u16, on_bridge, subcell)`.
-    infantry_owner_slot: BTreeMap<u64, (u16, bool, u8)>,
+    /// Flat `O(1)` reverse index by `entity.index`: `(generation, packed_cell, on_bridge, subcell)` (`generation == 0` = empty).
+    infantry_owner_slot: Vec<(u32, u16, bool, u8)>,
 }
 
 impl CellReservations {
     #[inline]
     fn pack(cell: CellCoord) -> u16 {
         (((cell.y as u16) & 0xFF) << 8) | ((cell.x as u16) & 0xFF)
+    }
+
+    #[inline]
+    fn set_vehicle_slot(
+        &mut self,
+        entity: GenerationalId,
+        key: (u16, bool),
+    ) -> Option<(u16, bool)> {
+        let slot = entity.index as usize;
+        if slot >= self.vehicle_owner_cell.len() {
+            self.vehicle_owner_cell.resize(slot + 1, (0, 0, false));
+        }
+        let prev = self.vehicle_owner_cell[slot];
+        self.vehicle_owner_cell[slot] = (entity.generation, key.0, key.1);
+        if prev.0 == entity.generation {
+            Some((prev.1, prev.2))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn take_vehicle_slot(&mut self, entity: GenerationalId) -> Option<(u16, bool)> {
+        let slot = entity.index as usize;
+        let entry = self.vehicle_owner_cell.get_mut(slot)?;
+        if entry.0 == entity.generation {
+            let prev = (entry.1, entry.2);
+            *entry = (0, 0, false);
+            Some(prev)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn set_infantry_slot(
+        &mut self,
+        entity: GenerationalId,
+        slot_val: (u16, bool, u8),
+    ) -> Option<(u16, bool, u8)> {
+        let slot = entity.index as usize;
+        if slot >= self.infantry_owner_slot.len() {
+            self.infantry_owner_slot.resize(slot + 1, (0, 0, false, 0));
+        }
+        let prev = self.infantry_owner_slot[slot];
+        self.infantry_owner_slot[slot] = (entity.generation, slot_val.0, slot_val.1, slot_val.2);
+        if prev.0 == entity.generation {
+            Some((prev.1, prev.2, prev.3))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn take_infantry_slot(&mut self, entity: GenerationalId) -> Option<(u16, bool, u8)> {
+        let slot = entity.index as usize;
+        let entry = self.infantry_owner_slot.get_mut(slot)?;
+        if entry.0 == entity.generation {
+            let prev = (entry.1, entry.2, entry.3);
+            *entry = (0, 0, false, 0);
+            Some(prev)
+        } else {
+            None
+        }
     }
 
     pub fn try_reserve_vehicle(
@@ -495,13 +559,13 @@ impl CellReservations {
         let key = (Self::pack(cell), on_bridge);
         if let Some(&owner) = self.vehicles.get(&key) {
             if owner == entity {
-                self.vehicle_owner_cell.insert(entity.to_u64(), key);
+                let _ = self.set_vehicle_slot(entity, key);
                 return true;
             }
             return false;
         }
         // Atomically transfer reservation from any previously held cell to avoid ghost locks.
-        if let Some(prev_key) = self.vehicle_owner_cell.insert(entity.to_u64(), key) {
+        if let Some(prev_key) = self.set_vehicle_slot(entity, key) {
             if prev_key != key && self.vehicles.get(&prev_key) == Some(&entity) {
                 self.vehicles.remove(&prev_key);
             }
@@ -515,8 +579,11 @@ impl CellReservations {
         if self.vehicles.get(&key) == Some(&entity) {
             self.vehicles.remove(&key);
         }
-        if self.vehicle_owner_cell.get(&entity.to_u64()) == Some(&key) {
-            self.vehicle_owner_cell.remove(&entity.to_u64());
+        let slot = entity.index as usize;
+        if let Some(entry) = self.vehicle_owner_cell.get_mut(slot) {
+            if entry.0 == entity.generation && (entry.1, entry.2) == key {
+                *entry = (0, 0, false);
+            }
         }
     }
 
@@ -600,9 +667,7 @@ impl CellReservations {
         };
 
         let new_slot = (key.0, key.1, chosen as u8);
-        if let Some((old_pack, old_br, old_sc_raw)) =
-            self.infantry_owner_slot.insert(entity.to_u64(), new_slot)
-        {
+        if let Some((old_pack, old_br, old_sc_raw)) = self.set_infantry_slot(entity, new_slot) {
             if (old_pack, old_br) != key {
                 if let Some(old_sc) = SubCell::from_index(old_sc_raw) {
                     self.release_subcell_by_key((old_pack, old_br), old_sc, entity);
@@ -621,21 +686,26 @@ impl CellReservations {
     ) {
         let key = (Self::pack(cell), on_bridge);
         self.release_subcell_by_key(key, subcell, entity);
-        if self.infantry_owner_slot.get(&entity.to_u64()) == Some(&(key.0, key.1, subcell as u8)) {
-            self.infantry_owner_slot.remove(&entity.to_u64());
+        let slot = entity.index as usize;
+        if let Some(entry) = self.infantry_owner_slot.get_mut(slot) {
+            if entry.0 == entity.generation
+                && entry.1 == key.0
+                && entry.2 == key.1
+                && entry.3 == subcell as u8
+            {
+                *entry = (0, 0, false, 0);
+            }
         }
     }
 
     /// Removes all vehicle or infantry reservations held by `entity` anywhere on the map.
     pub fn release_all_for_entity(&mut self, cell: CellCoord, entity: GenerationalId) {
-        if let Some(prev_key) = self.vehicle_owner_cell.remove(&entity.to_u64()) {
+        if let Some(prev_key) = self.take_vehicle_slot(entity) {
             if self.vehicles.get(&prev_key) == Some(&entity) {
                 self.vehicles.remove(&prev_key);
             }
         }
-        if let Some((old_pack, old_br, old_sc_raw)) =
-            self.infantry_owner_slot.remove(&entity.to_u64())
-        {
+        if let Some((old_pack, old_br, old_sc_raw)) = self.take_infantry_slot(entity) {
             if let Some(old_sc) = SubCell::from_index(old_sc_raw) {
                 self.release_subcell_by_key((old_pack, old_br), old_sc, entity);
             }
