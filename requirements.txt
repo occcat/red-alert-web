@@ -1,0 +1,4 @@
+# Optional offline media transcoding & native Zstd acceleration for tools/build_assets.py and tools/build_pack.py.
+# Both scripts gracefully fall back to pure-Python stdlib implementations when these packages are absent.
+imageio-ffmpeg==0.6.0
+zstandard==0.23.0
