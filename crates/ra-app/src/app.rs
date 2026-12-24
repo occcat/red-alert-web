@@ -26,7 +26,8 @@ use ra_net::{
 use ra_path::{BridgeKind, PassabilityGrid, TerrainKind};
 use ra_render::SpriteInstance;
 use ra_sim::{
-    CrateEffectKind, ProductionQueueKind, SimCommand, SimEvent, SimWorld, UNIT_FLAG_BUILDING,
+    can_place_building_at, CrateEffectKind, ProductionQueueKind, SimCommand, SimEvent, SimWorld,
+    UNIT_FLAG_BUILDING,
 };
 use serde::{Deserialize, Serialize};
 
@@ -37,10 +38,18 @@ use crate::editions::{
     SFX_EVA_SW_READY, SFX_EVA_UNIT_READY, SFX_EVA_VICTORY, SFX_EXPLOSION, SFX_SUPERWEAPON,
     SFX_UI_CLICK, SFX_UNIT_MOVE, SFX_UNIT_SELECT,
 };
-use crate::visuals::{radar_px_to_cell, screen_to_world_lepton, TacticalVisuals};
+use crate::visuals::{
+    building_top_cell_anchor_px, radar_px_to_cell, screen_to_world_lepton, PlacementPreview,
+    TacticalVisuals,
+};
 
 const DEFAULT_MAP_W: u16 = 64;
 const DEFAULT_MAP_H: u16 = 64;
+const PAN_LEFT: u8 = 1 << 0;
+const PAN_RIGHT: u8 = 1 << 1;
+const PAN_UP: u8 = 1 << 2;
+const PAN_DOWN: u8 = 1 << 3;
+const BUILD_RADIUS_CELLS: u32 = 12;
 const RA2PACK1_MAGIC: &[u8; 8] = b"RA2PACK1";
 const RA2PACK1_MAX_ENTRIES: usize = 65_536;
 const MAX_ZSTD_UNPACK_BYTES: u64 = 64 * 1024 * 1024;
@@ -149,6 +158,12 @@ pub struct AppStateSnapshot {
     pub enemy_count: usize,
     pub selected_count: usize,
     pub selected_types: Vec<String>,
+    pub selected_building_count: usize,
+    pub can_sell_or_repair: bool,
+    pub placement_active: bool,
+    pub placement_queue: i32,
+    pub placement_building_id: String,
+    pub attack_move_armed: bool,
     pub mission_name: String,
     pub mission_subtitle: String,
     pub mission_outcome: String,
@@ -213,7 +228,12 @@ pub struct GameApp {
     pending_commands: Vec<SimCommand>,
     marquee_start: Option<[i32; 2]>,
     marquee_cur: Option<[i32; 2]>,
+    hover_px: Option<[i32; 2]>,
     middle_drag_last: Option<[i32; 2]>,
+    pending_placement: Option<ProductionQueueKind>,
+    held_pan_mask: u8,
+    panned_in_render_since_tick: bool,
+    last_combat_alert_tick: u32,
     attack_move_armed: bool,
 
     pub paused: bool,
@@ -288,7 +308,12 @@ impl GameApp {
             pending_commands: Vec::new(),
             marquee_start: None,
             marquee_cur: None,
+            hover_px: None,
             middle_drag_last: None,
+            pending_placement: None,
+            held_pan_mask: 0,
+            panned_in_render_since_tick: false,
+            last_combat_alert_tick: 0,
             attack_move_armed: false,
             paused: false,
             debug_overlay: false,
@@ -316,6 +341,14 @@ impl GameApp {
         };
         app.start_skirmish(0, 0);
         app
+    }
+
+    /// Resizes the active viewport & software framebuffer (`320..=1600` × `200..=1080`,
+    /// even-aligned) without resetting the live match.
+    pub fn resize_viewport(&mut self, width: u32, height: u32) {
+        let _ = self.visuals.resize_viewport(width, height);
+        self.sync_audio_listener();
+        self.state_dirty = true;
     }
 
     /// Hot-switches between `ra2` / `roc` / `yr` / `mo` immediately while keeping mounted VFS overlays.
@@ -707,14 +740,10 @@ impl GameApp {
             let _ = world.place_building_direct(yard, h0, CellCoord::new(14, 30), fw, fh);
         }
 
-        // Spawn player vanguard units on open grass south of the War Factory and select them.
-        let mut initial_sel = Vec::new();
+        // Spawn player vanguard units on open grass south of the War Factory.
         for (k, u_type) in p_roster.vanguard.iter().enumerate() {
             let c = CellCoord::new(25 + (k as i16 % 3) * 2, 26 + (k as i16 / 3) * 2);
-            let id = world.spawn_unit(u_type, h0, c.to_lepton_center(0));
-            if id.is_valid() {
-                initial_sel.push(id);
-            }
+            let _ = world.spawn_unit(u_type, h0, c.to_lepton_center(0));
         }
 
         // Spawn enemy base + vanguard cleanly across the central river/bridges (SE interior).
@@ -758,8 +787,14 @@ impl GameApp {
 
         self.world = world;
         self.scheduler = TriggerBucketScheduler::new();
-        self.selected_units = initial_sel;
+        self.selected_units.clear();
         self.pending_commands.clear();
+        self.pending_placement = None;
+        self.attack_move_armed = false;
+        self.marquee_start = None;
+        self.marquee_cur = None;
+        self.held_pan_mask = 0;
+        self.last_combat_alert_tick = 0;
         self.lockstep = None;
 
         // Configure house colors & center camera inside playable 64x64 interior (zero black void).
@@ -848,11 +883,18 @@ impl GameApp {
             }
             // Pointer Down
             1 => {
+                self.hover_px = Some([x, y]);
                 if button == 0 {
-                    if self.attack_move_armed && !self.selected_units.is_empty() {
+                    if let Some(queue) = self.pending_placement {
+                        self.try_place_pending_building_at_px(queue, x, y);
+                        self.state_dirty = true;
+                        return;
+                    }
+                    if self.attack_move_armed && self.has_selected_friendly_mobile_units() {
                         let dest = screen_to_world_lepton(&self.visuals.camera, x, y);
+                        let mobile = self.selected_friendly_mobile_units();
                         self.pending_commands.push(SimCommand::AttackMove {
-                            units: self.selected_units.clone(),
+                            units: mobile,
                             dest,
                         });
                         self.attack_move_armed = false;
@@ -864,13 +906,29 @@ impl GameApp {
                 } else if button == 1 {
                     self.middle_drag_last = Some([x, y]);
                 } else if button == 2 {
-                    self.issue_right_click_order(x, y, shift);
+                    if self.pending_placement.is_some() {
+                        self.pending_placement = None;
+                        let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
+                        self.set_subtitle(
+                            "TXT_PLACE_CANCEL",
+                            String::from("已取消建筑选址模式。"),
+                            90,
+                        );
+                    } else if self.attack_move_armed {
+                        self.attack_move_armed = false;
+                        let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
+                    } else {
+                        self.issue_right_click_order(x, y, shift);
+                    }
                 }
+                self.state_dirty = true;
             }
-            // Pointer Move
+            // Pointer Move (also tracks hover cursor even when `button == 0`)
             0 => {
+                self.hover_px = Some([x, y]);
                 if self.marquee_start.is_some() {
                     self.marquee_cur = Some([x, y]);
+                    self.state_dirty = true;
                 }
                 if let Some(prev) = self.middle_drag_last {
                     let dx = prev[0] - x;
@@ -879,10 +937,12 @@ impl GameApp {
                     self.visuals.camera.snap_to_target();
                     self.middle_drag_last = Some([x, y]);
                     self.sync_audio_listener();
+                    self.state_dirty = true;
                 }
             }
             // Pointer Up
             2 => {
+                self.hover_px = Some([x, y]);
                 if button == 0 {
                     if let Some(start) = self.marquee_start.take() {
                         let end = self.marquee_cur.take().unwrap_or([x, y]);
@@ -891,58 +951,111 @@ impl GameApp {
                 } else if button == 1 {
                     self.middle_drag_last = None;
                 }
+                self.state_dirty = true;
             }
             // Wheel -> vertical camera nudge
             3 => {
                 self.visuals.camera.pan_delta_px(0, y.clamp(-120, 120));
                 self.visuals.camera.snap_to_target();
                 self.sync_audio_listener();
+                self.state_dirty = true;
             }
             _ => {}
         }
-        self.state_dirty = true;
     }
 
-    /// Handles keyboard input (`code` = ASCII/VK keycode, `pressed`, `mods`: 1=Shift, 2=Ctrl).
+    /// Handles keyboard input (`code` = ASCII/VK keycode, `pressed`, `mods`: 1=Shift, 2=Ctrl, 4=Alt).
+    ///
+    /// Maintains a held-key camera pan mask (`W/A/S/D` & Arrow keys) without ever hijacking
+    /// `W`/`A`/`S`/`D` for unit commands unless modified (`Alt+A`), alongside dedicated
+    /// non-conflicting command keys (`Q`=Attack-Move, `X`=Stop, `F`=Deploy, `Esc`=Cancel).
     pub fn handle_key(&mut self, code: u32, pressed: bool, mods: u32) {
+        // Explicit blur / release-all signal (`code == 0, pressed == false`).
+        if code == 0 && !pressed {
+            self.held_pan_mask = 0;
+            return;
+        }
+
+        // Camera pan keys (Arrows + WASD) handle BOTH `pressed == true` and `pressed == false`.
+        let pan_bit = match code {
+            37 => Some(PAN_LEFT),
+            38 | 87 => Some(PAN_UP),
+            39 | 68 => Some(PAN_RIGHT),
+            40 | 83 => Some(PAN_DOWN),
+            65 => {
+                if (mods & 4) != 0 {
+                    if pressed && self.has_selected_friendly_mobile_units() {
+                        self.attack_move_armed = true;
+                        self.pending_placement = None;
+                        self.state_dirty = true;
+                    } else if !pressed {
+                        self.held_pan_mask &= !PAN_LEFT;
+                    }
+                    return;
+                }
+                Some(PAN_LEFT)
+            }
+            _ => None,
+        };
+        if let Some(bit) = pan_bit {
+            if pressed {
+                let was_held = (self.held_pan_mask & bit) != 0;
+                self.held_pan_mask |= bit;
+                if !was_held {
+                    let nudge = if (mods & 1) != 0 { 40 } else { 24 };
+                    let (dx, dy) = match bit {
+                        PAN_LEFT => (-nudge, 0),
+                        PAN_RIGHT => (nudge, 0),
+                        PAN_UP => (0, -nudge),
+                        PAN_DOWN => (0, nudge),
+                        _ => (0, 0),
+                    };
+                    self.visuals.camera.pan_delta_px(dx, dy);
+                    self.visuals.camera.snap_to_target();
+                    self.sync_audio_listener();
+                    self.state_dirty = true;
+                }
+            } else {
+                self.held_pan_mask &= !bit;
+            }
+            return;
+        }
+
         if !pressed {
             return;
         }
         let ctrl = (mods & 2) != 0;
-        let pan_step = 48;
         match code {
-            // Arrow keys & WASD camera pan
-            37 | 65 => {
-                if code == 65 && !self.selected_units.is_empty() && (mods & 4) != 0 {
-                    self.attack_move_armed = true;
+            // Escape (27) -> cancel placement / attack-move / marquee, or clear selection
+            27 => {
+                if self.pending_placement.is_some() {
+                    self.pending_placement = None;
+                    let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
+                } else if self.attack_move_armed {
+                    self.attack_move_armed = false;
+                    let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
+                } else if self.marquee_start.is_some() {
+                    self.marquee_start = None;
+                    self.marquee_cur = None;
                 } else {
-                    self.visuals.camera.pan_delta_px(-pan_step, 0);
-                    self.visuals.camera.snap_to_target();
-                    self.sync_audio_listener();
+                    self.selected_units.clear();
                 }
             }
-            38 | 87 => {
-                self.visuals.camera.pan_delta_px(0, -pan_step);
-                self.visuals.camera.snap_to_target();
-                self.sync_audio_listener();
-            }
-            39 | 68 => {
-                if code == 68 && !self.selected_units.is_empty() {
-                    self.deploy_selected_units();
-                } else {
-                    self.visuals.camera.pan_delta_px(pan_step, 0);
-                    self.visuals.camera.snap_to_target();
-                    self.sync_audio_listener();
+            // 'Q' (81) -> Arm Attack-Move
+            81 => {
+                if self.has_selected_friendly_mobile_units() {
+                    self.attack_move_armed = !self.attack_move_armed;
+                    self.pending_placement = None;
+                    let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
                 }
             }
-            40 | 83 => {
-                if code == 83 && !self.selected_units.is_empty() {
-                    self.stop_selected_units();
-                } else {
-                    self.visuals.camera.pan_delta_px(0, pan_step);
-                    self.visuals.camera.snap_to_target();
-                    self.sync_audio_listener();
-                }
+            // 'X' (88) -> Stop selected units
+            88 => {
+                self.stop_selected_units();
+            }
+            // 'F' (70) -> Deploy selected units
+            70 => {
+                self.deploy_selected_units();
             }
             // Control groups `0..9` (ASCII 48..=57)
             48..=57 => {
@@ -1012,16 +1125,46 @@ impl GameApp {
                 }
                 0
             }
-            // 1: Place ready building near player base
+            // 1: Place ready building (`arg1 == 0`: interactive placement cursor, `arg1 == 1`: legacy auto-place)
             1 => {
                 let q = queue_kind_from_u32(arg0);
-                let origin = self.find_build_spot_near_base();
-                self.pending_commands.push(SimCommand::PlaceBuilding {
-                    house_id: self.player_house,
-                    queue: q,
-                    origin,
-                });
+                let Some(ready_id) = self.ready_building_id(q) else {
+                    self.pending_placement = None;
+                    self.state_dirty = true;
+                    return 0;
+                };
+                if arg1 == 1 {
+                    self.pending_placement = None;
+                    let (fw, fh) = building_foundation_for(&self.art, &self.rules, &ready_id);
+                    let origin = self.find_build_spot_near_base(fw, fh);
+                    self.pending_commands.push(SimCommand::PlaceBuilding {
+                        house_id: self.player_house,
+                        queue: q,
+                        origin,
+                    });
+                    let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
+                    self.state_dirty = true;
+                    return 1;
+                }
+                if self.pending_placement == Some(q) {
+                    self.pending_placement = None;
+                    let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
+                    self.state_dirty = true;
+                    return 0;
+                }
+                self.pending_placement = Some(q);
+                self.attack_move_armed = false;
+                self.marquee_start = None;
+                self.marquee_cur = None;
                 let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
+                self.set_subtitle(
+                    "TXT_PLACE_BUILDING",
+                    format!(
+                        "选址放置 {}：移动鼠标在绿格处左键落子，右键或 Esc 取消。",
+                        self.resolve_display_name(&ready_id)
+                    ),
+                    180,
+                );
                 self.state_dirty = true;
                 1
             }
@@ -1213,19 +1356,55 @@ impl GameApp {
                     self.center_camera_on_player_base();
                     1
                 }
-                // 15: Pan camera by signed 16-bit packed `(dx, dy)` in `arg1`
+                // 15: ToggleRepair on selected friendly building(s)
                 15 => {
+                    let buildings = self.selected_friendly_buildings();
+                    if buildings.is_empty() {
+                        return 0;
+                    }
+                    let count = buildings.len() as u32;
+                    for building in buildings {
+                        self.pending_commands.push(SimCommand::ToggleRepair {
+                            house_id: self.player_house,
+                            building,
+                        });
+                    }
+                    let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
+                    self.push_eva_log(String::from("建筑指令：切换选中建筑维修状态"));
+                    self.state_dirty = true;
+                    count
+                }
+                // 16: Sell selected friendly building(s)
+                16 => {
+                    let buildings = self.selected_friendly_buildings();
+                    if buildings.is_empty() {
+                        return 0;
+                    }
+                    let count = buildings.len() as u32;
+                    for building in buildings {
+                        self.pending_commands.push(SimCommand::SellBuilding {
+                            house_id: self.player_house,
+                            building,
+                        });
+                    }
+                    let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
+                    self.push_eva_log(String::from("建筑指令：正在变卖选中建筑"));
+                    self.state_dirty = true;
+                    count
+                }
+                // 17: Test EVA audio cue
+                17 => {
+                    self.queue_eva_cue(SFX_EVA_ONLINE, EvaPriority::High, "EVA_ONLINE");
+                    1
+                }
+                // 18: Pan camera by signed 16-bit packed `(dx, dy)` in `arg1`
+                18 => {
                     let dx = (arg1 & 0xFFFF) as i16 as i32;
                     let dy = ((arg1 >> 16) & 0xFFFF) as i16 as i32;
                     self.visuals.camera.pan_delta_px(dx, dy);
                     self.visuals.camera.snap_to_target();
                     self.sync_audio_listener();
                     self.state_dirty = true;
-                    1
-                }
-                // 16: Test EVA audio cue
-                16 => {
-                    self.queue_eva_cue(SFX_EVA_ONLINE, EvaPriority::High, "EVA_ONLINE");
                     1
                 }
                 _ => 0,
@@ -1286,9 +1465,21 @@ impl GameApp {
             }
         }
 
-        // Prune dead units from selection.
+        // Prune dead units from selection & clear stale placement cursor if queue is no longer ready.
         self.selected_units
             .retain(|&id| self.world.entity_exists(id));
+        if let Some(q) = self.pending_placement {
+            if self.ready_building_id(q).is_none() {
+                self.pending_placement = None;
+            }
+        }
+        if !self.has_selected_friendly_mobile_units() {
+            self.attack_move_armed = false;
+        }
+        if self.held_pan_mask != 0 && !self.panned_in_render_since_tick {
+            self.advance_held_camera_pan(16);
+        }
+        self.panned_in_render_since_tick = false;
 
         // 6. Drain SimEvents into AudioMixer, Radar pings, and HUD subtitle ticker.
         let events = self.world.events.drain();
@@ -1418,12 +1609,18 @@ impl GameApp {
     /// Renders the current frame into the internal `RGBA8` framebuffer + GPU `SpriteInstance` list
     /// + `128×128` radar minimap, returning the `RGBA8` slice.
     pub fn render_frame_rgba8(&mut self, alpha_q16: u16) -> &[u8] {
+        if self.held_pan_mask != 0 {
+            self.advance_held_camera_pan(12);
+            self.panned_in_render_since_tick = true;
+        }
         let marquee = self.marquee_start.zip(self.marquee_cur);
+        let placement = self.active_placement_preview();
         self.visuals.render_world(
             &self.world,
             self.player_house,
             &self.selected_units,
             marquee,
+            placement,
             alpha_q16,
             self.shroud_revealed,
             self.debug_overlay,
@@ -1633,6 +1830,17 @@ impl GameApp {
             self.build_items_dirty = false;
         }
 
+        let selected_building_count = self.selected_building_count();
+        let can_sell_or_repair = !self.selected_friendly_buildings().is_empty();
+        let (placement_active, placement_queue, placement_building_id) =
+            match self.pending_placement {
+                Some(q) => match self.ready_building_id(q) {
+                    Some(id) => (true, q.index() as i32, id),
+                    None => (false, -1, String::new()),
+                },
+                None => (false, -1, String::new()),
+            };
+
         let snap = AppStateSnapshot {
             engine_version: ra_core::ENGINE_VERSION.to_owned(),
             edition: self.edition.slug().to_owned(),
@@ -1659,6 +1867,12 @@ impl GameApp {
             enemy_count: self.world.house_unit_count(self.enemy_house),
             selected_count: self.selected_units.len(),
             selected_types,
+            selected_building_count,
+            can_sell_or_repair,
+            placement_active,
+            placement_queue,
+            placement_building_id,
+            attack_move_armed: self.attack_move_armed,
             mission_name,
             mission_subtitle,
             mission_outcome: outcome_str.to_owned(),
@@ -1939,9 +2153,32 @@ impl GameApp {
     fn process_sim_events(&mut self, events: &[SimEvent]) {
         for ev in events {
             match ev {
-                SimEvent::ProjectileImpact { coord, .. } => {
+                SimEvent::ProjectileImpact {
+                    coord, owner_house, ..
+                } => {
                     self.audio
                         .queue_spatial(self.world.tick, 0, SFX_CANNON_FIRE, *coord);
+                    self.visuals.push_impact_fx(*coord, *owner_house, false);
+                    if *owner_house != self.player_house && self.player_asset_near(*coord, 3 * 256)
+                    {
+                        self.visuals
+                            .push_radar_ping(coord.to_cell(), [255, 110, 48, 255], 45);
+                        let off_screen = !self.is_world_coord_on_screen(*coord);
+                        if self.world.tick.saturating_sub(self.last_combat_alert_tick) >= 90
+                            || (off_screen
+                                && self.world.tick.saturating_sub(self.last_combat_alert_tick)
+                                    >= 45)
+                        {
+                            self.last_combat_alert_tick = self.world.tick;
+                            let msg = if off_screen {
+                                String::from("警告：我方部队正在交火！（屏幕外遇袭，点击雷达定位）")
+                            } else {
+                                String::from("警告：我方部队正在交火！")
+                            };
+                            self.push_eva_log(msg.clone());
+                            self.set_subtitle("EVA_UNDER_ATTACK", msg, 120);
+                        }
+                    }
                 }
                 SimEvent::UnitDestroyed {
                     coord,
@@ -1951,14 +2188,16 @@ impl GameApp {
                 } => {
                     self.audio
                         .queue_spatial(self.world.tick, 1, SFX_EXPLOSION, *coord);
+                    self.visuals.push_impact_fx(*coord, *house, true);
                     if *house == self.player_house {
                         self.build_items_dirty = true;
                         self.visuals
-                            .push_radar_ping(coord.to_cell(), [255, 64, 64, 255], 45);
-                        self.push_eva_log(format!(
-                            "战损警报：{} 被摧毁",
-                            self.resolve_display_name(type_id)
-                        ));
+                            .push_radar_ping(coord.to_cell(), [255, 64, 64, 255], 60);
+                        let msg = format!("我方单位阵亡：{}", self.resolve_display_name(type_id));
+                        self.push_eva_log(msg.clone());
+                        if !self.is_world_coord_on_screen(*coord) {
+                            self.set_subtitle("EVA_UNIT_LOST", msg, 120);
+                        }
                     }
                 }
                 SimEvent::UnitSpawned { house, type_id, .. } => {
@@ -2058,19 +2297,120 @@ impl GameApp {
     }
 
     fn select_units_in_screen_rect(&mut self, a: [i32; 2], b: [i32; 2], additive: bool) {
+        let is_click = (a[0] - b[0]).abs() < 6 && (a[1] - b[1]).abs() < 6;
+        let [ox, oy] = self.visuals.camera.origin_px();
+
+        if is_click {
+            let cx = b[0];
+            let cy = b[1];
+
+            // 1. Single-click prioritizes friendly mobile unit directly under cursor.
+            let mut best_mobile: Option<(i32, GenerationalId)> = None;
+            for idx in 0..self.world.units.len() {
+                if !self.world.units.is_alive(idx)
+                    || self.world.units.house_id[idx] != self.player_house
+                    || self.world.units.has_flag(idx, UNIT_FLAG_BUILDING)
+                {
+                    continue;
+                }
+                let sp = world_to_screen_px(self.world.units.coord_at(idx));
+                let dx = sp.x - ox - cx;
+                let dy = sp.y - oy - cy;
+                let dist_sq = dx * dx + dy * dy;
+                if dist_sq <= 18 * 18 && best_mobile.is_none_or(|(bd, _)| dist_sq < bd) {
+                    best_mobile = Some((dist_sq, self.world.units.id_at(idx)));
+                }
+            }
+            if let Some((_, id)) = best_mobile {
+                if !additive {
+                    self.selected_units.clear();
+                }
+                if !self.selected_units.contains(&id) {
+                    self.selected_units.push(id);
+                }
+                let _ = self.audio.play_ui(self.world.tick, SFX_UNIT_SELECT);
+                return;
+            }
+
+            // 2. Otherwise allow left-clicking any visible building (friendly or enemy).
+            let mut best_building: Option<(bool, i32, GenerationalId)> = None;
+            let house_vis = self.world.house(self.player_house);
+            for idx in 0..self.world.units.len() {
+                if !self.world.units.is_alive(idx)
+                    || !self.world.units.has_flag(idx, UNIT_FLAG_BUILDING)
+                {
+                    continue;
+                }
+                let house = self.world.units.house_id[idx];
+                let coord = self.world.units.coord_at(idx);
+                if house != self.player_house
+                    && !self.shroud_revealed
+                    && !house_vis.is_some_and(|h| h.fog_visible.is_set(coord.to_cell()))
+                {
+                    continue;
+                }
+                let fw = self
+                    .world
+                    .cold
+                    .foundation_w
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(2)
+                    .max(1);
+                let fh = self
+                    .world
+                    .cold
+                    .foundation_h
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(2)
+                    .max(1);
+                let sp = world_to_screen_px(coord);
+                let anchor = building_top_cell_anchor_px(fw, fh);
+                let bx = sp.x - ox + i32::from(anchor[0]) / 2;
+                let by = sp.y - oy + i32::from(anchor[1]) / 3;
+                let half_w = (i32::from(fw) + i32::from(fh)) * 12 + 12;
+                let half_h = (i32::from(fw) + i32::from(fh)) * 9 + 14;
+                let dx = (bx - cx).abs();
+                let dy = (by - cy).abs();
+                if dx <= half_w && dy <= half_h {
+                    let is_friendly = house == self.player_house;
+                    let dist_sq = dx * dx + dy * dy;
+                    let better = match best_building {
+                        None => true,
+                        Some((bf, bd, _)) => {
+                            (is_friendly && !bf) || (is_friendly == bf && dist_sq < bd)
+                        }
+                    };
+                    if better {
+                        best_building = Some((is_friendly, dist_sq, self.world.units.id_at(idx)));
+                    }
+                }
+            }
+            if !additive {
+                self.selected_units.clear();
+            }
+            if let Some((_, _, id)) = best_building {
+                if !self.selected_units.contains(&id) {
+                    self.selected_units.push(id);
+                }
+                let _ = self.audio.play_ui(self.world.tick, SFX_UNIT_SELECT);
+            }
+            return;
+        }
+
+        // Drag-marquee (>= 6px): prioritize friendly mobile combat units; select friendly
+        // buildings only if no friendly mobile units are inside the box.
         let min_x = a[0].min(b[0]) - 14;
         let max_x = a[0].max(b[0]) + 14;
         let min_y = a[1].min(b[1]) - 14;
         let max_y = a[1].max(b[1]) + 14;
-        let [ox, oy] = self.visuals.camera.origin_px();
 
-        if !additive {
-            self.selected_units.clear();
-        }
+        let mut mobile_hits = Vec::new();
+        let mut building_hits = Vec::new();
         for idx in 0..self.world.units.len() {
             if !self.world.units.is_alive(idx)
                 || self.world.units.house_id[idx] != self.player_house
-                || self.world.units.has_flag(idx, UNIT_FLAG_BUILDING)
             {
                 continue;
             }
@@ -2079,9 +2419,25 @@ impl GameApp {
             let sy = sp.y - oy;
             if sx >= min_x && sx <= max_x && sy >= min_y && sy <= max_y {
                 let id = self.world.units.id_at(idx);
-                if !self.selected_units.contains(&id) {
-                    self.selected_units.push(id);
+                if self.world.units.has_flag(idx, UNIT_FLAG_BUILDING) {
+                    building_hits.push(id);
+                } else {
+                    mobile_hits.push(id);
                 }
+            }
+        }
+
+        if !additive {
+            self.selected_units.clear();
+        }
+        let chosen = if !mobile_hits.is_empty() {
+            mobile_hits
+        } else {
+            building_hits
+        };
+        for id in chosen {
+            if !self.selected_units.contains(&id) {
+                self.selected_units.push(id);
             }
         }
         if !self.selected_units.is_empty() {
@@ -2093,6 +2449,12 @@ impl GameApp {
         if self.selected_units.is_empty() {
             return;
         }
+        let mobile_units = self.selected_friendly_mobile_units();
+        let friendly_buildings = self.selected_friendly_buildings();
+        if mobile_units.is_empty() && friendly_buildings.is_empty() {
+            return;
+        }
+
         let [ox, oy] = self.visuals.camera.origin_px();
         // Check if player right-clicked directly on an enemy unit or building.
         let mut clicked_enemy: Option<GenerationalId> = None;
@@ -2105,27 +2467,80 @@ impl GameApp {
             let sp = world_to_screen_px(self.world.units.coord_at(idx));
             let dx = (sp.x - ox - x).abs();
             let dy = (sp.y - oy - y).abs();
-            if dx <= 22 && dy <= 22 {
+            let radius = if self.world.units.has_flag(idx, UNIT_FLAG_BUILDING) {
+                34
+            } else {
+                22
+            };
+            if dx <= radius && dy <= radius {
                 clicked_enemy = Some(self.world.units.id_at(idx));
                 break;
             }
         }
 
+        if mobile_units.is_empty() {
+            // Only friendly buildings are selected.
+            if let Some(target) = clicked_enemy {
+                let armed_defenses: Vec<GenerationalId> = friendly_buildings
+                    .into_iter()
+                    .filter(|&id| {
+                        self.world
+                            .units
+                            .resolve_index(id)
+                            .is_some_and(|i| self.world.units.range_leptons[i] > 0)
+                    })
+                    .collect();
+                if !armed_defenses.is_empty() {
+                    self.pending_commands.push(SimCommand::AttackTarget {
+                        units: armed_defenses,
+                        target,
+                    });
+                    let _ = self.audio.play_ui(self.world.tick, SFX_UNIT_MOVE);
+                }
+                return;
+            }
+            let has_factory = friendly_buildings.iter().any(|&id| {
+                self.world
+                    .entity_type_name(id)
+                    .and_then(|name| self.rules.techno(name))
+                    .is_some_and(|t| t.factory.is_some())
+            });
+            if has_factory {
+                let raw_cell = screen_to_world_lepton(&self.visuals.camera, x, y).to_cell();
+                let cell = CellCoord::new(
+                    raw_cell
+                        .x
+                        .clamp(0, (self.world.grid.width().saturating_sub(1)) as i16),
+                    raw_cell
+                        .y
+                        .clamp(0, (self.world.grid.height().saturating_sub(1)) as i16),
+                );
+                self.pending_commands.push(SimCommand::SetRallyPoint {
+                    house_id: self.player_house,
+                    cell,
+                });
+                self.visuals.push_radar_ping(cell, [96, 240, 140, 255], 30);
+                let _ = self.audio.play_ui(self.world.tick, SFX_UNIT_MOVE);
+                self.push_eva_log(format!("集结点已设至 ({}, {})", cell.x, cell.y));
+            }
+            return;
+        }
+
         if let Some(target) = clicked_enemy {
             self.pending_commands.push(SimCommand::AttackTarget {
-                units: self.selected_units.clone(),
+                units: mobile_units,
                 target,
             });
         } else {
             let dest = screen_to_world_lepton(&self.visuals.camera, x, y);
             if attack_move {
                 self.pending_commands.push(SimCommand::AttackMove {
-                    units: self.selected_units.clone(),
+                    units: mobile_units,
                     dest,
                 });
             } else {
                 self.pending_commands.push(SimCommand::Move {
-                    units: self.selected_units.clone(),
+                    units: mobile_units,
                     dest,
                     on_bridge: false,
                     group_id: 1,
@@ -2136,16 +2551,17 @@ impl GameApp {
     }
 
     fn deploy_selected_units(&mut self) {
-        for &id in &self.selected_units {
-            self.pending_commands.push(SimCommand::Deploy { unit: id });
+        let mobile = self.selected_friendly_mobile_units();
+        for id in &mobile {
+            self.pending_commands.push(SimCommand::Deploy { unit: *id });
         }
-        if !self.selected_units.is_empty() {
+        if !mobile.is_empty() {
             let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
         }
     }
 
     fn stop_selected_units(&mut self) {
-        for &id in &self.selected_units {
+        for id in self.selected_friendly_mobile_units() {
             if let Some(pos) = self.world.entity_position(id) {
                 self.pending_commands.push(SimCommand::Move {
                     units: vec![id],
@@ -2172,6 +2588,189 @@ impl GameApp {
         }
     }
 
+    fn selected_friendly_mobile_units(&self) -> Vec<GenerationalId> {
+        self.selected_units
+            .iter()
+            .copied()
+            .filter(|&id| {
+                self.world.units.resolve_index(id).is_some_and(|idx| {
+                    self.world.units.house_id[idx] == self.player_house
+                        && !self.world.units.has_flag(idx, UNIT_FLAG_BUILDING)
+                })
+            })
+            .collect()
+    }
+
+    fn has_selected_friendly_mobile_units(&self) -> bool {
+        self.selected_units.iter().any(|&id| {
+            self.world.units.resolve_index(id).is_some_and(|idx| {
+                self.world.units.house_id[idx] == self.player_house
+                    && !self.world.units.has_flag(idx, UNIT_FLAG_BUILDING)
+            })
+        })
+    }
+
+    fn selected_friendly_buildings(&self) -> Vec<GenerationalId> {
+        self.selected_units
+            .iter()
+            .copied()
+            .filter(|&id| {
+                self.world.units.resolve_index(id).is_some_and(|idx| {
+                    self.world.units.house_id[idx] == self.player_house
+                        && self.world.units.has_flag(idx, UNIT_FLAG_BUILDING)
+                })
+            })
+            .collect()
+    }
+
+    fn selected_building_count(&self) -> usize {
+        self.selected_units
+            .iter()
+            .filter(|&&id| {
+                self.world
+                    .units
+                    .resolve_index(id)
+                    .is_some_and(|idx| self.world.units.has_flag(idx, UNIT_FLAG_BUILDING))
+            })
+            .count()
+    }
+
+    fn ready_building_id(&self, queue: ProductionQueueKind) -> Option<String> {
+        self.world
+            .house(self.player_house)
+            .and_then(|h| h.queues[queue.index()].ready_building().map(str::to_owned))
+    }
+
+    fn friendly_building_centers(&self) -> Vec<CellCoord> {
+        let mut out = Vec::new();
+        for idx in 0..self.world.units.len() {
+            if self.world.units.is_alive(idx)
+                && self.world.units.house_id[idx] == self.player_house
+                && self.world.units.has_flag(idx, UNIT_FLAG_BUILDING)
+            {
+                out.push(self.world.units.coord_at(idx).to_cell());
+            }
+        }
+        out
+    }
+
+    fn can_place_footprint_at(&self, origin: CellCoord, fw: u8, fh: u8) -> (bool, bool) {
+        let centers = self.friendly_building_centers();
+        let center_f = CellCoord::new(origin.x + i16::from(fw / 2), origin.y + i16::from(fh / 2));
+        let center_2 = CellCoord::new(origin.x + 1, origin.y + 1);
+        let in_build_radius = centers.is_empty()
+            || (centers
+                .iter()
+                .any(|&b| b.manhattan_distance(center_f) <= BUILD_RADIUS_CELLS)
+                && centers
+                    .iter()
+                    .any(|&b| b.manhattan_distance(center_2) <= BUILD_RADIUS_CELLS));
+        let valid = can_place_building_at(
+            &self.world.grid,
+            origin,
+            fw,
+            fh,
+            &centers,
+            BUILD_RADIUS_CELLS,
+        ) && can_place_building_at(
+            &self.world.grid,
+            origin,
+            2,
+            2,
+            &centers,
+            BUILD_RADIUS_CELLS,
+        );
+        (valid, in_build_radius)
+    }
+
+    fn active_placement_preview(&self) -> Option<PlacementPreview> {
+        let queue = self.pending_placement?;
+        let ready_id = self.ready_building_id(queue)?;
+        let (fw, fh) = building_foundation_for(&self.art, &self.rules, &ready_id);
+        let [hx, hy] = self.hover_px.unwrap_or([
+            (self.visuals.width / 2) as i32,
+            (self.visuals.height / 2) as i32,
+        ]);
+        let origin = screen_to_world_lepton(&self.visuals.camera, hx, hy).to_cell();
+        let (valid, in_build_radius) = self.can_place_footprint_at(origin, fw, fh);
+        Some(PlacementPreview {
+            origin,
+            width: fw,
+            height: fh,
+            valid,
+            in_build_radius,
+        })
+    }
+
+    fn try_place_pending_building_at_px(&mut self, queue: ProductionQueueKind, x: i32, y: i32) {
+        let Some(ready_id) = self.ready_building_id(queue) else {
+            self.pending_placement = None;
+            return;
+        };
+        let (fw, fh) = building_foundation_for(&self.art, &self.rules, &ready_id);
+        let origin = screen_to_world_lepton(&self.visuals.camera, x, y).to_cell();
+        let (valid, _) = self.can_place_footprint_at(origin, fw, fh);
+        if valid {
+            self.pending_commands.push(SimCommand::PlaceBuilding {
+                house_id: self.player_house,
+                queue,
+                origin,
+            });
+            self.pending_placement = None;
+            let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
+        } else {
+            let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
+            self.set_subtitle(
+                "TXT_PLACE_INVALID",
+                String::from("无法在此处部署：地形受阻或超出建造半径，请移至绿格处左键放置。"),
+                120,
+            );
+        }
+    }
+
+    fn advance_held_camera_pan(&mut self, step_px: i32) {
+        let mut dx = 0i32;
+        let mut dy = 0i32;
+        if (self.held_pan_mask & PAN_LEFT) != 0 {
+            dx -= step_px;
+        }
+        if (self.held_pan_mask & PAN_RIGHT) != 0 {
+            dx += step_px;
+        }
+        if (self.held_pan_mask & PAN_UP) != 0 {
+            dy -= step_px;
+        }
+        if (self.held_pan_mask & PAN_DOWN) != 0 {
+            dy += step_px;
+        }
+        if dx != 0 || dy != 0 {
+            self.visuals.camera.pan_delta_px(dx, dy);
+            self.visuals.camera.snap_to_target();
+            self.sync_audio_listener();
+            self.state_dirty = true;
+        }
+    }
+
+    fn is_world_coord_on_screen(&self, coord: ra_core::CoordStruct) -> bool {
+        let sp = world_to_screen_px(coord);
+        let [ox, oy] = self.visuals.camera.origin_px();
+        let sx = sp.x - ox;
+        let sy = sp.y - oy;
+        sx >= 0 && sy >= 0 && sx < self.visuals.width as i32 && sy < self.visuals.height as i32
+    }
+
+    fn player_asset_near(&self, coord: ra_core::CoordStruct, radius_leptons: u32) -> bool {
+        for idx in 0..self.world.units.len() {
+            if self.world.units.is_alive(idx)
+                && self.world.units.house_id[idx] == self.player_house
+                && self.world.units.coord_at(idx).distance_2d(coord) <= radius_leptons
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     fn center_camera_on_player_base(&mut self) {
         self.visuals
             .camera
@@ -2193,17 +2792,27 @@ impl GameApp {
         });
     }
 
-    fn find_build_spot_near_base(&self) -> CellCoord {
-        let base_spots = [
-            CellCoord::new(25, 29),
-            CellCoord::new(30, 19),
-            CellCoord::new(15, 21),
-            CellCoord::new(20, 28),
-            CellCoord::new(30, 25),
-            CellCoord::new(15, 16),
-        ];
-        let idx = (self.world.tick as usize) % base_spots.len();
-        base_spots[idx]
+    fn find_build_spot_near_base(&self, fw: u8, fh: u8) -> CellCoord {
+        let centers = self.friendly_building_centers();
+        let anchor = centers
+            .first()
+            .copied()
+            .unwrap_or_else(|| CellCoord::new(23, 23));
+        for radius in 2i16..=11i16 {
+            for dy in -radius..=radius {
+                for dx in -radius..=radius {
+                    if dx.abs() != radius && dy.abs() != radius {
+                        continue;
+                    }
+                    let c = CellCoord::new(anchor.x + dx, anchor.y + dy);
+                    let (valid, _) = self.can_place_footprint_at(c, fw, fh);
+                    if valid {
+                        return c;
+                    }
+                }
+            }
+        }
+        CellCoord::new(anchor.x + 4, anchor.y + 4)
     }
 
     fn boost_player_queues_and_sws(&mut self) {

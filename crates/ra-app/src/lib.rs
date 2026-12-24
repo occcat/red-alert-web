@@ -19,7 +19,7 @@ pub use editions::{
 pub use ra_core::ENGINE_VERSION;
 pub use visuals::{
     building_top_cell_anchor_px, cell_center_leptons, radar_px_to_cell, screen_to_world_lepton,
-    westwood_dir8_from_dir256, TacticalVisuals,
+    westwood_dir8_from_dir256, PlacementPreview, TacticalVisuals,
 };
 
 #[cfg(test)]
@@ -517,5 +517,156 @@ mod tests {
             !mo_ids.contains(&"GAPOWR"),
             "Foehn Guild1 sidebar must exclude Allied GAPOWR: {mo_ids:?}"
         );
+    }
+
+    #[test]
+    fn interactive_building_placement_building_selection_and_conflict_free_camera() {
+        use ra_core::{blake3_256, world_to_screen_px, CellCoord, SimWorldBridge};
+        use ra_sim::{UNIT_FLAG_BUILDING, UNIT_FLAG_REPAIRING};
+
+        let mut app = GameApp::new(EditionId::Ra2, 960, 540);
+        app.tick(5);
+
+        // 1. Dynamic viewport resize updates dimensions & framebuffer without resetting live tick.
+        let tick_before = app.world.tick;
+        app.resize_viewport(1281, 721);
+        assert_eq!((app.visuals.width, app.visuals.height), (1280, 720));
+        assert_eq!(app.render_frame_rgba8(0).len(), 1280 * 720 * 4);
+        assert_eq!(app.world.tick, tick_before);
+
+        // 2. Conflict-free WASD camera pan even with friendly mobile units selected!
+        let selected_n = app.handle_ui_command(4, 12, 0);
+        assert!(selected_n > 0);
+        let cam_before = app.visuals.camera.origin_px();
+        // Hold 'D' (68) & 'S' (83) — must pan camera, NOT deploy/stop units!
+        app.handle_key(68, true, 0);
+        app.handle_key(83, true, 0);
+        let _ = app.render_frame_rgba8(0);
+        let _ = app.render_frame_rgba8(0);
+        let cam_after = app.visuals.camera.origin_px();
+        assert!(
+            cam_after[0] > cam_before[0] && cam_after[1] > cam_before[1],
+            "holding D+S with units selected must pan camera SE: {cam_before:?} -> {cam_after:?}"
+        );
+        app.handle_key(68, false, 0);
+        app.handle_key(83, false, 0);
+        let cam_stopped = app.visuals.camera.origin_px();
+        let _ = app.render_frame_rgba8(0);
+        assert_eq!(app.visuals.camera.origin_px(), cam_stopped);
+
+        // 'Q' arms attack-move, 'Esc' cancels it.
+        app.handle_key(81, true, 0);
+        let snap_q: AppStateSnapshot = serde_json::from_str(app.state_json()).unwrap();
+        assert!(snap_q.attack_move_armed);
+        app.handle_key(27, true, 0);
+        let snap_esc: AppStateSnapshot = serde_json::from_str(app.state_json()).unwrap();
+        assert!(!snap_esc.attack_move_armed);
+
+        // Re-center on player base.
+        app.handle_key(72, true, 0);
+
+        // 3. Interactive building placement cursor preview + valid click placement + cancel.
+        let _ = app.handle_ui_command(4, 2, 0); // toggle instant build on
+        assert_eq!(app.handle_ui_command(0, 0, 0), 1); // queue first building (GAPOWR)
+        app.tick(3);
+        let snap_ready: AppStateSnapshot = serde_json::from_str(app.state_json()).unwrap();
+        assert!(
+            snap_ready.queues[0].ready,
+            "expected building queue 0 ready"
+        );
+
+        let baseline_hash = blake3_256(app.render_frame_rgba8(0));
+        assert_eq!(app.handle_ui_command(1, 0, 0), 1); // arm interactive placement mode
+        let snap_armed: AppStateSnapshot = serde_json::from_str(app.state_json()).unwrap();
+        assert!(snap_armed.placement_active);
+        assert_eq!(snap_armed.placement_queue, 0);
+        assert!(!snap_armed.placement_building_id.is_empty());
+
+        // Hover over a valid cell near base and confirm footprint preview changes rendered frame!
+        let valid_cell = CellCoord::new(17, 14);
+        let sp = world_to_screen_px(valid_cell.to_lepton_center(0));
+        let [ox, oy] = app.visuals.camera.origin_px();
+        let hover_x = sp.x - ox;
+        let hover_y = sp.y - oy;
+        app.handle_pointer(0, 0, hover_x, hover_y, 0);
+        let preview_hash = blake3_256(app.render_frame_rgba8(0));
+        assert_ne!(
+            preview_hash, baseline_hash,
+            "placement footprint preview must render visibly on battlefield"
+        );
+
+        // Right-click cancels placement mode cleanly.
+        app.handle_pointer(1, 2, hover_x, hover_y, 0);
+        let snap_cancel: AppStateSnapshot = serde_json::from_str(app.state_json()).unwrap();
+        assert!(!snap_cancel.placement_active);
+        assert_eq!(snap_cancel.placement_queue, -1);
+
+        // Re-arm and left-click on a valid open cell near base -> places building!
+        let buildings_before = (0..app.world.units.len())
+            .filter(|&i| {
+                app.world.units.is_alive(i)
+                    && app.world.units.house_id[i] == 0
+                    && app.world.units.has_flag(i, UNIT_FLAG_BUILDING)
+            })
+            .count();
+        assert_eq!(app.handle_ui_command(1, 0, 0), 1);
+        app.handle_pointer(0, 0, hover_x, hover_y, 0);
+        app.handle_pointer(1, 0, hover_x, hover_y, 0);
+        app.tick(2);
+        let buildings_after = (0..app.world.units.len())
+            .filter(|&i| {
+                app.world.units.is_alive(i)
+                    && app.world.units.house_id[i] == 0
+                    && app.world.units.has_flag(i, UNIT_FLAG_BUILDING)
+            })
+            .count();
+        assert_eq!(buildings_after, buildings_before + 1);
+        let snap_placed: AppStateSnapshot = serde_json::from_str(app.state_json()).unwrap();
+        assert!(!snap_placed.placement_active);
+
+        // 4. Left-click building selection -> SetRallyPoint, ToggleRepair (4,15), Sell (4,16).
+        let wf_idx = (0..app.world.units.len())
+            .find(|&i| {
+                app.world.units.is_alive(i)
+                    && app.world.units.house_id[i] == 0
+                    && app.world.units.has_flag(i, UNIT_FLAG_BUILDING)
+                    && app
+                        .world
+                        .entity_type_name(app.world.units.id_at(i))
+                        .is_some_and(|n| n.eq_ignore_ascii_case("GAWEAP"))
+            })
+            .expect("expected friendly War Factory");
+        let wf_id = app.world.units.id_at(wf_idx);
+        let wf_sp = world_to_screen_px(app.world.units.coord_at(wf_idx));
+        let [ox2, oy2] = app.visuals.camera.origin_px();
+        let wf_sx = wf_sp.x - ox2;
+        let wf_sy = wf_sp.y - oy2;
+        app.handle_pointer(1, 0, wf_sx, wf_sy, 0);
+        app.handle_pointer(2, 0, wf_sx, wf_sy, 0);
+        let snap_bldg: AppStateSnapshot = serde_json::from_str(app.state_json()).unwrap();
+        assert_eq!(snap_bldg.selected_building_count, 1);
+        assert!(snap_bldg.can_sell_or_repair);
+
+        // Right-clicking open ground while factory selected sets house rally point!
+        let rally_sp = world_to_screen_px(CellCoord::new(28, 28).to_lepton_center(0));
+        app.handle_pointer(1, 2, rally_sp.x - ox2, rally_sp.y - oy2, 0);
+        app.tick(1);
+        assert!(app.world.house(0).and_then(|h| h.rally_point).is_some());
+
+        // ToggleRepair (4, 15, 0) enables UNIT_FLAG_REPAIRING on a damaged selected building.
+        app.world.units.hp[wf_idx] = (app.world.units.hp[wf_idx] - 200).max(10);
+        let hp_before_repair = app.world.units.hp[wf_idx];
+        assert_eq!(app.handle_ui_command(4, 15, 0), 1);
+        app.tick(1);
+        assert!(app.world.units.has_flag(wf_idx, UNIT_FLAG_REPAIRING));
+        app.tick(10);
+        assert!(app.world.units.hp[wf_idx] >= hp_before_repair);
+
+        // Sell (4, 16, 0) sells the selected building and refunds credits.
+        let creds_pre_sell = app.world.house(0).unwrap().credits;
+        assert_eq!(app.handle_ui_command(4, 16, 0), 1);
+        app.tick(1);
+        assert!(!app.world.entity_exists(wf_id));
+        assert!(app.world.house(0).unwrap().credits > creds_pre_sell);
     }
 }

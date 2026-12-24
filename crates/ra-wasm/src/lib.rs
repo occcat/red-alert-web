@@ -131,6 +131,18 @@ pub extern "C" fn ra_init(edition_id: u32, width: u32, height: u32) {
     );
 }
 
+/// Dynamically resizes the active viewport & software framebuffer (`320..=1600` × `200..=1080`,
+/// even-aligned) without resetting the live match.
+#[no_mangle]
+pub extern "C" fn ra_resize_viewport(width: u32, height: u32) {
+    with_runtime(
+        |rt| {
+            rt.ensure_app().resize_viewport(width, height);
+        },
+        (),
+    );
+}
+
 /// Hot-switches between the 4 editions (`0=ra2, 1=roc, 2=yr, 3=mo`), returning the active edition ID.
 #[no_mangle]
 pub extern "C" fn ra_switch_edition(edition_id: u32) -> u32 {
@@ -571,6 +583,15 @@ mod tests {
         assert!(!alloc_ptr.is_null());
         // SAFETY: `alloc_ptr` was returned by `ra_alloc(128)` immediately above.
         unsafe { ra_dealloc(alloc_ptr, 128) };
+
+        // Dynamic viewport resize must update dimensions & framebuffer without resetting tick!
+        let tick_before_resize = ra_tick(0);
+        ra_resize_viewport(1281, 721);
+        assert_eq!(ra_canvas_width(), 1280);
+        assert_eq!(ra_canvas_height(), 720);
+        assert!(!ra_render_rgba(0).is_null());
+        assert_eq!(ra_framebuffer_len(), 1280 * 720 * 4);
+        assert_eq!(ra_tick(0), tick_before_resize);
     }
 
     #[test]

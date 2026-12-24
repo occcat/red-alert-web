@@ -129,12 +129,8 @@ impl DesktopWindowApp {
         surface_config.present_mode = wgpu::PresentMode::AutoVsync;
         surface.configure(&device, &surface_config);
 
-        self.app.visuals.width = w.clamp(160, 2560);
-        self.app.visuals.height = h.clamp(120, 1440);
-        self.app
-            .visuals
-            .camera
-            .set_viewport_size(w as i32, h as i32);
+        let (vp_w, vp_h) = aspect_fitted_viewport(w, h);
+        self.app.resize_viewport(vp_w, vp_h);
 
         let renderer = WgpuRenderer::new(&device, &queue, surface_config.format, &self.app);
         let backend_label = format!("{:?}", info.backend);
@@ -206,7 +202,15 @@ impl DesktopWindowApp {
         }
 
         if pressed && code == KeyCode::Escape {
-            event_loop.exit();
+            let snap_before = self.app.state_json().to_owned();
+            let has_active_mode = snap_before.contains("\"placement_active\":true")
+                || snap_before.contains("\"attack_move_armed\":true")
+                || !snap_before.contains("\"selected_count\":0");
+            if has_active_mode {
+                self.app.handle_key(27, true, self.mods_bits());
+            } else {
+                event_loop.exit();
+            }
             return;
         }
 
@@ -302,8 +306,8 @@ impl DesktopWindowApp {
             &gpu.queue,
             &mut encoder,
             &view,
-            gpu.surface_config.width,
-            gpu.surface_config.height,
+            self.app.visuals.width,
+            self.app.visuals.height,
             &self.app,
             time_sec,
         );
@@ -340,20 +344,31 @@ impl ApplicationHandler for DesktopWindowApp {
                         gpu.surface_config.height = size.height;
                         gpu.surface.configure(&gpu.device, &gpu.surface_config);
                     }
-                    self.app.visuals.width = size.width.clamp(160, 2560);
-                    self.app.visuals.height = size.height.clamp(120, 1440);
-                    self.app
-                        .visuals
-                        .camera
-                        .set_viewport_size(size.width as i32, size.height as i32);
+                    let (vp_w, vp_h) = aspect_fitted_viewport(size.width, size.height);
+                    self.app.resize_viewport(vp_w, vp_h);
                 }
+            }
+            WindowEvent::Focused(false) => {
+                self.app.handle_key(0, false, 0);
             }
             WindowEvent::ModifiersChanged(mods) => {
                 self.modifiers = mods.state();
             }
             WindowEvent::CursorMoved { position, .. } => {
-                let x = position.x.round() as i32;
-                let y = position.y.round() as i32;
+                let (surface_w, surface_h) = self
+                    .gpu
+                    .as_ref()
+                    .map_or((self.app.visuals.width, self.app.visuals.height), |g| {
+                        (g.surface_config.width, g.surface_config.height)
+                    });
+                let [x, y] = map_window_cursor_to_viewport(
+                    position.x,
+                    position.y,
+                    surface_w,
+                    surface_h,
+                    self.app.visuals.width,
+                    self.app.visuals.height,
+                );
                 self.cursor_px = [x, y];
                 self.app.handle_pointer(0, 0, x, y, self.mods_bits());
             }
@@ -368,18 +383,15 @@ impl ApplicationHandler for DesktopWindowApp {
                 let mods = self.mods_bits();
 
                 // Left-click inside top-right radar box pans camera immediately.
-                if state == ElementState::Pressed && btn == 0 {
-                    if let Some(ref gpu) = self.gpu {
-                        let radar_dim = u32::from(self.app.visuals.radar.width());
-                        let (rx, ry, rdim) =
-                            radar_overlay_rect(gpu.surface_config.width, radar_dim);
-                        let ux = x.max(0) as u32;
-                        let uy = y.max(0) as u32;
-                        if ux >= rx && ux < rx + rdim && uy >= ry && uy < ry + rdim {
-                            self.app
-                                .handle_pointer(4, 0, (ux - rx) as i32, (uy - ry) as i32, mods);
-                            return;
-                        }
+                if state == ElementState::Pressed && btn == 0 && self.gpu.is_some() {
+                    let radar_dim = u32::from(self.app.visuals.radar.width());
+                    let (rx, ry, rdim) = radar_overlay_rect(self.app.visuals.width, radar_dim);
+                    let ux = x.max(0) as u32;
+                    let uy = y.max(0) as u32;
+                    if ux >= rx && ux < rx + rdim && uy >= ry && uy < ry + rdim {
+                        self.app
+                            .handle_pointer(4, 0, (ux - rx) as i32, (uy - ry) as i32, mods);
+                        return;
                     }
                 }
 
@@ -415,6 +427,7 @@ fn window_title(app: &GameApp, gpu_info: &str) -> String {
 
 fn map_keycode_to_vk(code: KeyCode) -> Option<u32> {
     match code {
+        KeyCode::Escape => Some(27),
         KeyCode::ArrowLeft => Some(37),
         KeyCode::ArrowUp => Some(38),
         KeyCode::ArrowRight => Some(39),
@@ -431,14 +444,48 @@ fn map_keycode_to_vk(code: KeyCode) -> Option<u32> {
         KeyCode::Digit9 => Some(57),
         KeyCode::KeyA => Some(65),
         KeyCode::KeyD => Some(68),
+        KeyCode::KeyF => Some(70),
         KeyCode::KeyH => Some(72),
+        KeyCode::KeyQ => Some(81),
         KeyCode::KeyS => Some(83),
         KeyCode::KeyW => Some(87),
+        KeyCode::KeyX => Some(88),
         KeyCode::F1 | KeyCode::Space => Some(112),
         KeyCode::F2 => Some(113),
         KeyCode::F10 => Some(121),
         _ => None,
     }
+}
+
+/// Scales physical surface dimensions into `GameApp`'s `320..=1600` × `200..=1080` even-aligned
+/// logical viewport while preserving the window aspect ratio on HiDPI/4K monitors.
+pub(crate) fn aspect_fitted_viewport(surface_w: u32, surface_h: u32) -> (u32, u32) {
+    let sw = surface_w.max(1) as f64;
+    let sh = surface_h.max(1) as f64;
+    let scale = (1600.0 / sw).min(1080.0 / sh).min(1.0);
+    let w = (((sw * scale).round() as u32).clamp(320, 1600) & !1).max(320);
+    let h = (((sh * scale).round() as u32).clamp(200, 1080) & !1).max(200);
+    (w, h)
+}
+
+/// Maps physical window cursor coordinates `(pos_x, pos_y)` into `GameApp` viewport pixels
+/// `(0..vp_w, 0..vp_h)` accurately across window resize and HiDPI scale factors.
+pub(crate) fn map_window_cursor_to_viewport(
+    pos_x: f64,
+    pos_y: f64,
+    surface_w: u32,
+    surface_h: u32,
+    vp_w: u32,
+    vp_h: u32,
+) -> [i32; 2] {
+    let sw = surface_w.max(1) as f64;
+    let sh = surface_h.max(1) as f64;
+    let vx = ((pos_x / sw) * (vp_w as f64)).round() as i32;
+    let vy = ((pos_y / sh) * (vp_h as f64)).round() as i32;
+    [
+        vx.clamp(0, (vp_w.saturating_sub(1)) as i32),
+        vy.clamp(0, (vp_h.saturating_sub(1)) as i32),
+    ]
 }
 
 /// Launches the interactive 64-bit native `winit 0.30` + `wgpu 30` desktop window.
@@ -456,4 +503,28 @@ pub fn run_native_window(config: &DesktopConfig) -> Result<(), String> {
         return Err(err);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidpi_viewport_and_cursor_mapping_stay_pixel_accurate() {
+        // 2x Retina 2560x1440 (16:9) scales cleanly to 1600x900 without distortion.
+        assert_eq!(aspect_fitted_viewport(2560, 1440), (1600, 900));
+        assert_eq!(aspect_fitted_viewport(960, 540), (960, 540));
+        assert_eq!(aspect_fitted_viewport(1281, 721), (1280, 720));
+
+        // Center of 2560x1440 maps directly to center of 1600x900.
+        assert_eq!(
+            map_window_cursor_to_viewport(1280.0, 720.0, 2560, 1440, 1600, 900),
+            [800, 450]
+        );
+        // Bottom-right corner clamps cleanly within viewport bounds.
+        assert_eq!(
+            map_window_cursor_to_viewport(2560.0, 1440.0, 2560, 1440, 1600, 900),
+            [1599, 899]
+        );
+    }
 }
