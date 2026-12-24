@@ -8,12 +8,17 @@
 
 pub mod lockstep;
 pub mod parity;
+pub mod scanner;
 
 pub use lockstep::{
     run_lockstep_verify, LockstepPhaseSummary, LockstepVerifyConfig, LockstepVerifyReport,
 };
 pub use parity::{run_parity_bench, ParityBenchConfig, ParityBenchReport};
 pub use ra_core::ENGINE_VERSION;
+pub use scanner::{
+    run_scan_resources, EditionScanSummary, FormatStat, PairwiseOverlapRatio, ScanResourcesConfig,
+    ScanResourcesReport,
+};
 
 /// Executes a parsed CLI invocation (`args` excluding `argv[0]`), returning formatted stdout
 /// text on success or an error diagnostic on failure.
@@ -27,6 +32,7 @@ pub fn run_cli(args: &[String]) -> Result<String, String> {
         "-V" | "--version" => Ok(format!("ra-qa {ENGINE_VERSION}")),
         "parity-bench" => handle_parity_bench(rest),
         "lockstep-verify" => handle_lockstep_verify(rest),
+        "scan-resources" => handle_scan_resources(rest),
         other => Err(format!("unknown subcommand '{other}'\n\n{}", usage_text())),
     }
 }
@@ -41,7 +47,8 @@ pub fn usage_text() -> String {
          \n\
          SUBCOMMANDS:\n\
            parity-bench     [--units 10000] [--ticks 1000] [--edition mo] [--seed 2026] [--no-repeat] [--json]\n\
-           lockstep-verify  [--ticks 500] [--rtt-ms 120] [--seed 4242] [--json]\n"
+           lockstep-verify  [--ticks 500] [--rtt-ms 120] [--seed 4242] [--json]\n\
+           scan-resources   --root <DIR> [--json [<OUT>]] [--strict]\n"
     )
 }
 
@@ -175,5 +182,92 @@ fn handle_lockstep_verify(args: &[String]) -> Result<String, String> {
             report.rarpl_parity_ok,
             report.rarpl_replay_blake3
         ))
+    }
+}
+
+fn handle_scan_resources(args: &[String]) -> Result<String, String> {
+    let mut root: Option<std::path::PathBuf> = None;
+    let mut json_out: Option<std::path::PathBuf> = None;
+    let mut print_json = false;
+    let mut strict = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" => {
+                let raw = next_arg(args, &mut i, "--root")?;
+                root = Some(std::path::PathBuf::from(raw));
+            }
+            "--json" => {
+                if let Some(next) = args.get(i + 1) {
+                    if !next.starts_with("--") {
+                        i += 1;
+                        json_out = Some(std::path::PathBuf::from(next));
+                    } else {
+                        print_json = true;
+                    }
+                } else {
+                    print_json = true;
+                }
+            }
+            "--strict" => strict = true,
+            other => return Err(format!("unknown scan-resources option '{other}'")),
+        }
+        i += 1;
+    }
+
+    let Some(root) = root else {
+        return Err(String::from(
+            "scan-resources requires '--root <DIR>' pointing to edition folders",
+        ));
+    };
+
+    let cfg = ScanResourcesConfig {
+        root,
+        json_out: json_out.clone(),
+        strict,
+    };
+    let report = run_scan_resources(&cfg)?;
+    if print_json {
+        serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize ScanResourcesReport: {e}"))
+    } else {
+        let mut out = format!(
+            "scan-resources (root={} | editions={} | mix={} nested={} poison={} | failures={} | cas_savings={:.1}% | elapsed={:.1}ms)",
+            report.root,
+            report.editions.len(),
+            report.total_mix_files,
+            report.total_nested_mix_files,
+            report.total_poison_sentinels_quarantined,
+            report.total_failures,
+            report.cas_dedup.savings_ratio * 100.0,
+            report.elapsed_ms
+        );
+        for ed in &report.editions {
+            out.push_str(&format!(
+                "\n  [{:<3}] mix={} (classic={} plain={} enc={}) poison={} pal={} shp={} tmp={} vxl={} hva={} csf={}({}) aud={} bag={} map={} rules={} failures={}",
+                ed.edition,
+                ed.mix_files,
+                ed.mix_classic,
+                ed.mix_plain,
+                ed.mix_encrypted,
+                ed.poison_sentinels_quarantined,
+                ed.pal.ok,
+                ed.shp.ok,
+                ed.tmp.ok,
+                ed.vxl.ok,
+                ed.hva.ok,
+                ed.csf.ok,
+                ed.csf_strings_decoded,
+                ed.aud.ok,
+                ed.audio_bag_clips_decoded,
+                ed.map.ok,
+                ed.rules_ini.ok,
+                ed.failure_count
+            ));
+        }
+        if let Some(p) = json_out {
+            out.push_str(&format!("\n  json_report={}", p.display()));
+        }
+        Ok(out)
     }
 }
