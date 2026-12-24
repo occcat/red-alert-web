@@ -594,17 +594,52 @@
       background: #171f33;
       cursor: pointer;
       text-align: left;
+      overflow: hidden;
+    }
+    .sw-btn .cameo-thumb {
+      width: 50px;
+      height: 40px;
     }
     .sw-btn .sw-body {
       flex: 1;
       min-width: 0;
       display: flex;
       flex-direction: column;
-      gap: 3px;
+      gap: 2px;
+    }
+    .sw-btn .sw-head {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      min-width: 0;
+    }
+    .sw-btn .sw-title {
+      display: block;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 11px;
+      font-weight: 700;
+      line-height: 1.25;
+      color: #f1f5f9;
+    }
+    .sw-btn .sw-status {
+      display: block;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 10px;
+      line-height: 1.2;
     }
     .sw-btn.ready {
       border-color: #f43f5e;
       background: rgba(244, 63, 94, 0.18);
+    }
+    .sw-btn.ready .sw-status {
+      color: #fda4af;
+      font-weight: 700;
     }
 
     /* Slide-Over Drawers (overlay without shrinking #battleCanvas) */
@@ -1588,6 +1623,7 @@ ra.define_unit({
             btn.className = 'sw-btn';
             btn.dataset.sw = String(idx);
             btn.dataset.swId = sw.sw_id;
+            btn.title = sw.display_name;
 
             const swCameoUrl =
               typeof window.RaEngine.getCameoDataUrl === 'function'
@@ -1607,11 +1643,9 @@ ra.define_unit({
             swBody.className = 'sw-body';
 
             const topRow = document.createElement('div');
-            topRow.className = 'row';
+            topRow.className = 'sw-head';
             const titleEl = document.createElement('span');
-            titleEl.className = 'grow';
-            titleEl.style.fontSize = '11px';
-            titleEl.style.fontWeight = '700';
+            titleEl.className = 'sw-title';
             titleEl.textContent = sw.display_name;
             const statusEl = document.createElement('span');
             statusEl.className = 'mono hint sw-status';
