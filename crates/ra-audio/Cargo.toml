@@ -1,0 +1,13 @@
+[package]
+name = "ra-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "64-channel spatial stereo mixer, AUD/BAG/WAV/Opus playback, EVA speech queue, and 8ms rollback cosine fade"
+
+[dependencies]
+ra-core.workspace = true
+ra-formats.workspace = true
+
+[lints]
+workspace = true

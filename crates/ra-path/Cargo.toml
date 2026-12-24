@@ -1,0 +1,12 @@
+[package]
+name = "ra-path"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "L1 passability bitboards, 2-level 64-bit spatial bitsets, integer HPA*, and cached Flow-Field pathfinding"
+
+[dependencies]
+ra-core.workspace = true
+
+[lints]
+workspace = true

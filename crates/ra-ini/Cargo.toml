@@ -1,0 +1,15 @@
+[package]
+name = "ra-ini"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Multi-edition INI compiler with Ares [$Include]/[Sec]:[Base] inheritance, 200+ dynamic armors, and 6+ Sides"
+
+[dependencies]
+ra-cas.workspace = true
+ra-core.workspace = true
+ra-formats.workspace = true
+serde = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true

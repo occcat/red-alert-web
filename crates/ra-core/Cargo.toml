@@ -1,0 +1,16 @@
+[package]
+name = "ra-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "no_std+alloc bit-exact deterministic primitives, Westwood RNG, BLAKE3/CRC32, VFS, and cross-crate POD/bridge contracts"
+
+[dependencies]
+bytemuck.workspace = true
+serde.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+ra-wasm-rng.workspace = true
+
+[lints]
+workspace = true

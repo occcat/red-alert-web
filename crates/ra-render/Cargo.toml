@@ -1,0 +1,15 @@
+[package]
+name = "ra-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "16B SpriteInstance, R8 Texture2DArray + 32-level LUT, Dual-Mode VXL GPU renderer, and 120/240Hz interpolation"
+
+[dependencies]
+bytemuck.workspace = true
+ra-core.workspace = true
+ra-formats.workspace = true
+ra-sim.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,14 @@
+[package]
+name = "ra-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Adaptive RTS lockstep / 8-tick prediction rollback netcode, room manifest alignment, and KB-scale .rarpl replays"
+
+[dependencies]
+ra-core.workspace = true
+ra-sim.workspace = true
+serde = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true
