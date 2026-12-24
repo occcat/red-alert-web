@@ -149,19 +149,35 @@ test('4-edition hot switching, 120-tick skirmish & campaign, rendering, radar, a
   h.exports.ra_init(0, 320, 200);
 
   const checks = [
-    [0, 'ra2', 'MTNK'],
-    [1, 'roc', 'PLA'],
-    [2, 'yr', 'MIND'],
-    [3, 'mo', 'FOEHNTNK'],
+    [0, 'ra2', 'MTNK', '美国大兵', '基洛夫', 'Kirov'],
+    [1, 'roc', 'PLA', '解放军', '天启', 'APOC'],
+    [2, 'yr', 'MIND', '尤里', '心灵控制', 'Yuri'],
+    [3, 'mo', 'FOEHNTNK', '焚风', '光棱', 'Prism'],
   ];
 
-  for (const [editionId, slug, expectedUnit] of checks) {
+  for (const [editionId, slug, expectedUnit, zhA, zhB, enQuery] of checks) {
     assert.equal(h.exports.ra_switch_edition(editionId), editionId);
     const state = h.stateJson();
     assert.equal(state.edition, slug);
     const codex = h.codexJson();
     const ids = new Set(codex.entries.map((e) => e.id));
     assert.ok(ids.has(expectedUnit), `Edition ${slug} codex missing expected unit ${expectedUnit}`);
+    assert.ok(
+      codex.entries.some((e) => e.display_name.includes(zhA)),
+      `Edition ${slug} codex missing Chinese label containing "${zhA}"`
+    );
+    assert.ok(
+      codex.entries.some((e) => e.display_name.includes(zhB)),
+      `Edition ${slug} codex missing Chinese label containing "${zhB}"`
+    );
+    assert.ok(
+      codex.entries.some(
+        (e) =>
+          e.id.toLowerCase().includes(enQuery.toLowerCase()) ||
+          e.display_name.toLowerCase().includes(enQuery.toLowerCase())
+      ),
+      `Edition ${slug} codex missing English search match "${enQuery}"`
+    );
   }
 
   // Skirmish 60 ticks + Campaign 60 ticks = 120 ticks total.
@@ -349,6 +365,8 @@ test('Web shell assets (ra_loader.js, online.js, index.html) parse cleanly and e
     'data-edition="roc"',
     'data-edition="yr"',
     'data-edition="mo"',
+    'lastCameoSig',
+    'lastSwSig',
   ]) {
     assert.ok(indexHtml.includes(token), `web/index.html missing expected token: ${token}`);
   }
