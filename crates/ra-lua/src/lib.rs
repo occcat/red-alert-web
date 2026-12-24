@@ -5,4 +5,20 @@
 
 #![forbid(unsafe_code)]
 
+pub mod dsl;
+pub mod error;
+pub mod preflight;
+pub mod sandbox;
+
+pub use dsl::{
+    CrateHookKind, LuaMissionDef, LuaModRegistry, LuaScriptStep, LuaTagDef, LuaTeamDef,
+    LuaTriggerMeta, SuperWeaponHookKind, TriggerSubscriptions, UnitHookKind,
+};
+pub use error::SandboxError;
+pub use preflight::{
+    preflight_validate_untrusted_lua, preflight_validate_untrusted_lua_bytes,
+    preflight_validate_with_limits, PiccoloLuaPreflight, DEFAULT_MAX_PREFLIGHT_MEMORY_BYTES,
+    DEFAULT_MAX_PREFLIGHT_SOURCE_BYTES,
+};
 pub use ra_core::ENGINE_VERSION;
+pub use sandbox::{CampaignBridgeContext, HookOutcome, LuaSandbox, SandboxConfig};
