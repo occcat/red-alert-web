@@ -1162,11 +1162,39 @@ impl GameApp {
         &self.audio_mix_buf
     }
 
-    /// Builds a live searchable [`CodexCatalog`] combining active edition rules, art, CSF names,
-    /// and all hot-reloaded Lua Mod definitions.
+    /// Builds a live searchable [`CodexCatalog`] combining active edition rules, art, CSF names
+    /// (with bilingual Chinese + English overlay for built-in entries), and hot-reloaded Lua Mods.
     pub fn build_codex(&self) -> CodexCatalog {
-        self.rules
-            .build_codex_with_csf_map(Some(&self.art), &self.csf_labels)
+        let mut catalog = self
+            .rules
+            .build_codex_with_csf_map(Some(&self.art), &self.csf_labels);
+        let lower_csf: BTreeMap<String, &str> = self
+            .csf_labels
+            .iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.as_str()))
+            .collect();
+
+        for entry in &mut catalog.entries {
+            let name_key = format!("name:{}", entry.id.to_ascii_lowercase());
+            let csf_hit = lower_csf
+                .get(&name_key)
+                .or_else(|| lower_csf.get(&entry.id.to_ascii_lowercase()))
+                .copied();
+            if let Some(localized) = csf_hit.filter(|s| !s.is_empty()) {
+                let raw_en = self
+                    .rules
+                    .techno(&entry.id)
+                    .map(|t| t.name.as_str())
+                    .or_else(|| self.rules.superweapon(&entry.id).map(|sw| sw.name.as_str()))
+                    .unwrap_or(entry.display_name.as_str());
+                if !raw_en.is_empty() && !localized.contains(raw_en) && raw_en != localized {
+                    entry.display_name = format!("{localized} ({raw_en})");
+                } else if !entry.display_name.contains(localized) {
+                    entry.display_name = localized.to_owned();
+                }
+            }
+        }
+        catalog
     }
 
     /// Returns the cached JSON serialization of [`CodexCatalog`].

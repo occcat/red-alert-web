@@ -116,6 +116,57 @@ mod tests {
     }
 
     #[test]
+    fn bilingual_chinese_and_english_codex_search_across_all_four_editions() {
+        let mut app = GameApp::new(EditionId::Ra2, 320, 200);
+        let bilingual_pairs: &[(EditionId, &[(&str, &str)])] = &[
+            (
+                EditionId::Ra2,
+                &[
+                    ("美国大兵", "GI"),
+                    ("光棱坦克", "Prism"),
+                    ("基洛夫空艇", "Kirov"),
+                    ("发电厂", "Power"),
+                ],
+            ),
+            (
+                EditionId::Roc,
+                &[("中国解放军", "PLA"), ("天启坦克", "APOC")],
+            ),
+            (
+                EditionId::Yr,
+                &[("尤里复制人", "Yuri"), ("心灵控制车", "Mastermind")],
+            ),
+            (
+                EditionId::Mo,
+                &[("焚风护盾重坦", "Foehn"), ("基洛夫空艇", "Kirov")],
+            ),
+        ];
+
+        for &(ed, pairs) in bilingual_pairs {
+            app.switch_edition(ed);
+            let catalog = app.build_codex();
+            for &(zh, en) in pairs {
+                let zh_lower = zh.to_lowercase();
+                let en_lower = en.to_lowercase();
+                let found_zh = catalog
+                    .entries
+                    .iter()
+                    .any(|e| e.display_name.to_lowercase().contains(&zh_lower));
+                let found_en = catalog.entries.iter().any(|e| {
+                    e.id.to_lowercase().contains(&en_lower)
+                        || e.display_name.to_lowercase().contains(&en_lower)
+                });
+                assert!(
+                    found_zh,
+                    "edition {:?} codex missing Chinese label {zh}",
+                    ed
+                );
+                assert!(found_en, "edition {:?} codex missing English term {en}", ed);
+            }
+        }
+    }
+
+    #[test]
     fn deterministic_world_hash_parity_across_independent_apps() {
         let mut a = GameApp::new(EditionId::Roc, 320, 200);
         let mut b = GameApp::new(EditionId::Roc, 320, 200);

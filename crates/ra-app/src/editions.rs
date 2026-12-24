@@ -373,6 +373,10 @@ pub fn load_edition_data(
         }
     }
 
+    // Ensure iconic signature units (Prism Tank & Kirov Airship) are present in preset rules
+    // when no full VFS `rules*.ini` overrides them.
+    ensure_iconic_builtin_units(&mut rules, edition);
+
     // Attempt to load real art*.ini from VFS if mounted.
     let art_candidates: &[&str] = match edition {
         EditionId::Mo => &["artmo.ini", "ini/artmo.ini", "artmd.ini", "art.ini"],
@@ -421,18 +425,21 @@ pub fn default_csf_labels(edition: EditionId) -> BTreeMap<String, String> {
         ("Name:E1", "美国大兵"),
         ("Name:E2", "动员兵"),
         ("Name:PLA", "中国解放军"),
+        ("Name:YURI", "尤里复制人"),
         ("Name:BRUTE", "狂兽人"),
         ("Name:SLAV", "矿奴"),
         ("Name:MTNK", "灰熊主战坦克"),
         ("Name:HTNK", "犀牛重型坦克"),
         ("Name:APOC", "天启坦克"),
+        ("Name:SREF", "光棱坦克"),
+        ("Name:ZEP", "基洛夫空艇"),
         ("Name:AMCV", "盟军基地车"),
         ("Name:SMCV", "苏军基地车"),
         ("Name:CMCV", "中国基地车"),
         ("Name:CMIN", "超时空采矿车"),
         ("Name:HARV", "武装采矿车"),
         ("Name:SMIN", "奴隶矿场"),
-        ("Name:MIND", "心灵突击车"),
+        ("Name:MIND", "心灵控制车"),
         ("Name:BFRT", "战斗要塞"),
         ("Name:FOEHNTNK", "焚风护盾重坦"),
         ("Name:DEST", "驱逐舰"),
@@ -442,14 +449,21 @@ pub fn default_csf_labels(edition: EditionId) -> BTreeMap<String, String> {
         ("Name:GACNST", "盟军建造场"),
         ("Name:NACNST", "苏军建造场"),
         ("Name:CACNST", "中国建造场"),
+        ("Name:YACNST", "尤里建造场"),
         ("Name:GAPOWR", "发电厂"),
         ("Name:NAPOWR", "磁能反应炉"),
-        ("Name:GAREFN", "矿石精炼厂"),
-        ("Name:GAPILE", "兵营"),
-        ("Name:GAWEAP", "战车工厂"),
+        ("Name:GAREFN", "盟军矿石精炼厂"),
+        ("Name:NAREFN", "苏军矿石精炼厂"),
+        ("Name:GAPILE", "盟军兵营"),
+        ("Name:NAHAND", "苏军兵营"),
+        ("Name:GAWEAP", "盟军战车工厂"),
+        ("Name:NAWEAP", "苏军战车工厂"),
         ("Name:GARADA", "空指部雷达"),
+        ("Name:GAAIRC", "空军机场"),
         ("Name:GAYARD", "盟军船坞"),
         ("Name:GAPILL", "机枪碉堡"),
+        ("Name:CIVBUNK", "平民掩体"),
+        ("Name:TANKBUNK", "坦克碉堡"),
         ("Name:NukeSpecial", "核弹发射井"),
         ("Name:IronCurtainSpecial", "铁幕装置"),
         ("Name:ForceShieldSpecial", "立场护盾"),
@@ -499,6 +513,39 @@ pub fn default_csf_labels(edition: EditionId) -> BTreeMap<String, String> {
         map.insert(String::from("Name:Confederation"), String::from("中国"));
     }
     map
+}
+
+fn ensure_iconic_builtin_units(rules: &mut RulesRegistry, edition: EditionId) {
+    let extra_ini = "\
+        [VehicleTypes]\n0=SREF\n\
+        [AircraftTypes]\n0=ZEP\n\
+        [SREF]\nName=Prism Tank\nUIName=Name:SREF\nOwner=Americans\nCost=1200\nStrength=150\nArmor=light\nSpeed=4\nTechLevel=6\nPrimary=PrismCannon\nLocomotor=Drive\nPrerequisite=GAWEAP\n\
+        [ZEP]\nName=Kirov Airship\nUIName=Name:ZEP\nOwner=Russians,Confederation\nCost=2000\nStrength=2000\nArmor=heavy\nSpeed=3\nTechLevel=7\nPrimary=BlimpBomb\nLocomotor=Fly\nPrerequisite=NAWEAP\n\
+        [PrismCannon]\nDamage=120\nROF=80\nRange=8\nWarhead=AP\nProjectile=InvisibleHigh\n\
+        [BlimpBomb]\nDamage=250\nROF=45\nRange=2\nWarhead=AP\nProjectile=Cannon\n";
+    let doc = IniDocument::parse_str(extra_ini);
+    let mut extra = RulesRegistry::compile(edition, &doc);
+    for (k, w) in extra.weapons {
+        rules.weapons.entry(k).or_insert(w);
+    }
+    for id in extra.vehicle_ids {
+        let norm = id.to_ascii_lowercase();
+        if let (Some(t), std::collections::btree_map::Entry::Vacant(e)) =
+            (extra.technos.remove(&norm), rules.technos.entry(norm))
+        {
+            e.insert(t);
+            rules.vehicle_ids.push(id);
+        }
+    }
+    for id in extra.aircraft_ids {
+        let norm = id.to_ascii_lowercase();
+        if let (Some(t), std::collections::btree_map::Entry::Vacant(e)) =
+            (extra.technos.remove(&norm), rules.technos.entry(norm))
+        {
+            e.insert(t);
+            rules.aircraft_ids.push(id);
+        }
+    }
 }
 
 /// Generates an authentic Westwood/Ares `.map` INI string for a built-in campaign mission,

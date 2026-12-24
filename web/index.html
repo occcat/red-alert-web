@@ -449,7 +449,20 @@
     }
     .cameo-btn:hover { border-color: var(--accent); background: #20314e; }
     .cameo-btn.mod { border-color: #06b6d4; }
+    .cameo-btn.building {
+      border-color: var(--accent);
+      box-shadow: inset 0 0 0 1px var(--accent);
+    }
+    .cameo-btn.ready {
+      border-color: var(--ok);
+      box-shadow: 0 0 8px rgba(34, 197, 94, 0.45);
+    }
+    .cameo-btn.unaffordable {
+      opacity: 0.56;
+    }
+    .cameo-btn .c-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 4px; }
     .cameo-btn .c-name { font-size: 11px; font-weight: 700; color: #f1f5f9; }
+    .cameo-btn .c-badge { font-size: 10px; font-family: var(--mono); color: #86efac; white-space: nowrap; }
     .cameo-btn .c-meta { display: flex; justify-content: space-between; font-size: 10.5px; color: var(--gold); font-family: var(--mono); }
 
     .sw-list {
@@ -903,6 +916,8 @@ ra.define_unit({
       let latestCodex = null;
       let latestState = null;
       let lastEditionRendered = '';
+      let lastCameoSig = '';
+      let lastSwSig = '';
 
       function escapeHtml(str) {
         return String(str == null ? '' : str)
@@ -964,31 +979,144 @@ ra.define_unit({
         }
 
         const items = (state.build_items || []).filter((it) => it.queue_index === activeQueueIdx);
-        $('cameoGrid').innerHTML = items
-          .map(
-            (it, idx) => `
-              <button class="cameo-btn ${it.is_mod ? 'mod' : ''}" data-q="${activeQueueIdx}" data-idx="${idx}">
-                <span class="c-name">${escapeHtml(it.display_name)}</span>
-                <span class="c-meta"><span>$${it.cost}</span><span>${it.is_mod ? 'MOD' : escapeHtml(it.id)}</span></span>
-              </button>
-            `
-          )
-          .join('') || '<div class="hint" style="grid-column:1/-1;padding:8px">当前分类暂无可建项</div>';
+        const cameoGrid = $('cameoGrid');
+        const cameoSig = `${state.edition}|${activeQueueIdx}|` + items
+          .map((it) => `${it.id}:${it.display_name}:${it.cost}:${it.is_mod ? 1 : 0}`)
+          .join(',');
+
+        if (cameoSig !== lastCameoSig) {
+          lastCameoSig = cameoSig;
+          cameoGrid.textContent = '';
+          if (items.length === 0) {
+            const emptyEl = document.createElement('div');
+            emptyEl.className = 'hint';
+            emptyEl.style.gridColumn = '1 / -1';
+            emptyEl.style.padding = '8px';
+            emptyEl.textContent = '当前分类暂无可建项';
+            cameoGrid.appendChild(emptyEl);
+          } else {
+            const frag = document.createDocumentFragment();
+            for (let idx = 0; idx < items.length; idx += 1) {
+              const it = items[idx];
+              const btn = document.createElement('button');
+              btn.type = 'button';
+              btn.className = it.is_mod ? 'cameo-btn mod' : 'cameo-btn';
+              btn.dataset.q = String(activeQueueIdx);
+              btn.dataset.idx = String(idx);
+              btn.dataset.id = it.id;
+
+              const head = document.createElement('span');
+              head.className = 'c-head';
+              const nameEl = document.createElement('span');
+              nameEl.className = 'c-name';
+              nameEl.textContent = it.display_name;
+              const badgeEl = document.createElement('span');
+              badgeEl.className = 'c-badge';
+              head.appendChild(nameEl);
+              head.appendChild(badgeEl);
+
+              const meta = document.createElement('span');
+              meta.className = 'c-meta';
+              const costEl = document.createElement('span');
+              costEl.textContent = `$${it.cost}`;
+              const tagEl = document.createElement('span');
+              tagEl.textContent = it.is_mod ? 'MOD' : it.id;
+              meta.appendChild(costEl);
+              meta.appendChild(tagEl);
+
+              btn.appendChild(head);
+              btn.appendChild(meta);
+              frag.appendChild(btn);
+            }
+            cameoGrid.appendChild(frag);
+          }
+        }
+
+        // Update dynamic production counters, ready glow & affordability in place (no DOM teardown).
+        const credits = Number(state.credits || 0);
+        const activeId = curQ && curQ.active_id ? curQ.active_id : '';
+        const cameoButtons = cameoGrid.children;
+        for (let idx = 0; idx < items.length && idx < cameoButtons.length; idx += 1) {
+          const it = items[idx];
+          const btn = cameoButtons[idx];
+          if (!btn || !btn.classList || !btn.classList.contains('cameo-btn')) continue;
+          const isActive = activeId === it.id;
+          const isReady = isActive && Boolean(curQ && curQ.ready);
+          btn.classList.toggle('unaffordable', credits < it.cost && !isActive);
+          btn.classList.toggle('building', isActive && !isReady);
+          btn.classList.toggle('ready', isReady);
+          const badgeEl = btn.querySelector('.c-badge');
+          if (badgeEl) {
+            const nextBadge = isActive
+              ? isReady
+                ? '就绪'
+                : `${curQ.progress_pct}% ×${curQ.count}`
+              : '';
+            if (badgeEl.textContent !== nextBadge) {
+              badgeEl.textContent = nextBadge;
+            }
+          }
+        }
 
         const sws = state.superweapons || [];
-        $('swList').innerHTML = sws
-          .map(
-            (sw, idx) => `
-              <button class="sw-btn ${sw.ready ? 'ready' : ''}" data-sw="${idx}">
-                <div class="row">
-                  <span class="grow" style="font-size:11.5px;font-weight:700">${escapeHtml(sw.display_name)}</span>
-                  <span class="mono hint">${sw.ready ? '就绪！点击发射' : `${sw.progress_pct}%`}</span>
-                </div>
-                <div class="progress-track"><div class="progress-bar" style="width:${sw.progress_pct}%;background:${sw.ready ? '#f43f5e' : 'var(--accent)'}"></div></div>
-              </button>
-            `
-          )
-          .join('');
+        const swList = $('swList');
+        const swSig = `${state.edition}|` + sws.map((sw) => `${sw.sw_id}:${sw.display_name}`).join(',');
+        if (swSig !== lastSwSig) {
+          lastSwSig = swSig;
+          swList.textContent = '';
+          const swFrag = document.createDocumentFragment();
+          for (let idx = 0; idx < sws.length; idx += 1) {
+            const sw = sws[idx];
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'sw-btn';
+            btn.dataset.sw = String(idx);
+            btn.dataset.swId = sw.sw_id;
+
+            const topRow = document.createElement('div');
+            topRow.className = 'row';
+            const titleEl = document.createElement('span');
+            titleEl.className = 'grow';
+            titleEl.style.fontSize = '11.5px';
+            titleEl.style.fontWeight = '700';
+            titleEl.textContent = sw.display_name;
+            const statusEl = document.createElement('span');
+            statusEl.className = 'mono hint sw-status';
+            topRow.appendChild(titleEl);
+            topRow.appendChild(statusEl);
+
+            const track = document.createElement('div');
+            track.className = 'progress-track';
+            const bar = document.createElement('div');
+            bar.className = 'progress-bar';
+            track.appendChild(bar);
+
+            btn.appendChild(topRow);
+            btn.appendChild(track);
+            swFrag.appendChild(btn);
+          }
+          swList.appendChild(swFrag);
+        }
+
+        const swButtons = swList.children;
+        for (let idx = 0; idx < sws.length && idx < swButtons.length; idx += 1) {
+          const sw = sws[idx];
+          const btn = swButtons[idx];
+          if (!btn || !btn.classList) continue;
+          btn.classList.toggle('ready', Boolean(sw.ready));
+          const statusEl = btn.querySelector('.sw-status');
+          const nextText = sw.ready ? '就绪！点击发射' : `${sw.progress_pct}%`;
+          if (statusEl && statusEl.textContent !== nextText) {
+            statusEl.textContent = nextText;
+          }
+          const bar = btn.querySelector('.progress-bar');
+          if (bar) {
+            const nextW = `${sw.progress_pct}%`;
+            if (bar.style.width !== nextW) bar.style.width = nextW;
+            const nextBg = sw.ready ? '#f43f5e' : 'var(--accent)';
+            if (bar.style.background !== nextBg) bar.style.background = nextBg;
+          }
+        }
       }
 
       function renderState(state) {
