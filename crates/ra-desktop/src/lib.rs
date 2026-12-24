@@ -354,6 +354,36 @@ ra.define_unit({
     }
 
     #[test]
+    fn desktop_loader_recursively_unpacks_nested_mix_into_edition_pack() {
+        let tmp = TempDirGuard::new("mix_loader");
+        let res_dir = tmp.0.join("resources").join("red-alert-2");
+        assert!(fs::create_dir_all(&res_dir).is_ok());
+
+        let pal = vec![20u8; 768];
+        let shp = ra_formats::ShpFile::build_synthetic(60, 48, 1);
+        let inner_mix =
+            ra_formats::build_plain_mix(&[("isotem.pal", &pal), ("gtnkicon.shp", &shp)], true);
+        let outer_mix = ra_formats::build_plain_mix(&[("local.mix", &inner_mix)], true);
+        assert!(fs::write(res_dir.join("ra2.mix"), &outer_mix).is_ok());
+
+        let cfg = DesktopConfig {
+            edition: EditionId::Ra2,
+            resources_dir: Some(tmp.0.join("resources")),
+            width: 320,
+            height: 200,
+            no_audio: true,
+            ..DesktopConfig::default()
+        };
+        let mut app = GameApp::new(cfg.edition, cfg.width, cfg.height);
+        let Ok(report) = load_local_resources(&mut app, &cfg) else {
+            panic!("load_local_resources failed on nested MIX");
+        };
+        assert_eq!(report.vfs_files_mounted, 2);
+        assert!(app.vfs.contains("isotem.pal"));
+        assert!(app.vfs.contains("gtnkicon.shp"));
+    }
+
+    #[test]
     fn stereo_ring_buffer_and_resampler_preserve_channels_and_bounds() {
         let ring = StereoRingBuffer::new(1024);
         let stereo_in = [0.25f32, -0.25, 0.5, -0.5, 1.0, -1.0, 0.0, 0.0];

@@ -113,7 +113,7 @@ impl DesktopWindowApp {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("ra_desktop_window_device"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults(),
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
@@ -267,6 +267,13 @@ impl DesktopWindowApp {
         let Some(ref mut gpu) = self.gpu else {
             return;
         };
+
+        if self.app.visuals.atlas.has_dirty_pages() || self.app.visuals.lut.is_dirty() {
+            gpu.renderer
+                .upload_atlas_and_lut(&gpu.device, &gpu.queue, &self.app);
+            let _ = self.app.visuals.atlas.take_dirty_pages();
+            self.app.visuals.lut.clear_dirty();
+        }
 
         let frame = match gpu.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(tex)

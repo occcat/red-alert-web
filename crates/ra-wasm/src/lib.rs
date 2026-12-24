@@ -201,6 +201,60 @@ pub extern "C" fn ra_vfs_reload_assets() -> u32 {
     with_runtime(|rt| rt.ensure_app().vfs_reload_assets(), 0)
 }
 
+/// Parses and mounts a fast `RA2PACK1` binary boot bundle into the `"edition-pack"` VFS layer.
+/// Returns mounted file count (`0` on error, detail available in [`ra_last_error_ptr`]).
+#[no_mangle]
+pub extern "C" fn ra_vfs_mount_bundle(data_ptr: *const u8, data_len: usize) -> u32 {
+    let Some(bytes) = read_host_bytes(data_ptr, data_len) else {
+        with_runtime(
+            |rt| rt.last_error = String::from("null RA2PACK1 bundle pointer"),
+            (),
+        );
+        return 0;
+    };
+    with_runtime(
+        |rt| match rt.ensure_app().mount_boot_bundle(&bytes) {
+            Ok(count) => {
+                rt.last_error.clear();
+                count as u32
+            }
+            Err(err) => {
+                rt.last_error = err;
+                0
+            }
+        },
+        0,
+    )
+}
+
+/// Decodes a `60×48` (or native `.PCX`/`.SHP`) sidebar cameo icon for `id` into `RGBA8` bytes
+/// and returns its pointer (or null when unavailable). Query [`ra_cameo_width`] & [`ra_cameo_height`].
+#[no_mangle]
+pub extern "C" fn ra_cameo_rgba_ptr(id_ptr: *const u8, id_len: usize) -> *const u8 {
+    let Some(id) = read_host_str(id_ptr, id_len) else {
+        return core::ptr::null();
+    };
+    with_runtime(
+        |rt| match rt.ensure_app().cameo_rgba8(&id) {
+            Some((_, _, rgba)) => rgba.as_ptr(),
+            None => core::ptr::null(),
+        },
+        core::ptr::null(),
+    )
+}
+
+/// Returns the width in pixels of the last decoded sidebar cameo buffer (`0` if unavailable).
+#[no_mangle]
+pub extern "C" fn ra_cameo_width() -> u32 {
+    with_runtime(|rt| rt.ensure_app().cameo_dims().0, 0)
+}
+
+/// Returns the height in pixels of the last decoded sidebar cameo buffer (`0` if unavailable).
+#[no_mangle]
+pub extern "C" fn ra_cameo_height() -> u32 {
+    with_runtime(|rt| rt.ensure_app().cameo_dims().1, 0)
+}
+
 /// Starts a playable Skirmish match (`遭遇战`) with the selected faction & map index.
 #[no_mangle]
 pub extern "C" fn ra_start_skirmish(faction_idx: u32, map_idx: u32) {
@@ -517,5 +571,47 @@ mod tests {
         assert!(!alloc_ptr.is_null());
         // SAFETY: `alloc_ptr` was returned by `ra_alloc(128)` immediately above.
         unsafe { ra_dealloc(alloc_ptr, 128) };
+    }
+
+    #[test]
+    fn wasm_c_abi_mounts_ra2pack1_bundle_and_decodes_cameo_rgba() {
+        ra_init(0, 320, 200);
+        // Build minimal RA2PACK1 bundle with Zstd-compressed 60x48 cameo SHP + cameo.pal.
+        let mut pal = vec![0u8; 768];
+        for i in 1..256usize {
+            pal[i * 3] = 50;
+            pal[i * 3 + 1] = 35;
+            pal[i * 3 + 2] = 15;
+        }
+        let cameo_shp = ra_formats::ShpFile::build_synthetic(60, 48, 1);
+        let cameo_zstd = ra_cas::compress_zstd_pure(&cameo_shp);
+
+        let mut bundle = Vec::new();
+        bundle.extend_from_slice(b"RA2PACK1");
+        bundle.extend_from_slice(&2u32.to_le_bytes());
+        for (name, codec, data) in [
+            ("cameo.pal", 0u8, pal.as_slice()),
+            ("gtnkicon.shp", 1u8, cameo_zstd.as_slice()),
+        ] {
+            bundle.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            bundle.extend_from_slice(name.as_bytes());
+            bundle.push(codec);
+            bundle.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            bundle.extend_from_slice(data);
+        }
+
+        let mounted = ra_vfs_mount_bundle(bundle.as_ptr(), bundle.len());
+        assert_eq!(mounted, 2);
+
+        let id = b"MTNK";
+        let ptr = ra_cameo_rgba_ptr(id.as_ptr(), id.len());
+        assert!(!ptr.is_null());
+        assert_eq!(ra_cameo_width(), 60);
+        assert_eq!(ra_cameo_height(), 48);
+
+        let missing = b"NONEXISTENT_UNIT_999";
+        assert!(ra_cameo_rgba_ptr(missing.as_ptr(), missing.len()).is_null());
+        assert_eq!(ra_cameo_width(), 0);
+        assert_eq!(ra_cameo_height(), 0);
     }
 }

@@ -483,6 +483,12 @@ impl R8AtlasPacker {
         page.pixels[(y as usize) * (self.page_size as usize) + (x as usize)]
     }
 
+    /// Returns `true` if any resident atlas page has been modified since the last upload drain.
+    #[inline]
+    pub fn has_dirty_pages(&self) -> bool {
+        self.pages.iter().any(|p| p.dirty)
+    }
+
     /// Drains the list of dirty page layer indices needing GPU texture upload and clears flags.
     pub fn take_dirty_pages(&mut self) -> Vec<u16> {
         let mut dirty = Vec::new();

@@ -6,13 +6,14 @@ use std::sync::Arc;
 
 use ra_audio::{AudioMixer, EvaClipRequest, EvaPriority, SpatialListener};
 use ra_cas::{
-    blake3_hex, verify_and_assemble_pack, verifying_key_from_hex, DynamicMountQueue, MountPolicy,
-    PackManifest,
+    blake3_hex, decompress_zstd_capped, verify_and_assemble_pack, verifying_key_from_hex,
+    DynamicMountQueue, MountPolicy, PackManifest,
 };
 use ra_core::{
-    blake3_256, to_hex_lower, world_to_screen_px, CellCoord, EditionId, GenerationalId, MemoryVfs,
-    MissionOutcome, SimWorldBridge,
+    blake3_256, normalize_vfs_key, to_hex_lower, world_to_screen_px, CellCoord, EditionId,
+    GenerationalId, MemoryVfs, MissionOutcome, SimWorldBridge,
 };
+use ra_formats::{PcxImage, ShpFile};
 use ra_ini::{ArtRegistry, CodexCatalog, RulesRegistry, TechnoCategory};
 use ra_lua::{
     CampaignTranspiler, HotReloadManager, HotReloadReport, LuaSandbox, PiccoloLuaPreflight,
@@ -38,8 +39,12 @@ use crate::editions::{
 };
 use crate::visuals::{radar_px_to_cell, screen_to_world_lepton, TacticalVisuals};
 
-const DEFAULT_MAP_W: u16 = 48;
-const DEFAULT_MAP_H: u16 = 48;
+const DEFAULT_MAP_W: u16 = 64;
+const DEFAULT_MAP_H: u16 = 64;
+const RA2PACK1_MAGIC: &[u8; 8] = b"RA2PACK1";
+const RA2PACK1_MAX_ENTRIES: usize = 65_536;
+const MAX_ZSTD_UNPACK_BYTES: u64 = 64 * 1024 * 1024;
+const ZSTD_FRAME_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 
 /// High-level screen state reported to Web and Desktop UI shells.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,12 +230,16 @@ pub struct GameApp {
     rules_hash: [u8; 32],
     map_hash: [u8; 32],
     audio_mix_buf: Vec<f32>,
+    cameo_rgba_buf: Vec<u8>,
+    cameo_dims: (u32, u32),
     cached_state_json: String,
     cached_codex_json: String,
     cached_world_hash_hex: String,
+    cached_build_items: Vec<SidebarBuildItem>,
     state_dirty: bool,
     codex_dirty: bool,
     hash_dirty: bool,
+    build_items_dirty: bool,
 }
 
 impl GameApp {
@@ -294,12 +303,16 @@ impl GameApp {
             rules_hash,
             map_hash,
             audio_mix_buf: vec![0.0; 1024],
+            cameo_rgba_buf: Vec::new(),
+            cameo_dims: (0, 0),
             cached_state_json: String::new(),
             cached_codex_json: String::new(),
             cached_world_hash_hex: String::new(),
+            cached_build_items: Vec::new(),
             state_dirty: true,
             codex_dirty: true,
             hash_dirty: true,
+            build_items_dirty: true,
         };
         app.start_skirmish(0, 0);
         app
@@ -326,14 +339,268 @@ impl GameApp {
         self.codex_dirty = true;
         self.state_dirty = true;
         self.hash_dirty = true;
+        self.build_items_dirty = true;
         self.edition
     }
 
-    /// Writes a file into the runtime user VFS overlay layer.
+    /// Writes a file into the runtime user VFS overlay layer, transparently decompressing
+    /// Zstd-compressed individual assets (while keeping `blobs/*` wire bytes untouched for CAS).
     pub fn vfs_write(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
+        let clean = normalize_vfs_key(path).map_err(|e| e.to_string())?;
+        let payload =
+            if !clean.starts_with("blobs/") && bytes.len() >= 4 && bytes[..4] == ZSTD_FRAME_MAGIC {
+                decompress_zstd_capped(&clean, bytes, MAX_ZSTD_UNPACK_BYTES)
+                    .map_err(|e| e.to_string())?
+            } else {
+                bytes.to_vec()
+            };
         self.vfs
-            .insert_file("user-overlay", path, bytes.to_vec())
+            .insert_file("user-overlay", &clean, payload)
             .map_err(|e| e.to_string())
+    }
+
+    /// Parses and mounts a fast `RA2PACK1` binary boot bundle atomically into the `"edition-pack"`
+    /// VFS layer (priority `50`, below `"user-overlay"` priority `100`), reloading rules, art,
+    /// CSF labels, multi-palette terrain/sprites, and audio.
+    pub fn mount_boot_bundle(&mut self, bundle_bytes: &[u8]) -> Result<usize, String> {
+        if bundle_bytes.len() < 12 {
+            return Err(String::from("RA2PACK1 bundle shorter than 12-byte header"));
+        }
+        if &bundle_bytes[0..8] != RA2PACK1_MAGIC {
+            return Err(String::from("invalid RA2PACK1 bundle magic"));
+        }
+        let entry_count = u32::from_le_bytes([
+            bundle_bytes[8],
+            bundle_bytes[9],
+            bundle_bytes[10],
+            bundle_bytes[11],
+        ]) as usize;
+        if entry_count > RA2PACK1_MAX_ENTRIES {
+            return Err(format!(
+                "RA2PACK1 entry_count {entry_count} exceeds cap {RA2PACK1_MAX_ENTRIES}"
+            ));
+        }
+
+        let mut pos = 12usize;
+        let mut files: Vec<(String, Vec<u8>)> = Vec::with_capacity(entry_count.min(4096));
+        for idx in 0..entry_count {
+            if pos + 2 > bundle_bytes.len() {
+                return Err(format!("RA2PACK1 truncated path_len at entry {idx}"));
+            }
+            let path_len = u16::from_le_bytes([bundle_bytes[pos], bundle_bytes[pos + 1]]) as usize;
+            pos += 2;
+            if pos + path_len + 5 > bundle_bytes.len() {
+                return Err(format!("RA2PACK1 truncated header at entry {idx}"));
+            }
+            let raw_path = std::str::from_utf8(&bundle_bytes[pos..pos + path_len])
+                .map_err(|e| format!("RA2PACK1 invalid UTF-8 path at entry {idx}: {e}"))?;
+            let clean_path = normalize_vfs_key(raw_path)
+                .map_err(|e| format!("RA2PACK1 unsafe VFS path '{raw_path}': {e}"))?;
+            pos += path_len;
+
+            let codec = bundle_bytes[pos];
+            pos += 1;
+            let stored_len = u32::from_le_bytes([
+                bundle_bytes[pos],
+                bundle_bytes[pos + 1],
+                bundle_bytes[pos + 2],
+                bundle_bytes[pos + 3],
+            ]) as usize;
+            pos += 4;
+            if pos.saturating_add(stored_len) > bundle_bytes.len() {
+                return Err(format!("RA2PACK1 truncated payload at entry {idx}"));
+            }
+            let raw_payload = &bundle_bytes[pos..pos + stored_len];
+            pos += stored_len;
+
+            let decoded = match codec {
+                0 => raw_payload.to_vec(),
+                1 => decompress_zstd_capped(&clean_path, raw_payload, MAX_ZSTD_UNPACK_BYTES)
+                    .map_err(|e| e.to_string())?,
+                other => {
+                    return Err(format!(
+                        "RA2PACK1 unsupported codec {other} at entry '{clean_path}'"
+                    ));
+                }
+            };
+            files.push((clean_path, decoded));
+        }
+
+        let count = files.len();
+        let prev_rules_hash = self.rules_hash;
+        let prev_art_empty = self.art.is_empty();
+
+        self.vfs
+            .mount_layer("edition-pack", 50, files)
+            .map_err(|e| e.to_string())?;
+        let _ = self.vfs_reload_assets();
+
+        // On fresh tick-0 Skirmish boot, rebuild the base layout when real rules/art arrive so
+        // authentic Westwood building foundations (`4x4`, `5x3`, `4x3`) and faction rosters apply.
+        if self.world.tick == 0
+            && self.mode == AppMode::Skirmish
+            && (self.rules_hash != prev_rules_hash || (prev_art_empty && !self.art.is_empty()))
+        {
+            self.start_skirmish(self.active_faction_idx, 0);
+        }
+
+        self.state_dirty = true;
+        self.codex_dirty = true;
+        self.build_items_dirty = true;
+        Ok(count)
+    }
+
+    /// Decodes a `60×48` (or native `.PCX`/`.SHP` size) Westwood sidebar cameo icon to `RGBA8`.
+    pub fn cameo_rgba8(&mut self, id: &str) -> Option<(u32, u32, &[u8])> {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            self.cameo_dims = (0, 0);
+            self.cameo_rgba_buf.clear();
+            return None;
+        }
+
+        let mut pcx_candidates: Vec<String> = Vec::new();
+        let mut shp_candidates: Vec<String> = Vec::new();
+        let mut image_stem = trimmed.to_owned();
+
+        if let Some(sw) = self.rules.superweapon(trimmed) {
+            if let Some(ref pcx) = sw.cameo_pcx {
+                push_cameo_candidate(&mut pcx_candidates, pcx);
+            }
+            if let Some(ref img) = sw.sidebar_image {
+                push_cameo_candidate(&mut shp_candidates, img);
+                push_cameo_candidate(&mut pcx_candidates, img);
+            }
+        }
+
+        let resolved_art = match self.rules.techno(trimmed) {
+            Some(tr) => {
+                image_stem = tr.image.clone();
+                self.art.resolve_for_techno(tr)
+            }
+            None => self.art.resolve_by_id(trimmed),
+        };
+        if !resolved_art.image.is_empty() {
+            image_stem = resolved_art.image.clone();
+        }
+        if let Some(ref pcx) = resolved_art.cameo_pcx {
+            push_cameo_candidate(&mut pcx_candidates, pcx);
+        }
+        if let Some(ref cam) = resolved_art.cameo {
+            push_cameo_candidate(&mut shp_candidates, cam);
+            push_cameo_candidate(&mut pcx_candidates, cam);
+        }
+        if let Some(ref alt) = resolved_art.alt_cameo {
+            push_cameo_candidate(&mut shp_candidates, alt);
+            push_cameo_candidate(&mut pcx_candidates, alt);
+        }
+
+        // Built-in canonical Westwood cameo icon names when `art*.ini` is absent or partial.
+        if let Some(builtin) = classic_westwood_cameo_stem(trimmed) {
+            push_cameo_candidate(&mut shp_candidates, builtin);
+            push_cameo_candidate(&mut pcx_candidates, builtin);
+        }
+        for stem in [&image_stem, trimmed] {
+            push_cameo_candidate(&mut pcx_candidates, &format!("{stem}icon"));
+            push_cameo_candidate(&mut shp_candidates, &format!("{stem}icon"));
+            push_cameo_candidate(&mut shp_candidates, &format!("{stem}ico"));
+            push_cameo_candidate(&mut shp_candidates, &format!("{stem}xxicon"));
+        }
+
+        // 1. Try `.PCX` cameos first (Mental Omega 3.3.6 & Ares high-color cameos).
+        for cand in &pcx_candidates {
+            let file_name = if cand.ends_with(".pcx") {
+                cand.clone()
+            } else {
+                format!("{cand}.pcx")
+            };
+            let bytes_opt = self
+                .vfs
+                .resolve(&file_name)
+                .or_else(|| self.vfs.resolve(&format!("cameo/{file_name}")))
+                .or_else(|| self.vfs.resolve(&format!("pcx/{file_name}")));
+            if let Some(bytes) = bytes_opt {
+                if let Ok(img) = PcxImage::parse(bytes) {
+                    if img.width > 0 && img.height > 0 && !img.rgba.is_empty() {
+                        self.cameo_rgba_buf = img.rgba;
+                        self.cameo_dims = (img.width, img.height);
+                        return Some((self.cameo_dims.0, self.cameo_dims.1, &self.cameo_rgba_buf));
+                    }
+                }
+            }
+        }
+
+        // 2. Try `.SHP` cameos decoded with `cameo.pal` (`60×48` RGBA8, index 0 = transparent).
+        let pal = self.visuals.cameo_palette().clone();
+        for cand in &shp_candidates {
+            let stem = cand.strip_suffix(".shp").unwrap_or(cand);
+            let file_name = format!("{stem}.shp");
+            let bytes_opt = self
+                .vfs
+                .resolve(&file_name)
+                .or_else(|| self.vfs.resolve(&format!("cameo/{file_name}")))
+                .or_else(|| self.vfs.resolve(&format!("shp/{file_name}")));
+            if let Some(bytes) = bytes_opt {
+                if let Ok(shp) = ShpFile::parse(bytes) {
+                    if let Some(frame) = shp.frames.first() {
+                        let cw = if shp.canvas_width > 0 {
+                            u32::from(shp.canvas_width)
+                        } else {
+                            u32::from(frame.width)
+                        };
+                        let ch = if shp.canvas_height > 0 {
+                            u32::from(shp.canvas_height)
+                        } else {
+                            u32::from(frame.height)
+                        };
+                        if cw > 0 && ch > 0 && cw <= 256 && ch <= 256 && !frame.pixels.is_empty() {
+                            let mut rgba = vec![0u8; (cw as usize) * (ch as usize) * 4];
+                            let fw = usize::from(frame.width);
+                            let fh = usize::from(frame.height);
+                            let fx = usize::from(frame.x);
+                            let fy = usize::from(frame.y);
+                            let cw_u = cw as usize;
+                            let ch_u = ch as usize;
+                            for row in 0..fh {
+                                let dy = fy + row;
+                                if dy >= ch_u {
+                                    break;
+                                }
+                                for col in 0..fw {
+                                    let dx = fx + col;
+                                    if dx >= cw_u {
+                                        break;
+                                    }
+                                    let idx = frame.pixels[row * fw + col];
+                                    if idx == 0 {
+                                        continue;
+                                    }
+                                    let c = pal.rgba[usize::from(idx)];
+                                    let off = (dy * cw_u + dx) * 4;
+                                    rgba[off] = c[0];
+                                    rgba[off + 1] = c[1];
+                                    rgba[off + 2] = c[2];
+                                    rgba[off + 3] = 255;
+                                }
+                            }
+                            self.cameo_rgba_buf = rgba;
+                            self.cameo_dims = (cw, ch);
+                            return Some((cw, ch, &self.cameo_rgba_buf));
+                        }
+                    }
+                }
+            }
+        }
+
+        self.cameo_dims = (0, 0);
+        self.cameo_rgba_buf.clear();
+        None
+    }
+
+    /// Returns `(width, height)` of the last decoded sidebar cameo buffer (`(0, 0)` when unavailable).
+    #[inline]
+    pub const fn cameo_dims(&self) -> (u32, u32) {
+        self.cameo_dims
     }
 
     /// Removes a file from the runtime user VFS overlay layer (rebuilding layer cleanly).
@@ -372,6 +639,7 @@ impl GameApp {
         populate_audio_bank(&mut self.audio, self.edition, &self.vfs);
         self.codex_dirty = true;
         self.state_dirty = true;
+        self.build_items_dirty = true;
         self.rules.technos.len() as u32
     }
 
@@ -383,12 +651,14 @@ impl GameApp {
         let player_fac = info.factions.get(p_idx).cloned();
         let enemy_fac = info.factions.get(e_idx).cloned();
 
-        let p_country = player_fac
+        let req_p_country = player_fac
             .as_ref()
             .map_or("Americans", |f| f.country_id.as_str());
-        let e_country = enemy_fac
+        let req_e_country = enemy_fac
             .as_ref()
             .map_or("Russians", |f| f.country_id.as_str());
+        let p_country = resolve_country_for_rules(self.edition, &self.rules, req_p_country);
+        let e_country = resolve_country_for_rules(self.edition, &self.rules, req_e_country);
 
         let grid = build_skirmish_terrain_grid(self.edition, map_idx);
         self.map_hash = compute_map_hash(self.edition, map_idx, &grid);
@@ -402,8 +672,8 @@ impl GameApp {
         );
         seed_ore_and_gems(&mut world);
 
-        let h0 = world.add_house(p_country, 15_000, false);
-        let h1 = world.add_house(e_country, 12_000, true);
+        let h0 = world.add_house(&p_country, 15_000, false);
+        let h1 = world.add_house(&e_country, 12_000, true);
         self.player_house = h0;
         self.enemy_house = h1;
         self.active_faction_idx = p_idx as u32;
@@ -412,53 +682,66 @@ impl GameApp {
         self.screen = AppScreen::Battle;
         self.paused = false;
 
-        // Place initial bases so the battlefield and 6-category sidebar are immediately active.
-        let p_cy = match self.edition {
-            EditionId::Roc if p_country.eq_ignore_ascii_case("Confederation") => "CACNST",
-            _ if p_country.eq_ignore_ascii_case("Russians") => "NACNST",
-            _ => "GACNST",
-        };
-        let _ = world.place_building_direct(p_cy, h0, CellCoord::new(8, 10), 2, 2);
-        let _ = world.place_building_direct("GAPOWR", h0, CellCoord::new(6, 12), 2, 2);
-        let _ = world.place_building_direct("GAPOWR", h0, CellCoord::new(6, 15), 2, 2);
-        let _ = world.place_building_direct("GAREFN", h0, CellCoord::new(11, 12), 2, 2);
-        let _ = world.place_building_direct("GAPILE", h0, CellCoord::new(11, 8), 2, 2);
-        let _ = world.place_building_direct("GAWEAP", h0, CellCoord::new(14, 10), 2, 2);
-        let _ = world.place_building_direct("GARADA", h0, CellCoord::new(8, 14), 2, 2);
-        let _ = world.place_building_direct("GAYARD", h0, CellCoord::new(20, 21), 2, 2);
+        // Place authentic, generously spaced faction bases inside the 64x64 playable interior
+        // (`(16..=29, 18..=26)` NW base & `(37..=49, 37..=49)` SE base) using real Westwood
+        // building foundations (`4x4` CY, `5x3` War Factory, `4x3` Refinery, `3x2`/`2x2` Power/Barracks/Radar).
+        let p_roster =
+            faction_skirmish_roster(self.edition, &p_country, &self.rules, player_fac.as_ref());
+        let p_slots: &[(&str, CellCoord)] = &[
+            (&p_roster.cy, CellCoord::new(21, 18)),
+            (&p_roster.power, CellCoord::new(17, 18)),
+            (&p_roster.power, CellCoord::new(17, 21)),
+            (&p_roster.barracks, CellCoord::new(26, 18)),
+            (&p_roster.refinery, CellCoord::new(20, 24)),
+            (&p_roster.war_factory, CellCoord::new(25, 22)),
+            (&p_roster.radar, CellCoord::new(16, 25)),
+        ];
+        for &(b_id, origin) in p_slots {
+            if !b_id.is_empty() {
+                let (fw, fh) = building_foundation_for(&self.art, &self.rules, b_id);
+                let _ = world.place_building_direct(b_id, h0, origin, fw, fh);
+            }
+        }
+        if let Some(ref yard) = p_roster.naval_yard {
+            let (fw, fh) = building_foundation_for(&self.art, &self.rules, yard);
+            let _ = world.place_building_direct(yard, h0, CellCoord::new(14, 30), fw, fh);
+        }
 
-        // Spawn player vanguard units and select them for instant tactical control.
+        // Spawn player vanguard units on open grass south of the War Factory and select them.
         let mut initial_sel = Vec::new();
-        if let Some(ref pf) = player_fac {
-            for (k, u_type) in pf.vanguard_types.iter().enumerate() {
-                let c = CellCoord::new(14 + (k as i16 % 3) * 2, 14 + (k as i16 / 3) * 2);
-                let id = world.spawn_unit(u_type, h0, c.to_lepton_center(0));
-                if id.is_valid() {
-                    initial_sel.push(id);
-                }
+        for (k, u_type) in p_roster.vanguard.iter().enumerate() {
+            let c = CellCoord::new(25 + (k as i16 % 3) * 2, 26 + (k as i16 / 3) * 2);
+            let id = world.spawn_unit(u_type, h0, c.to_lepton_center(0));
+            if id.is_valid() {
+                initial_sel.push(id);
             }
         }
 
-        // Spawn enemy base + vanguard across the central river/bridge.
-        let e_cy = if e_country.eq_ignore_ascii_case("Russians") {
-            "NACNST"
-        } else {
-            "GACNST"
-        };
-        let _ = world.place_building_direct(e_cy, h1, CellCoord::new(34, 34), 2, 2);
-        let _ = world.place_building_direct("GAPOWR", h1, CellCoord::new(31, 34), 2, 2);
-        let _ = world.place_building_direct("GAREFN", h1, CellCoord::new(34, 31), 2, 2);
-        let _ = world.place_building_direct("GAWEAP", h1, CellCoord::new(31, 31), 2, 2);
-        if let Some(ref ef) = enemy_fac {
-            for (k, u_type) in ef.vanguard_types.iter().enumerate() {
-                let c = CellCoord::new(28 + (k as i16 % 3) * 2, 29 + (k as i16 / 3) * 2);
-                let _ = world.spawn_unit(u_type, h1, c.to_lepton_center(0));
+        // Spawn enemy base + vanguard cleanly across the central river/bridges (SE interior).
+        let e_roster =
+            faction_skirmish_roster(self.edition, &e_country, &self.rules, enemy_fac.as_ref());
+        let e_slots: &[(&str, CellCoord)] = &[
+            (&e_roster.cy, CellCoord::new(42, 42)),
+            (&e_roster.power, CellCoord::new(38, 42)),
+            (&e_roster.power, CellCoord::new(38, 45)),
+            (&e_roster.barracks, CellCoord::new(47, 42)),
+            (&e_roster.refinery, CellCoord::new(42, 47)),
+            (&e_roster.war_factory, CellCoord::new(42, 37)),
+        ];
+        for &(b_id, origin) in e_slots {
+            if !b_id.is_empty() {
+                let (fw, fh) = building_foundation_for(&self.art, &self.rules, b_id);
+                let _ = world.place_building_direct(b_id, h1, origin, fw, fh);
             }
         }
+        for (k, u_type) in e_roster.vanguard.iter().enumerate() {
+            let c = CellCoord::new(35 + (k as i16 % 3) * 2, 36 + (k as i16 / 3) * 2);
+            let _ = world.spawn_unit(u_type, h1, c.to_lepton_center(0));
+        }
 
-        // Spawn two bonus goodie crates along the contested bridge corridor.
-        let _ = world.spawn_crate(CellCoord::new(22, 18), CrateEffectKind::Money(2000));
-        let _ = world.spawn_crate(CellCoord::new(24, 26), CrateEffectKind::Veteran);
+        // Spawn two bonus goodie crates along the contested central bridge corridor.
+        let _ = world.spawn_crate(CellCoord::new(29, 29), CrateEffectKind::Money(2000));
+        let _ = world.spawn_crate(CellCoord::new(33, 35), CrateEffectKind::Veteran);
 
         // Grant edition-signature superweapons to the player house so the SW bar is live.
         grant_edition_superweapons(&mut world, h0, self.edition);
@@ -479,15 +762,16 @@ impl GameApp {
         self.pending_commands.clear();
         self.lockstep = None;
 
-        // Configure house colors & center camera on player base.
+        // Configure house colors & center camera inside playable 64x64 interior (zero black void).
         let p_color = player_fac.as_ref().map_or(3, |f| f.color_slot);
         let e_color = enemy_fac.as_ref().map_or(2, |f| f.color_slot);
         self.visuals.configure_house_color(h0, p_color);
         self.visuals.configure_house_color(h1, e_color);
         self.visuals.terrain_chunks.mark_all_dirty();
+        self.visuals.invalidate_radar();
         self.visuals
             .camera
-            .center_on_world(CellCoord::new(13, 13).to_lepton_center(0));
+            .center_on_world(CellCoord::new(23, 23).to_lepton_center(0));
         self.visuals.camera.snap_to_target();
         self.sync_audio_listener();
 
@@ -502,12 +786,20 @@ impl GameApp {
         );
         self.state_dirty = true;
         self.hash_dirty = true;
+        self.build_items_dirty = true;
     }
 
     /// Starts a Campaign Mission (`闯关`) by transpiling its `MissionIr` into Lua 5.4 chunks
     /// and attaching `TriggerBucketScheduler` to `SimWorld`.
     pub fn start_campaign(&mut self, mission_idx: u32) {
         let (mission_info, ir) = build_builtin_campaign_ir(self.edition, mission_idx);
+        self.visuals.set_theater(
+            &mission_info.theater,
+            self.edition,
+            DEFAULT_MAP_W,
+            DEFAULT_MAP_H,
+            &self.vfs,
+        );
         self.start_skirmish(0, mission_idx.saturating_add(1));
 
         self.mode = AppMode::Campaign;
@@ -769,7 +1061,7 @@ impl GameApp {
                     let y = (arg1 / 1000) as i16;
                     CellCoord::new(x, y).to_lepton_center(0)
                 } else {
-                    CellCoord::new(33, 33).to_lepton_center(0)
+                    CellCoord::new(39, 39).to_lepton_center(0)
                 };
                 // Allow instant demonstration if ready or instant_build practice toggle is active.
                 if self.instant_build {
@@ -907,7 +1199,7 @@ impl GameApp {
                     if !self.selected_units.is_empty() {
                         self.pending_commands.push(SimCommand::AttackMove {
                             units: self.selected_units.clone(),
-                            dest: CellCoord::new(32, 32).to_lepton_center(0),
+                            dest: CellCoord::new(43, 43).to_lepton_center(0),
                         });
                         let _ = self.audio.play_ui(self.world.tick, SFX_UNIT_MOVE);
                         self.push_eva_log(String::from("战术命令：全军向敌方主基地发起攻击移动！"));
@@ -1135,6 +1427,8 @@ impl GameApp {
             alpha_q16,
             self.shroud_revealed,
             self.debug_overlay,
+            &self.vfs,
+            &self.art,
         );
         self.visuals.software.rgba8()
     }
@@ -1168,18 +1462,15 @@ impl GameApp {
         let mut catalog = self
             .rules
             .build_codex_with_csf_map(Some(&self.art), &self.csf_labels);
-        let lower_csf: BTreeMap<String, &str> = self
-            .csf_labels
-            .iter()
-            .map(|(k, v)| (k.to_ascii_lowercase(), v.as_str()))
-            .collect();
 
         for entry in &mut catalog.entries {
-            let name_key = format!("name:{}", entry.id.to_ascii_lowercase());
-            let csf_hit = lower_csf
+            let lower_id = entry.id.to_ascii_lowercase();
+            let name_key = format!("name:{lower_id}");
+            let csf_hit = self
+                .csf_labels
                 .get(&name_key)
-                .or_else(|| lower_csf.get(&entry.id.to_ascii_lowercase()))
-                .copied();
+                .or_else(|| self.csf_labels.get(&lower_id))
+                .map(String::as_str);
             if let Some(localized) = csf_hit.filter(|s| !s.is_empty()) {
                 let raw_en = self
                     .rules
@@ -1337,6 +1628,11 @@ impl GameApp {
             None => OnlineHudStatus::default(),
         };
 
+        if self.build_items_dirty {
+            self.cached_build_items = self.buildable_items_for_player();
+            self.build_items_dirty = false;
+        }
+
         let snap = AppStateSnapshot {
             engine_version: ra_core::ENGINE_VERSION.to_owned(),
             edition: self.edition.slug().to_owned(),
@@ -1368,7 +1664,7 @@ impl GameApp {
             mission_outcome: outcome_str.to_owned(),
             active_triggers: self.world.mission_blackboard.active_triggers,
             queues,
-            build_items: self.buildable_items_for_player(),
+            build_items: self.cached_build_items.clone(),
             superweapons,
             active_subtitle: self.active_subtitle.clone(),
             eva_log: self.eva_log.clone(),
@@ -1452,7 +1748,13 @@ impl GameApp {
     }
 
     fn buildable_items_for_player(&self) -> Vec<SidebarBuildItem> {
-        let mut out = Vec::new();
+        let house_opt = self.world.house(self.player_house);
+        let player_family =
+            house_opt.map(|h| faction_family_for_house(self.edition, &h.country_id, &h.side_id));
+        let mut owned_items = Vec::new();
+        let mut owned_queues = [false; ProductionQueueKind::COUNT];
+        let mut all_items = Vec::new();
+
         for (ids, _) in [
             (&self.rules.building_ids, TechnoCategory::Building),
             (&self.rules.infantry_ids, TechnoCategory::Infantry),
@@ -1463,37 +1765,124 @@ impl GameApp {
                 let Some(t) = self.rules.techno(id) else {
                     continue;
                 };
-                if t.cost <= 0 || t.tech_level < 0 {
+                if !t.is_mod_injected && (t.cost <= 0 || t.tech_level <= 0 || t.tech_level > 10) {
                     continue;
                 }
                 let q = ProductionQueueKind::classify(t).index();
-                out.push(SidebarBuildItem {
+                let item = SidebarBuildItem {
                     id: t.id.clone(),
                     display_name: self.resolve_display_name(&t.id),
                     cost: t.cost,
                     queue_index: q,
                     is_mod: t.is_mod_injected,
-                });
+                };
+                let matches_house = t.is_mod_injected
+                    || house_opt.is_some_and(|h| {
+                        let owner_ok = !t.owners.is_empty()
+                            && t.owners.iter().any(|o| {
+                                o.eq_ignore_ascii_case(&h.country_id)
+                                    || o.eq_ignore_ascii_case(&h.side_id)
+                            });
+                        if !owner_ok {
+                            return false;
+                        }
+                        if t.forbidden_houses
+                            .iter()
+                            .any(|f| f.eq_ignore_ascii_case(&h.country_id))
+                        {
+                            return false;
+                        }
+                        if !t.required_houses.is_empty()
+                            && !t.required_houses.iter().any(|r| {
+                                r.eq_ignore_ascii_case(&h.country_id)
+                                    || r.eq_ignore_ascii_case(&h.side_id)
+                            })
+                        {
+                            return false;
+                        }
+                        if let Some(p_fam) = player_family {
+                            // Westwood `rules.ini` lists all countries on enemy buildings for
+                            // Engineer capture, separating factions via `Prerequisite=` (e.g.
+                            // `GACNST`/`NACNST`/`YACNST`/`FACNST`). Reject foreign tech trees
+                            // unless the player's house actually owns that captured prerequisite!
+                            for req in &t.prerequisites {
+                                let req_owned = h
+                                    .owned_counts
+                                    .get(&req.to_ascii_lowercase())
+                                    .copied()
+                                    .unwrap_or(0)
+                                    > 0;
+                                if req_owned {
+                                    continue;
+                                }
+                                if let Some(req_fam) = building_id_faction_family(req) {
+                                    if !faction_family_allows(p_fam, req_fam) {
+                                        return false;
+                                    }
+                                }
+                            }
+                            if t.category == TechnoCategory::Building {
+                                let self_owned = h
+                                    .owned_counts
+                                    .get(&t.id.to_ascii_lowercase())
+                                    .copied()
+                                    .unwrap_or(0)
+                                    > 0;
+                                if !self_owned {
+                                    if let Some(b_fam) = building_id_faction_family(&t.id) {
+                                        if !faction_family_allows(p_fam, b_fam) {
+                                            return false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        true
+                    });
+                if matches_house {
+                    owned_queues[q] = true;
+                    owned_items.push(item.clone());
+                }
+                all_items.push(item);
             }
         }
-        out
+
+        let populated_queues = owned_queues.iter().filter(|&&v| v).count();
+        if populated_queues >= 3 {
+            owned_items
+        } else {
+            all_items
+        }
     }
 
     fn resolve_display_name(&self, id: &str) -> String {
-        let key = format!("Name:{id}");
-        if let Some(found) = self
-            .csf_labels
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(&key))
-            .map(|(_, v)| v.clone())
-        {
-            return found;
-        }
         if let Some(t) = self.rules.techno(id) {
+            if let Some(ref ui) = t.ui_name {
+                if let Some(found) = self.csf_labels.get(&ui.to_ascii_lowercase()) {
+                    return found.clone();
+                }
+            }
+            let key = format!("name:{}", id.to_ascii_lowercase());
+            if let Some(found) = self.csf_labels.get(&key) {
+                return found.clone();
+            }
             return t.name.clone();
         }
         if let Some(sw) = self.rules.superweapon(id) {
+            if let Some(ref ui) = sw.ui_name {
+                if let Some(found) = self.csf_labels.get(&ui.to_ascii_lowercase()) {
+                    return found.clone();
+                }
+            }
+            let key = format!("name:{}", id.to_ascii_lowercase());
+            if let Some(found) = self.csf_labels.get(&key) {
+                return found.clone();
+            }
             return sw.name.clone();
+        }
+        let key = format!("name:{}", id.to_ascii_lowercase());
+        if let Some(found) = self.csf_labels.get(&key) {
+            return found.clone();
         }
         id.to_owned()
     }
@@ -1519,6 +1908,7 @@ impl GameApp {
         self.world.rules = Arc::new(self.rules.clone());
         self.rules_hash = compute_rules_hash(self.edition, &self.rules);
         self.codex_dirty = true;
+        self.build_items_dirty = true;
     }
 
     fn record_hot_reload_report(&mut self, report: &HotReloadReport) {
@@ -1562,6 +1952,7 @@ impl GameApp {
                     self.audio
                         .queue_spatial(self.world.tick, 1, SFX_EXPLOSION, *coord);
                     if *house == self.player_house {
+                        self.build_items_dirty = true;
                         self.visuals
                             .push_radar_ping(coord.to_cell(), [255, 64, 64, 255], 45);
                         self.push_eva_log(format!(
@@ -1580,6 +1971,9 @@ impl GameApp {
                     }
                 }
                 SimEvent::BuildingPlaced { house, type_id, .. } => {
+                    if *house == self.player_house {
+                        self.build_items_dirty = true;
+                    }
                     if *house == self.player_house && self.world.tick > 2 {
                         self.queue_eva_cue(
                             SFX_EVA_CONSTRUCTION,
@@ -1591,6 +1985,14 @@ impl GameApp {
                             self.resolve_display_name(type_id)
                         ));
                     }
+                }
+                SimEvent::BuildingSold { house, .. } => {
+                    if *house == self.player_house {
+                        self.build_items_dirty = true;
+                    }
+                }
+                SimEvent::MindControlCaptured { .. } => {
+                    self.build_items_dirty = true;
                 }
                 SimEvent::SuperWeaponReady { house, sw_id } => {
                     if *house == self.player_house {
@@ -1627,7 +2029,7 @@ impl GameApp {
                 } => {
                     let text = self
                         .csf_labels
-                        .get(csf_key)
+                        .get(&csf_key.to_ascii_lowercase())
                         .cloned()
                         .unwrap_or_else(|| csf_key.clone());
                     self.set_subtitle(csf_key, text, (*duration_ticks).max(90));
@@ -1773,7 +2175,7 @@ impl GameApp {
     fn center_camera_on_player_base(&mut self) {
         self.visuals
             .camera
-            .center_on_world(CellCoord::new(12, 12).to_lepton_center(0));
+            .center_on_world(CellCoord::new(23, 23).to_lepton_center(0));
         self.visuals.camera.snap_to_target();
         self.sync_audio_listener();
         self.state_dirty = true;
@@ -1793,12 +2195,12 @@ impl GameApp {
 
     fn find_build_spot_near_base(&self) -> CellCoord {
         let base_spots = [
-            CellCoord::new(10, 16),
-            CellCoord::new(14, 14),
-            CellCoord::new(6, 8),
-            CellCoord::new(16, 8),
-            CellCoord::new(16, 12),
-            CellCoord::new(4, 14),
+            CellCoord::new(25, 29),
+            CellCoord::new(30, 19),
+            CellCoord::new(15, 21),
+            CellCoord::new(20, 28),
+            CellCoord::new(30, 25),
+            CellCoord::new(15, 16),
         ];
         let idx = (self.world.tick as usize) % base_spots.len();
         base_spots[idx]
@@ -1835,7 +2237,7 @@ impl GameApp {
                 cooldown_ticks: 15,
             },
         );
-        if let Some(label) = self.csf_labels.get(key).cloned() {
+        if let Some(label) = self.csf_labels.get(&key.to_ascii_lowercase()).cloned() {
             self.push_eva_log(label);
         }
     }
@@ -1883,17 +2285,363 @@ fn grant_edition_superweapons(world: &mut SimWorld, house_id: u8, edition: Editi
     }
 }
 
+struct SkirmishRoster {
+    cy: String,
+    power: String,
+    refinery: String,
+    barracks: String,
+    war_factory: String,
+    radar: String,
+    naval_yard: Option<String>,
+    vanguard: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FactionFamily {
+    Allied,
+    Soviet,
+    China,
+    Yuri,
+    Foehn,
+}
+
+fn faction_family_for_house(edition: EditionId, country_id: &str, side_id: &str) -> FactionFamily {
+    let c = country_id.to_ascii_lowercase();
+    let s = side_id.to_ascii_lowercase();
+    if c.contains("foehn") || c.starts_with("guild") || s.contains("foehn") || s == "fourthside" {
+        FactionFamily::Foehn
+    } else if c.contains("yuri")
+        || c == "psicorps"
+        || c == "scorpioncell"
+        || c.starts_with("headquat")
+        || s.contains("yuri")
+        || s.contains("epsilon")
+        || s == "thirdside"
+    {
+        FactionFamily::Yuri
+    } else if edition == EditionId::Roc && c == "confederation" {
+        FactionFamily::China
+    } else if c.contains("russ")
+        || c == "ussr"
+        || c == "latin"
+        || c == "chinese"
+        || c == "confederation"
+        || c == "iraq"
+        || c == "libya"
+        || c == "cuba"
+        || c == "africans"
+        || c == "arabs"
+        || s == "nod"
+        || s.contains("soviet")
+    {
+        FactionFamily::Soviet
+    } else {
+        FactionFamily::Allied
+    }
+}
+
+fn building_id_faction_family(id: &str) -> Option<FactionFamily> {
+    let up = id.trim().to_ascii_uppercase();
+    if up.len() < 4 {
+        return None;
+    }
+    if up.starts_with("GA") {
+        Some(FactionFamily::Allied)
+    } else if up.starts_with("NA") {
+        Some(FactionFamily::Soviet)
+    } else if up.starts_with("YA") || up.starts_with("EA") {
+        Some(FactionFamily::Yuri)
+    } else if up.starts_with("FA") {
+        Some(FactionFamily::Foehn)
+    } else if matches!(
+        up.as_str(),
+        "CACNST" | "CAPOWR" | "CAREFN" | "CAHAND" | "CAWEAP" | "CARADR" | "CATECH" | "CAYARD"
+    ) {
+        Some(FactionFamily::China)
+    } else {
+        None
+    }
+}
+
+fn faction_family_allows(player: FactionFamily, required: FactionFamily) -> bool {
+    player == required || (player == FactionFamily::China && required == FactionFamily::Soviet)
+}
+
+fn resolve_country_for_rules(edition: EditionId, rules: &RulesRegistry, requested: &str) -> String {
+    if edition == EditionId::Mo {
+        let mo_pref: &[&str] = match requested.to_ascii_lowercase().as_str() {
+            "foehn" => &["Guild1", "Guild2", "Guild3", "Foehn"],
+            "americans" => &["UnitedStates", "Europeans", "Pacific", "Americans"],
+            "russians" => &["USSR", "Latin", "Chinese", "Russians"],
+            "yuricountry" => &[
+                "PsiCorps",
+                "ScorpionCell",
+                "Headquarters",
+                "Headquaters",
+                "YuriCountry",
+            ],
+            _ => &[],
+        };
+        for &cand in mo_pref {
+            if let Some(c) = rules.country(cand) {
+                return c.id.clone();
+            }
+        }
+    }
+    if rules.country(requested).is_some() {
+        return requested.to_owned();
+    }
+    let aliases: &[&str] = match requested.to_ascii_lowercase().as_str() {
+        "foehn" => &["Guild1", "Guild2", "Guild3", "Foehn"],
+        "americans" => &["Americans", "UnitedStates", "Europeans", "Pacific"],
+        "russians" => &["Russians", "USSR", "Latin", "Chinese"],
+        "yuricountry" => &[
+            "YuriCountry",
+            "PsiCorps",
+            "ScorpionCell",
+            "Headquarters",
+            "Headquaters",
+        ],
+        "confederation" => &["Confederation", "Chinese", "Russians"],
+        _ => &[],
+    };
+    for &cand in aliases {
+        if let Some(c) = rules.country(cand) {
+            return c.id.clone();
+        }
+    }
+    rules
+        .country_order
+        .first()
+        .cloned()
+        .unwrap_or_else(|| requested.to_owned())
+}
+
+fn pick_existing_techno(rules: &RulesRegistry, candidates: &[&str]) -> String {
+    for &cand in candidates {
+        if let Some(t) = rules.techno(cand) {
+            return t.id.clone();
+        }
+    }
+    candidates.first().copied().unwrap_or_default().to_owned()
+}
+
+fn building_foundation_for(art: &ArtRegistry, rules: &RulesRegistry, type_id: &str) -> (u8, u8) {
+    let resolved = match rules.techno(type_id) {
+        Some(t) => art.resolve_for_techno(t),
+        None => art.resolve_by_id(type_id),
+    };
+    if resolved.foundation != (1, 1) {
+        return (
+            resolved.foundation.0.clamp(1, 6),
+            resolved.foundation.1.clamp(1, 6),
+        );
+    }
+    let upper = type_id.to_ascii_uppercase();
+    if upper.contains("CNST") || upper.contains("YARD") {
+        (4, 4)
+    } else if upper.contains("WEAP") {
+        (5, 3)
+    } else if upper.contains("REFN") || upper.contains("PROC") {
+        (4, 3)
+    } else if upper.contains("PILE")
+        || upper.contains("AIRC")
+        || upper.contains("RADR")
+        || upper.contains("RADA")
+        || upper.contains("BARR")
+        || upper.contains("BRCK")
+        || upper.contains("STRT")
+        || upper.contains("PSIS")
+    {
+        (3, 2)
+    } else {
+        (2, 2)
+    }
+}
+
+fn faction_skirmish_roster(
+    edition: EditionId,
+    country_id: &str,
+    rules: &RulesRegistry,
+    fallback_fac: Option<&crate::editions::FactionOption>,
+) -> SkirmishRoster {
+    let c_low = country_id.to_ascii_lowercase();
+    let is_foehn = c_low.contains("foehn") || c_low.starts_with("guild");
+    let is_yuri = c_low.contains("yuri")
+        || c_low.contains("psi")
+        || c_low.contains("scorpion")
+        || c_low.contains("headquarters");
+    let is_china = edition == EditionId::Roc && c_low == "confederation";
+    let is_soviet =
+        c_low.contains("russ") || c_low == "ussr" || c_low == "latin" || c_low == "chinese";
+
+    struct FactionRosterCandidates<'a> {
+        cy: &'a [&'a str],
+        power: &'a [&'a str],
+        refinery: &'a [&'a str],
+        barracks: &'a [&'a str],
+        war_factory: &'a [&'a str],
+        radar: &'a [&'a str],
+        yard: &'a [&'a str],
+        vanguard: &'a [&'a str],
+    }
+
+    let cands = if is_foehn {
+        FactionRosterCandidates {
+            cy: &["FACNST", "GACNST"],
+            power: &["FAPOWR", "GAPOWR"],
+            refinery: &["FAREFN", "GAREFN"],
+            barracks: &["FABARR", "GAPILE"],
+            war_factory: &["FAWEAP", "GAWEAP"],
+            radar: &["FASTRT", "FACLDG", "GAAIRC", "GARADA"],
+            yard: &["FAYARD", "GAYARD"],
+            vanguard: &[
+                "JACKAL", "MSAW", "TARCHIA", "KNIGHT", "COVE", "FMIN", "FOEHNTNK", "MTNK", "E1",
+            ],
+        }
+    } else if is_yuri {
+        FactionRosterCandidates {
+            cy: &["YACNST", "EACNST", "NACNST"],
+            power: &["YAPOWR", "EAPOWR", "NAPOWR"],
+            refinery: &["YAREFN", "EAREFN", "NAREFN"],
+            barracks: &["YABRCK", "EABARR", "NAHAND"],
+            war_factory: &["YAWEAP", "EAWEAP", "NAWEAP"],
+            radar: &["YAPSIS", "EAPSIS", "NARADR", "GAAIRC", "GARADA"],
+            yard: &["YAYARD", "GAYARD"],
+            vanguard: &["MIND", "SMIN", "YTNK", "LTNK", "YURI", "BRUTE", "BRUTE"],
+        }
+    } else if is_china {
+        FactionRosterCandidates {
+            cy: &["CACNST", "NACNST"],
+            power: &["NAPOWR", "CAPOWR", "GAPOWR"],
+            refinery: &["NAREFN", "CAREFN", "GAREFN"],
+            barracks: &["NAHAND", "CAHAND", "GAPILE"],
+            war_factory: &["NAWEAP", "CAWEAP", "GAWEAP"],
+            radar: &["NARADR", "CARADR", "GAAIRC", "GARADA"],
+            yard: &["NAYARD", "GAYARD"],
+            vanguard: &["APOC", "LTNK", "HTNK", "CHAR", "HARV", "PLA", "PLA", "CMCV"],
+        }
+    } else if is_soviet {
+        FactionRosterCandidates {
+            cy: &["NACNST"],
+            power: &["NAPOWR", "GAPOWR"],
+            refinery: &["NAREFN", "GAREFN"],
+            barracks: &["NAHAND", "GAPILE"],
+            war_factory: &["NAWEAP", "GAWEAP"],
+            radar: &["NARADR", "GAAIRC", "GARADA"],
+            yard: &["NAYARD", "GAYARD"],
+            vanguard: &["HTNK", "HTNK", "APOC", "HARV", "E2", "E2", "ZEP"],
+        }
+    } else {
+        FactionRosterCandidates {
+            cy: &["GACNST"],
+            power: &["GAPOWR"],
+            refinery: &["GAREFN"],
+            barracks: &["GAPILE"],
+            war_factory: &["GAWEAP"],
+            radar: &["GAAIRC", "GARADA"],
+            yard: &["GAYARD"],
+            vanguard: &["MTNK", "MTNK", "SREF", "CMIN", "E1", "E1", "AMCV"],
+        }
+    };
+
+    let mut vanguard = Vec::new();
+    for &u in cands.vanguard {
+        if let Some(t) = rules.techno(u) {
+            vanguard.push(t.id.clone());
+            if vanguard.len() >= 6 {
+                break;
+            }
+        }
+    }
+    if vanguard.is_empty() {
+        if let Some(fac) = fallback_fac {
+            vanguard = fac.vanguard_types.clone();
+        }
+    }
+
+    let naval_yard = cands
+        .yard
+        .iter()
+        .find_map(|&c| rules.techno(c).map(|t| t.id.clone()));
+
+    SkirmishRoster {
+        cy: pick_existing_techno(rules, cands.cy),
+        power: pick_existing_techno(rules, cands.power),
+        refinery: pick_existing_techno(rules, cands.refinery),
+        barracks: pick_existing_techno(rules, cands.barracks),
+        war_factory: pick_existing_techno(rules, cands.war_factory),
+        radar: pick_existing_techno(rules, cands.radar),
+        naval_yard,
+        vanguard,
+    }
+}
+
+fn push_cameo_candidate(list: &mut Vec<String>, raw: &str) {
+    let lower = raw.trim().to_ascii_lowercase();
+    if !lower.is_empty() && !list.iter().any(|s| s == &lower) {
+        list.push(lower);
+    }
+}
+
+fn classic_westwood_cameo_stem(id: &str) -> Option<&'static str> {
+    match id.to_ascii_uppercase().as_str() {
+        "MTNK" => Some("gtnkicon"),
+        "APOC" => Some("mtnkicon"),
+        "HTNK" => Some("htnkicon"),
+        "SREF" => Some("sreficon"),
+        "ZEP" => Some("zepicon"),
+        "E1" => Some("giicon"),
+        "E2" => Some("e2icon"),
+        "PLA" => Some("plaicon"),
+        "YURI" => Some("yuriicon"),
+        "BRUTE" => Some("bruticon"),
+        "SLAV" => Some("slavicon"),
+        "AMCV" => Some("mcvicon"),
+        "SMCV" | "CMCV" => Some("smcvicon"),
+        "CMIN" => Some("cminicon"),
+        "HARV" | "CHAR" => Some("harvicon"),
+        "SMIN" => Some("sminicon"),
+        "MIND" => Some("mindicon"),
+        "BFRT" => Some("bfrticon"),
+        "GACNST" | "NACNST" | "CACNST" => Some("cnsticon"),
+        "YACNST" => Some("ycnsticon"),
+        "GAPOWR" => Some("powricon"),
+        "NAPOWR" => Some("npwricon"),
+        "GAREFN" => Some("reficon"),
+        "NAREFN" => Some("nreficon"),
+        "GAPILE" => Some("brrkicon"),
+        "NAHAND" => Some("handicon"),
+        "GAWEAP" => Some("gwepicon"),
+        "NAWEAP" => Some("nwepicon"),
+        "GAAIRC" | "GARADA" => Some("aircicon"),
+        "NARADR" => Some("radricon"),
+        "GAYARD" => Some("yardicon"),
+        "GAPILL" => Some("pillicon"),
+        "NUKESPECIAL" => Some("nukeicon"),
+        "IRONCURTAINSPECIAL" => Some("ironicon"),
+        "CHRONOSPHERESPECIAL" => Some("chrdicon"),
+        "LIGHTNINGSTORMSPECIAL" => Some("bolticon"),
+        "FORCESHIELDSPECIAL" => Some("fshdicon"),
+        "PSYCHICDOMINATORSPECIAL" => Some("psydicon"),
+        "GENETICMUTATORSPECIAL" => Some("genmicon"),
+        "SPYPLANESPECIAL" => Some("spypicon"),
+        "PARADROPSPECIAL" | "AMERPARADROPSPECIAL" => Some("paraicon"),
+        _ => None,
+    }
+}
+
 fn build_skirmish_terrain_grid(edition: EditionId, map_idx: u32) -> PassabilityGrid {
     let mut grid = PassabilityGrid::new(DEFAULT_MAP_W, DEFAULT_MAP_H);
-    // Diagonal/horizontal river separating NW player base from SE enemy base, crossed by 2 bridges!
-    let river_y = 22i16 + (map_idx % 3) as i16;
+    // Wide central river (`y = 31..=34`) separating NW player base from SE enemy base.
+    let river_y = 31i16 + (map_idx % 2) as i16;
     for y in river_y..=(river_y + 2) {
         for x in 0..DEFAULT_MAP_W as i16 {
             grid.set_terrain(CellCoord::new(x, y), TerrainKind::Water, 0);
         }
     }
-    // Two tactical bridges across the river (west & east lanes).
-    for bx in [16i16, 17, 30, 31] {
+    // Primary central highway bridge (`x = 30..=32`) plus flanking west bridge (`x = 20..=21`).
+    for bx in [20i16, 21, 30, 31, 32] {
         grid.set_terrain(CellCoord::new(bx, river_y - 1), TerrainKind::Road, 0);
         grid.set_terrain(CellCoord::new(bx, river_y + 3), TerrainKind::Road, 0);
         grid.set_bridge(CellCoord::new(bx, river_y - 1), BridgeKind::Ramp);
@@ -1902,37 +2650,37 @@ fn build_skirmish_terrain_grid(edition: EditionId, map_idx: u32) -> PassabilityG
             grid.set_bridge(CellCoord::new(bx, y), BridgeKind::Deck);
         }
     }
-    // Main tactical road connecting bases through the west bridge.
-    for y in 8..38i16 {
+    // Main tactical road spine connecting player and enemy approaches through the central bridge.
+    for y in 16..50i16 {
         if y < river_y - 1 || y > river_y + 3 {
-            grid.set_terrain(CellCoord::new(16, y), TerrainKind::Road, 0);
+            grid.set_terrain(CellCoord::new(31, y), TerrainKind::Road, 0);
         }
     }
-    // Slight edition-specific terrain landmark ridge.
+    // Edition-specific terrain landmark ridge (clear of both bases).
     if matches!(edition, EditionId::Mo | EditionId::Yr) {
-        for x in 22..26i16 {
-            grid.set_terrain(CellCoord::new(x, 12), TerrainKind::Cliff, 2);
+        for x in 34..39i16 {
+            grid.set_terrain(CellCoord::new(x, 22), TerrainKind::Cliff, 2);
         }
     }
     grid
 }
 
 fn seed_ore_and_gems(world: &mut SimWorld) {
-    // Player ore patch (NW)
-    for y in 14..18i16 {
-        for x in 10..14i16 {
+    // Player gold ore patch right beside the Refinery at `(20, 24)` — immediately visible on screen!
+    for y in 27..30i16 {
+        for x in 15..19i16 {
             world.ore.set_ore(CellCoord::new(x, y), 10, false);
         }
     }
-    // Contested gem field near bridges
-    for y in 17..20i16 {
-        for x in 21..25i16 {
+    // Contested gem field beside the central bridge approach
+    for y in 26..29i16 {
+        for x in 32..36i16 {
             world.ore.set_ore(CellCoord::new(x, y), 8, true);
         }
     }
-    // Enemy ore patch (SE)
-    for y in 28..32i16 {
-        for x in 32..36i16 {
+    // Enemy gold ore patch right beside the SE Refinery at `(42, 47)`
+    for y in 47..51i16 {
+        for x in 47..51i16 {
             world.ore.set_ore(CellCoord::new(x, y), 10, false);
         }
     }
