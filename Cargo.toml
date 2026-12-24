@@ -27,7 +27,7 @@ repository = "https://github.com/occcat/red-alert-web"
 [workspace.dependencies]
 arc-swap = "1.9"
 base64 = "0.22"
-bytemuck = { version = "1.25", default-features = false, features = ["derive"] }
+bytemuck = { version = "1.25", default-features = false, features = ["derive", "min_const_generics"] }
 crc32fast = "1.5"
 ed25519-dalek = { version = "2.2", default-features = false, features = ["fast"] }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
