@@ -11,37 +11,40 @@
 
 ```text
 resources/
-├── ra2-vanilla/                # 1. 红警原版（Red Alert 2 v1.006）
-│   ├── ra2.mix                 # 核心规则、界面与建筑/单位归档
+├── ra2-vanilla/                # 1. 红警原版（Red Alert 2 v1.006，键名 ra2）
+│   ├── ra2.mix                 # 核心规则、界面与建筑/单位归档（加密 MIX）
 │   ├── language.mix            # 本地化字符串表（ra2.csf）与字体
-│   ├── maps01.mix / maps02.mix # 盟军与苏军原版战役地图
-│   ├── theme.mix / audio.mix   # 经典配乐与音效（audio.idx + audio.bag）
-│   └── game.exe / ra2.exe      # 仅用于只读元信息校验，引擎不执行 32 位 PE
-├── republic-of-china/          # 2. 共和国之辉（Republic of China）
-│   ├── expand01.mix            # 共和国之辉扩展覆写归档（单位、图标与模型）
-│   ├── rules.ini / art.ini     # 中国阵营规则与美术覆写（或内嵌于 expand 归档）
-│   ├── ra2.csf                 # 中文字符串与任务文本表
-│   └── ...                     # 可为独立完整包，或仅放置相对原版的增量覆写文件
-├── yuris-revenge/              # 3. 尤里的复仇（Yuri's Revenge v1.001）
+│   ├── maps01.mix / maps02.mix # 盟军（17 关）与苏军（17 关）原版战役地图
+│   ├── multi.mix / theme.mix   # 对战地图与经典配乐（另含 40 张官方 .mmx）
+│   └── game.exe / ra2.exe      # 仅用于只读元信息与 Win32 对照，引擎不执行 32 位 PE
+├── republic-of-china/          # 2. 共和国之辉（Republic of China，键名 roc）
+│   ├── expand01.mix            # 共和国之辉扩展覆写归档（NEW MIX 格式）
+│   ├── expand02.mix            # 共和国之辉单位/图标扩展归档（OLD TD MIX 格式）
+│   ├── Ecache01.mix            # 补充缓存归档
+│   ├── rules.ini / art.ini     # 中国阵营规则（1,245 节）与美术（1,326 节）覆写
+│   ├── ra2.csf                 # 简体中文字符串与任务文本表（v3，4,489 条）
+│   └── ...                     # 可为独立完整副本，或仅放置相对原版的增量覆写文件
+├── yuris-revenge/              # 3. 尤里的复仇（Yuri's Revenge v1.001，键名 yr）
 │   ├── ra2md.mix               # 尤里资料片核心归档（rulesmd.ini / artmd.ini）
 │   ├── langmd.mix              # 资料片字符串表（ra2md.csf）
-│   ├── mapsmd03.mix            # 资料片战役地图
-│   ├── expandmd*.mix           # 补丁与附加归档
-│   └── gamemd.exe / ra2md.exe  # 仅用于只读参考校验，引擎不执行 32 位 PE
-└── mental-omega/               # 4. 心灵终结（Mental Omega 3.3.x）
-    ├── rulesmo.ini / artmo.ini # 心灵终结规则、阵营与 Ares/Phobos 扩展标签
-    ├── expandmo*.mix           # 心灵终结核心资产归档（厄普西隆/焚风等）
-    ├── Maps/MO/                # 心灵终结全系列单人与合作战役任务
-    ├── ra2mo.csf               # 战役剧情与单位文本表
-    └── Ares.dll / Syringe.exe  # 仅作版本特征识别；纯 Rust 引擎原生实现其扩展语义，不加载 DLL
+│   ├── mapsmd03.mix            # 资料片战役地图（盟军 + 苏军共 14 关）
+│   ├── expandmd01.mix          # 官方 v1.001 补丁归档（另含 multimd/thememd/.yro）
+│   └── gamemd.exe / RA2MD.exe  # 仅用于只读参考校验，引擎不执行 32 位 PE
+└── mental-omega/               # 4. 心灵终结（Mental Omega 3.3.6，键名 mo）
+    ├── expandmo95..99.mix      # 心灵终结核心资产、101 关战役与简体中文（expandmo98.mix）
+    ├── MapsMO/                 # 挑战、合作与标准模式地图（1,556 文件）
+    ├── INI/                    # 规则与模式配置目录（48 文件，含 Ares 扩展标签）
+    ├── RA2MO.ini               # 客户端与默认配置
+    └── Ares.dll / Syringe.exe  # 仅作版本特征识别；纯 Rust 引擎原生兼容 Ares/Phobos 扩展语义，不加载 DLL
 ```
 
-### 四版本叠加与复用规则
+### 四版本叠加、去重与实时热切换规则
 
-- **红警原版（`ra2-vanilla`）**：基础层，提供 RA2 核心地形、单位、配乐与盟苏双线战役。
-- **共和国之辉（`republic-of-china`）**：当目录下为增量包时，资源打包器按 `ra2-vanilla` → `republic-of-china` 的优先级叠加挂载；若目录下已是独立完整副本，打包器自动通过内容摘要与原版去重，无需人工拆分。
-- **尤里的复仇（`yuris-revenge`）**：作为资料片层，按原版逻辑优先读取 `*md.mix` / `rulesmd.ini` / `artmd.ini` 并回退基础共享资产。
-- **心灵终结（`mental-omega`）**：以尤里的复仇 1.001 为基础层叠加 Mental Omega 3.3.x 归档与 `Maps/MO/` 战役目录；纯 Rust 引擎在规则层与 Lua 5.4 脚本层原生兼容其使用的 Ares / Phobos 扩展标签，**绝不依赖也不注入 32 位 Windows DLL**，因此在 macOS、Linux、Windows 64 位及浏览器 WebAssembly 中均可一致运行。
+- **红警原版（`ra2` → `ra2-vanilla`）**：基础层，提供 RA2 核心地形、单位、配乐与盟苏双线 34 关战役。
+- **共和国之辉（`roc` → `republic-of-china`）**：零 DLL 注入的纯数据覆写层（约 2.36 MiB 增量，通过 `ra2.csf` 与 `rules.ini` 将 `[Confederation]` 映射为中国阵营并新增 58 个 INI 节）。无论目录放增量包还是独立完整副本，打包器均通过 BLAKE3 内容摘要与原版自动去重。
+- **尤里的复仇（`yr` → `yuris-revenge`）**：资料片层，按 `*md.mix` → `rulesmd.ini` / `artmd.ini` 优先级挂载，并复用原版共享地形与基础资产。
+- **心灵终结（`mo` → `mental-omega`）**：以尤里的复仇 1.001 为基础层叠加 `expandmo95..99.mix`、`INI/` 与 `MapsMO/`（实测 MO 3.3.6 包含 1,448 个 `Ares.dll` 钩子与 99 个辅助补丁，不含 `Phobos.dll`）；纯 Rust 引擎在规则层与 Lua 5.4 脚本层原生吸收其核心 Ares（及后续 Phobos）扩展语义，**绝不加载任何 32 位 Windows DLL**，在 Windows/macOS/Linux 64 位与 WebAssembly 中完全一致运行。
+- **同标签页随时无感切版**：打包后生成四份差异清单 `dist/manifests/{ra2,roc,yr,mo}.json` 与共享内容池 `dist/cas/blobs/<blake3>`。在网页端点击左侧边栏或携带 `?edition=ra2|roc|yr|mo` 切换版本时，加载器仅卸载旧版本独有条目并按需拉取目标版本增量差异，已驻留于内存或 IndexedDB（`ra-cas-v1`）的共享资产零重复下载。
 
 ```bash
 # 如本地资源存放在仓库外部目录，可通过环境变量覆盖默认路径

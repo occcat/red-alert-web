@@ -1,7 +1,8 @@
 # Red Alert Web 协作约定
 
 - 默认分支为 `main`。项目根目录始终保持在最新 `origin/main`，所有开发均在 `.worktree/` 下的独立工作区进行。
-- 本仓库采用 **100% 纯 Rust** 双端架构（64 位原生客户端 + `wasm32-unknown-unknown`），禁止引入 C/C++、Emscripten 或 SDL2 依赖；核心层严格保持单向依赖与跨平台确定性，详见[架构设计](docs/architecture.md)。
+- 本仓库采用 **100% 纯 Rust** 双端架构（Windows / macOS / Linux 64 位原生客户端 + `wasm32-unknown-unknown` 网页端），禁止引入 C/C++、Emscripten 或 SDL2 依赖；核心层严格保持单向依赖与跨平台位级确定性，详见[架构设计](docs/architecture.md)。
+- 坚持**垂直切片持续可玩**原则：每个重构里程碑均同步保持 Web 端（同标签页 `?edition=ra2|roc|yr|mo` 四版本增量无感热切换）与 64 位原生三端可编译、可运行。
 - 严禁将版权游戏资源（`resources/`、`.mix`、`.shp`、`.vxl`、`.tmp`、`.bag`、`.bik`、`.csf`、`.exe`、`.dll` 等）、本机配置、依赖目录与构建输出（`dist/`、`target/`）纳入版本控制；绝不对 `resources/` 执行 `git clean` 或破坏性操作。
 - 涉及多个项目或仓库时，每个项目必须独立执行本约定中的分支、提交、测试、PR/MR 合并与清理全流程。
 - 需要控制浏览器进行联调、抓取或端到端验证时，统一使用 `ego-browser`。
@@ -35,6 +36,7 @@
 - 设计测试架构与新增用例时，**必须综合评估时间、计算、下载与人工代价成本**，优先选择能覆盖改动风险的最低测试级别，制定并维护[分级测试计划](docs/testing.md)（L0–L3）。
 - 仓库 [CI 工作流](.github/workflows/ci.yml) 仅允许 `workflow_dispatch` 手动触发，禁止配置 `push`、`pull_request` 或定时触发。
 - 迭代编写期间避免反复运行耗时的全量检查；在准备提交或创建 PR 前按受影响路径统一执行对应级别的验证并如实记录耗时与未覆盖项。本地四版本资源准备方式见[本地资源规范](docs/resources.md)。
+- 重型 Windows 64 位原生编译、DX12/Vulkan 双后端 GPU 回归、四版本多 GB 资产 CAS 打包、多核战役压测与原版 Win32 二进制黄金轨迹采集，优先通过 `magpie` WeCanRemote 卸载至远程游戏电脑执行，具体分工与配方见[分级测试计划](docs/testing.md#远程-wecanremote-卸载验证)。
 
 ## 维护原则
 

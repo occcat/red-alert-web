@@ -110,11 +110,27 @@ cargo test --workspace --locked
 
 涉及页面加载器、四版本切换、WebGPU/WebGL2 渲染、WebAudio、热重载或交互体验时：
 
-1. 启动本地回环静态与开发服务，使用 `ego-browser` 打开本地首页，记录浏览器版本、后端类型（WebGPU 或 WebGL2 回退）与初始控制台状态（要求零未捕获异常）。
-2. 依次验证 **红警原版 → 共和国之辉 → 尤里的复仇 → 心灵终结** 四个入口的版本增量切换、资源挂载、主界面与实局渲染画面。
+1. 启动本地回环静态与开发服务，使用 `ego-browser` 打开本地首页，记录浏览器版本、渲染后端（WebGPU 或 WebGL2 回退）与初始控制台状态（要求零未捕获异常）。
+2. 通过左侧栏一键切版及 URL 参数依次验证 **`?edition=ra2`（红警原版）→ `?edition=roc`（共和国之辉）→ `?edition=yr`（尤里的复仇）→ `?edition=mo`（心灵终结）**，确认共享 CAS 资产零重复下载、增量挂载秒级切换至目标版本主界面，并核对配套侧边栏的阵营科技树/单位图鉴速查、快捷键预设、音频混音控制与碰撞/寻路/触发器调试开关工作正常。
 3. 验证战役开局过场/字幕/EVA 语音、框选与微操响应、帧边界修改 Lua 脚本热重载不掉线、以及通过 `pack.json` 动态挂载远程 Mod 单位包。
-4. 涉及桌面端改动时同步在 64 位原生客户端核对窗口缩放、高刷渲染插值（120/240Hz）与音频设备切换。
+4. 涉及桌面端改动时同步在 64 位原生客户端（macOS Metal 本机、Windows DX12/Vulkan 远程游戏电脑）核对窗口缩放、高刷渲染插值（120/240Hz）与音频设备切换。
 5. 关闭本地服务，仅在 PR 中记录脱敏后的验证结论与必要指标，不上传版权截图原始包或本机敏感路径。
+
+## 远程 WeCanRemote 卸载验证
+
+本机开发机（如 Apple Silicon Mac，剩余磁盘紧张且缺少 Windows MSVC/DX12/WoW64 环境）不适合长期承担多 GB 资产全量重打包、Windows 64 位 Release 全量编译与原版 Win32 二进制对照实验。借助 `magpie` MCP 下的 **WeCanRemote 远程游戏电脑**（实测规格：Windows 11 Pro x64 / AMD Ryzen 7 9700X 8C16T AVX-512 / 32 GiB DDR5 / AMD Radeon RX 9070 XT 16 GB DX12 Feature Level 12\_2 + Vulkan 1.4.367 + Radeon iGPU 双适配器 / `C:\` 空闲 300+ GB / VS2022 MSVC + Rust 工具链），采用「本机轻量开发 + 远程重型验证 + 手动 CI 收口」三层分工：
+
+| 宿主机 | 承担测试级别与核心任务 | 成本与效率收益 |
+| --- | --- | --- |
+| **本机 Mac** | L0 静态治理、L1 轻量纯 Rust 单测与 `clippy`、`wasm32` 快速编译、`ego-browser` L3 网页/四版本切版联调、macOS Metal 桌面端冒烟 | 保持本地磁盘轻盈，低延迟交互反馈 |
+| **远程 `游戏电脑`（WeCanRemote）** | L2 `x86_64-pc-windows-msvc` 原生编译 + `wgpu` DX12/Vulkan 双适配器离屏渲染回归；L2.5 四版本多 GB 资产 CAS + Zstd-19 打包、16 线程 149+ 关战役压测、三架构 BLAKE3 位一致核对、原版 Win32 `game.exe`/`gamemd.exe`/`Ares.dll`（WoW64）黄金轨迹采集 | 实测冷编译提速约 `29×`（高负载本机 `85.3s` → 远程 `2.65s`），16 线程 LCW 解压达 `33.45 GiB/s`、10,000 单位模拟达 `41,655 ticks/s`，零 CI 运行器配额消耗 |
+| **手动 CI（GitHub Actions）** | `ubuntu-24.04` Linux 64 位桌面端校验、发布前 `os_matrix` 三端最终核验与 `build_wasm` 契约复核 | 仅在里程碑收口手动触发，杜绝常规提交浪费配额 |
+
+### 远程执行约束与操作规范
+
+1. **隔离工作区**：远程验证统一使用独立克隆目录 `C:\Users\Huiliu\red-alert-web-lab`（四版本参考资源存放于独立目录，绝不污染系统目录或提交入库）。
+2. **三架构位级一致性对账**：Windows 64 位（`x86_64-pc-windows-msvc`）、macOS ARM64（`aarch64-apple-darwin`）与浏览器（`wasm32-unknown-unknown`）已实测在 10,000 SoA 单位 × 1,000 Tick 场景下达成 12/12 摘要位级全等；后续改动模拟内核时，只需把远程 `ra-qa --parity-hash` 输出的 BLAKE3 摘要与本机及 Wasm 端逐位比对即可证明跨端联机零漂移。
+3. **调度边界与清理卫生**：`magpie` WeCanRemote MCP 仅由主会话或 Coordinator 调用；超过 45 秒的重型构建统一使用后台任务（`background: true`），通过 `wait` / `logs` 获取输出并在结束后显式 `close` 任务句柄，及时清理一次性临时缓存。
 
 ## 手动 CI
 
