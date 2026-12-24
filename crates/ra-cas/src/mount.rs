@@ -317,12 +317,13 @@ impl DynamicMountQueue {
 
         let mut layer_entries = Vec::with_capacity(manifest.entries.len());
         for (path, entry) in &manifest.entries {
-            let bytes = store
-                .get_by_blake3(&entry.blake3)
-                .ok_or_else(|| CasError::MissingBlob {
-                    path: path.clone(),
-                    hash: entry.blake3.clone(),
-                })?;
+            let bytes =
+                store
+                    .get_by_blake3(&entry.blake3)
+                    .ok_or_else(|| CasError::MissingBlob {
+                        path: path.clone(),
+                        hash: entry.blake3.clone(),
+                    })?;
             layer_entries.push((path.clone(), bytes.to_vec()));
         }
 

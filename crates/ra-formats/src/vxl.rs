@@ -14,7 +14,9 @@ impl fmt::Display for VxlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TooShort => write!(f, "VXL/HVA buffer too short"),
-            Self::InvalidMagic => write!(f, "invalid VXL header magic (expected 'Voxel Animation')"),
+            Self::InvalidMagic => {
+                write!(f, "invalid VXL header magic (expected 'Voxel Animation')")
+            }
             Self::OutOfBounds => write!(f, "VXL/HVA section offset out of bounds"),
         }
     }
@@ -487,7 +489,9 @@ impl HvaFile {
     }
 
     pub fn matrix(&self, frame: usize, limb: usize) -> Option<&[f32; 12]> {
-        let idx = frame.checked_mul(self.limb_count as usize)?.checked_add(limb)?;
+        let idx = frame
+            .checked_mul(self.limb_count as usize)?
+            .checked_add(limb)?;
         self.matrices.get(idx)
     }
 

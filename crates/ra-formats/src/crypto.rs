@@ -110,9 +110,7 @@ impl U320 {
         for (i, &a_limb) in self.0.iter().enumerate() {
             let mut carry = 0u128;
             for (j, &b_limb) in rhs.0.iter().enumerate() {
-                let acc = u128::from(a_limb) * u128::from(b_limb)
-                    + u128::from(prod[i + j])
-                    + carry;
+                let acc = u128::from(a_limb) * u128::from(b_limb) + u128::from(prod[i + j]) + carry;
                 prod[i + j] = acc as u64;
                 carry = acc >> 64;
             }

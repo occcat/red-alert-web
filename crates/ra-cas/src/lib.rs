@@ -178,7 +178,7 @@ mod tests {
         let shp_zstd = compress_zstd_pure(&shp_raw);
 
         let wav_raw = make_synthetic_wav(&[0, 500, 1200, 2000, 1500, 300, -400, -1200]);
-        let wav_dpcm = encode_wav_delta_pcm(&wav_raw).unwrap();
+        let wav_dpcm = encode_wav_delta_pcm(&wav_raw);
         let wav_zstd = compress_zstd_pure(&wav_dpcm);
 
         let lua_raw = b"local hp = 400\nfunction on_tick(ctx) return hp end\n".to_vec();
@@ -248,7 +248,10 @@ mod tests {
         assert_eq!(after.generation(), 1);
         assert!(after.has_pack("mod-apocalypse-mk2"));
         assert_eq!(after.resolve("shp/apocmk2.shp"), Some(shp_raw.as_slice()));
-        assert_eq!(after.resolve("audio/apoc_fire.wav"), Some(wav_raw.as_slice()));
+        assert_eq!(
+            after.resolve("audio/apoc_fire.wav"),
+            Some(wav_raw.as_slice())
+        );
         assert_eq!(after.resolve("scripts/apoc.lua"), Some(lua_raw.as_slice()));
         // Reader holding `before` snapshot saw zero mutation mid-tick
         assert_eq!(before.resolve("shp/apocmk2.shp"), None);
@@ -332,26 +335,22 @@ mod tests {
 
         // 1. Signed with untrusted key -> InvalidSignature
         manifest.sign(&wrong_sk).unwrap();
-        let err = verify_and_assemble_pack_default(
-            &manifest,
-            Some(&vk),
-            MountPolicy::default(),
-            |_| Some(payload.clone()),
-        )
-        .unwrap_err();
+        let err =
+            verify_and_assemble_pack_default(&manifest, Some(&vk), MountPolicy::default(), |_| {
+                Some(payload.clone())
+            })
+            .unwrap_err();
         assert!(matches!(err, CasError::InvalidSignature(_)));
 
         // 2. Signed with trusted key, but 1 byte tampered in wire blob -> BlobSha256Mismatch BEFORE decompression
         manifest.sign(&sk).unwrap();
         let mut tampered = payload.clone();
         tampered[0] ^= 0x01;
-        let err = verify_and_assemble_pack_default(
-            &manifest,
-            Some(&vk),
-            MountPolicy::default(),
-            |_| Some(tampered.clone()),
-        )
-        .unwrap_err();
+        let err =
+            verify_and_assemble_pack_default(&manifest, Some(&vk), MountPolicy::default(), |_| {
+                Some(tampered.clone())
+            })
+            .unwrap_err();
         assert!(matches!(err, CasError::BlobSha256Mismatch { .. }));
     }
 

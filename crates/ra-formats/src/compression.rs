@@ -160,7 +160,10 @@ pub fn encode_lcw(src: &[u8]) -> Vec<u8> {
 
 /// Decodes a chunked Format80 stream (`[u16 comp_len, u16 uncomp_len, payload...]*`),
 /// as used in `[OverlayPack]` and `[OverlayDataPack]`.
-pub fn decode_chunked_lcw(src: &[u8], expected_out_len: usize) -> Result<Vec<u8>, CompressionError> {
+pub fn decode_chunked_lcw(
+    src: &[u8],
+    expected_out_len: usize,
+) -> Result<Vec<u8>, CompressionError> {
     let mut out = vec![0u8; expected_out_len];
     let mut sp = 0usize;
     let mut dp = 0usize;

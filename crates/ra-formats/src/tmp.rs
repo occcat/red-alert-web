@@ -156,12 +156,12 @@ impl TmpFile {
                 None
             };
 
-            let extra_z_data = if has_extra && has_z && cursor.saturating_add(extra_len) <= data.len()
-            {
-                Some(data[cursor..cursor + extra_len].to_vec())
-            } else {
-                None
-            };
+            let extra_z_data =
+                if has_extra && has_z && cursor.saturating_add(extra_len) <= data.len() {
+                    Some(data[cursor..cursor + extra_len].to_vec())
+                } else {
+                    None
+                };
 
             tiles.push(Some(TmpTile {
                 x,

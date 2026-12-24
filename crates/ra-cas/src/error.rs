@@ -42,7 +42,10 @@ pub enum CasError {
     /// Layer 3: Decompressed output exceeded declared or policy cap (anti-bomb).
     DecompressionBomb { path: String, cap_bytes: u64 },
     /// Layer 3: Total uncompressed pack payload exceeded policy budget.
-    PackBudgetExceeded { total_raw_bytes: u64, cap_bytes: u64 },
+    PackBudgetExceeded {
+        total_raw_bytes: u64,
+        cap_bytes: u64,
+    },
     /// Layer 3: Decompression stream failure.
     DecompressionFailed { path: String, reason: String },
     /// Asset-specific codec decode failure (e.g., Delta-PCM WAV).

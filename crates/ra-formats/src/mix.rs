@@ -17,7 +17,11 @@ use crate::crypto::{
 pub enum MixError {
     TooShort,
     InvalidHeader(&'static str),
-    OutOfBounds { offset: usize, size: usize, len: usize },
+    OutOfBounds {
+        offset: usize,
+        size: usize,
+        len: usize,
+    },
     Crypto(&'static str),
 }
 
@@ -460,8 +464,7 @@ fn parse_plain_header(data: &[u8], offset: usize) -> Result<(Vec<MixEntry>, usiz
     let mut pos = offset + 6;
     for _ in 0..count {
         let id = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
-        let off =
-            u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]);
+        let off = u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]);
         let size =
             u32::from_le_bytes([data[pos + 8], data[pos + 9], data[pos + 10], data[pos + 11]]);
         entries.push(MixEntry {
@@ -604,7 +607,10 @@ pub fn build_plain_mix(files: &[(&str, &[u8])], include_lmd: bool) -> Vec<u8> {
 }
 
 /// Builds an encrypted Extended RA2/YR `.MIX` archive using an 80-byte RSA keyblock.
-pub fn build_encrypted_mix(files: &[(&str, &[u8])], keyblock: &[u8; 80]) -> Result<Vec<u8>, MixError> {
+pub fn build_encrypted_mix(
+    files: &[(&str, &[u8])],
+    keyblock: &[u8; 80],
+) -> Result<Vec<u8>, MixError> {
     let plain = build_plain_mix(files, true);
     let count = u16::from_le_bytes([plain[4], plain[5]]) as usize;
     let raw_header_len = 6 + count * 12;

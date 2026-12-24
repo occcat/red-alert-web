@@ -79,7 +79,10 @@ impl IniDocument {
             if let Some(eq) = line.find('=') {
                 let k = line[..eq].trim().to_string();
                 let v = line[eq + 1..].trim().to_string();
-                sections.entry(cur_section.clone()).or_default().push((k, v));
+                sections
+                    .entry(cur_section.clone())
+                    .or_default()
+                    .push((k, v));
             }
         }
         Self { sections }

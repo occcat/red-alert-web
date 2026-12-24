@@ -67,13 +67,12 @@ pub fn decompress_zstd_capped(
     compressed: &[u8],
     raw_bytes_cap: u64,
 ) -> CasResult<Vec<u8>> {
-    let mut decoder =
-        StreamingDecoder::new(Cursor::new(compressed)).map_err(|e| {
-            CasError::DecompressionFailed {
-                path: logical_path.to_owned(),
-                reason: e.to_string(),
-            }
-        })?;
+    let mut decoder = StreamingDecoder::new(Cursor::new(compressed)).map_err(|e| {
+        CasError::DecompressionFailed {
+            path: logical_path.to_owned(),
+            reason: e.to_string(),
+        }
+    })?;
     read_capped(logical_path, &mut decoder, raw_bytes_cap)
 }
 
@@ -87,7 +86,11 @@ pub fn decompress_zlib_capped(
     read_capped(logical_path, &mut decoder, raw_bytes_cap)
 }
 
-fn read_capped<R: Read>(logical_path: &str, reader: &mut R, raw_bytes_cap: u64) -> CasResult<Vec<u8>> {
+fn read_capped<R: Read>(
+    logical_path: &str,
+    reader: &mut R,
+    raw_bytes_cap: u64,
+) -> CasResult<Vec<u8>> {
     let limit = raw_bytes_cap.saturating_add(1);
     let initial_cap = usize::try_from(raw_bytes_cap.min(1024 * 1024)).unwrap_or(1024 * 1024);
     let mut out = Vec::with_capacity(initial_cap);
@@ -186,11 +189,10 @@ pub fn compress_zstd_pure(raw: &[u8]) -> Vec<u8> {
 /// Compresses `raw` bytes using standard Zlib deflate (for tests and tooling parity).
 pub fn compress_zlib(raw: &[u8]) -> CasResult<Vec<u8>> {
     let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
-    enc.write_all(raw)
-        .map_err(|e| CasError::CodecError {
-            path: "<zlib>".to_owned(),
-            reason: e.to_string(),
-        })?;
+    enc.write_all(raw).map_err(|e| CasError::CodecError {
+        path: "<zlib>".to_owned(),
+        reason: e.to_string(),
+    })?;
     enc.finish().map_err(|e| CasError::CodecError {
         path: "<zlib>".to_owned(),
         reason: e.to_string(),
@@ -238,10 +240,7 @@ pub fn decode_asset_blob(
         AssetCodec::Zlib => decompress_zlib_capped(&clean_path, wire_blob, cap)?,
         AssetCodec::DpcmZstdWav => {
             let dpcm_wav = decompress_zstd_capped(&clean_path, wire_blob, cap)?;
-            decode_wav_delta_pcm(&dpcm_wav).map_err(|e| CasError::CodecError {
-                path: clean_path.clone(),
-                reason: e.to_string(),
-            })?
+            decode_wav_delta_pcm(dpcm_wav)
         }
     };
 
