@@ -9,7 +9,7 @@
 
 ## 分支与 Worktree 工作流
 
-- 从最新 `origin/main` 起步，所有工作分支名使用纯英语，格式为 `$USER/<英文方案简述>`（推荐小写单词加连字符，如 `huiliu/mix-parser`、`huiliu/lua-hot-reload`）。
+- 从最新 `origin/main` 起步，所有工作分支名使用纯英语，格式为 `$USER/<英文方案简述>`（推荐小写单词加连字符，如 `alice/mix-parser`、`alice/lua-hot-reload`）。
 - 创建前必须确认 `.worktree/` 已被 `.gitignore` 忽略，并对本地分支、远端分支与现有 worktree 完成查重，禁止复写已有分支或复用他人工作目录；完整命令见[工作流指南](docs/workflow.md)。
 
 ## 提交规范与里程碑粒度

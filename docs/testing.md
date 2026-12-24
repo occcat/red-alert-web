@@ -128,7 +128,7 @@ cargo test --workspace --locked
 
 ### 远程执行约束与操作规范
 
-1. **隔离工作区**：远程验证统一使用独立克隆目录 `C:\Users\Huiliu\red-alert-web-lab`（四版本参考资源存放于独立目录，绝不污染系统目录或提交入库）。
+1. **隔离工作区**：远程验证统一使用独立克隆目录 `%USERPROFILE%\red-alert-web-lab`（四版本参考资源存放于独立目录，绝不污染系统目录或提交入库）。
 2. **三架构位级一致性对账**：Windows 64 位（`x86_64-pc-windows-msvc`）、macOS ARM64（`aarch64-apple-darwin`）与浏览器（`wasm32-unknown-unknown`）已实测在 10,000 SoA 单位 × 1,000 Tick 场景下达成 12/12 摘要位级全等；后续改动模拟内核时，只需把远程 `ra-qa --parity-hash` 输出的 BLAKE3 摘要与本机及 Wasm 端逐位比对即可证明跨端联机零漂移。
 3. **调度边界与清理卫生**：`magpie` WeCanRemote MCP 仅由主会话或 Coordinator 调用；超过 45 秒的重型构建统一使用后台任务（`background: true`），通过 `wait` / `logs` 获取输出并在结束后显式 `close` 任务句柄，及时清理一次性临时缓存。
 
