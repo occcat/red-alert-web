@@ -2454,23 +2454,17 @@ impl GameApp {
                     self.visuals.push_impact_fx(*coord, *owner_house, false);
                     if *owner_house != self.player_house && self.player_asset_near(*coord, 3 * 256)
                     {
-                        self.visuals
-                            .push_radar_ping(coord.to_cell(), [255, 110, 48, 255], 45);
-                        let off_screen = !self.is_world_coord_on_screen(*coord);
-                        if self.world.tick.saturating_sub(self.last_combat_alert_tick) >= 90
-                            || (off_screen
-                                && self.world.tick.saturating_sub(self.last_combat_alert_tick)
-                                    >= 45)
-                        {
-                            self.last_combat_alert_tick = self.world.tick;
-                            let msg = if off_screen {
-                                String::from("警告：我方部队正在交火！（屏幕外遇袭，点击雷达定位）")
-                            } else {
-                                String::from("警告：我方部队正在交火！")
-                            };
-                            self.push_eva_log(msg.clone());
-                            self.set_subtitle("EVA_UNDER_ATTACK", msg, 120);
-                        }
+                        self.trigger_under_attack_alert(*coord);
+                    }
+                }
+                SimEvent::UnitDamaged {
+                    house,
+                    coord,
+                    damage,
+                    ..
+                } => {
+                    if *house == self.player_house && *damage > 0 {
+                        self.trigger_under_attack_alert(*coord);
                     }
                 }
                 SimEvent::UnitDestroyed {
@@ -3041,6 +3035,24 @@ impl GameApp {
             self.visuals.camera.snap_to_target();
             self.sync_audio_listener();
             self.state_dirty = true;
+        }
+    }
+
+    fn trigger_under_attack_alert(&mut self, coord: ra_core::CoordStruct) {
+        self.visuals
+            .push_radar_ping(coord.to_cell(), [255, 110, 48, 255], 45);
+        let off_screen = !self.is_world_coord_on_screen(coord);
+        let elapsed = self.world.tick.saturating_sub(self.last_combat_alert_tick);
+        let cooldown = if off_screen { 45 } else { 90 };
+        if self.last_combat_alert_tick == 0 || elapsed >= cooldown {
+            self.last_combat_alert_tick = self.world.tick.max(1);
+            let msg = if off_screen {
+                String::from("警告：我方部队正在交火！（屏幕外遇袭，点击雷达定位）")
+            } else {
+                String::from("警告：我方部队正在交火！")
+            };
+            self.push_eva_log(msg.clone());
+            self.set_subtitle("EVA_UNDER_ATTACK", msg, 120);
         }
     }
 

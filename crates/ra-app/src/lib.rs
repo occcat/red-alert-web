@@ -795,4 +795,33 @@ mod tests {
             "steady-state frames must incur zero sprite cache misses"
         );
     }
+
+    #[test]
+    fn offscreen_unit_damaged_triggers_radar_ping_and_throttled_eva_alert() {
+        use ra_core::{CellCoord, GenerationalId};
+
+        let mut app = GameApp::new(EditionId::Ra2, 640, 400);
+        // Spawn a friendly scout far off-screen (SE corner) and apply direct hitscan damage.
+        let far_coord = CellCoord::new(82, 82).to_lepton_center(0);
+        let scout = app.world.spawn_unit("MTNK", 0, far_coord);
+        let attacker = app
+            .world
+            .spawn_unit("HTNK", 1, CellCoord::new(83, 82).to_lepton_center(0));
+        app.world.apply_direct_damage(scout, 40, None, attacker);
+        assert!(scout != GenerationalId::INVALID);
+
+        app.tick(1);
+        assert!(
+            !app.visuals.radar_pings.is_empty(),
+            "expected radar ping when off-screen player unit takes UnitDamaged"
+        );
+        let snap = parse_snapshot(&mut app);
+        assert!(
+            snap.eva_log
+                .iter()
+                .any(|line| line.contains("警告：我方部队正在交火！")),
+            "expected EVA alert in eva_log, got {:?}",
+            snap.eva_log
+        );
+    }
 }
