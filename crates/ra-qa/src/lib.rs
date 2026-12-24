@@ -6,15 +6,22 @@
 
 #![forbid(unsafe_code)]
 
+pub mod campaign;
 pub mod lockstep;
 pub mod parity;
+pub mod render;
 pub mod scanner;
 
+pub use campaign::{
+    run_campaign_golden, CampaignGoldenConfig, CampaignGoldenReport, RealMissionSummary,
+    SyntheticSuiteSummary,
+};
 pub use lockstep::{
     run_lockstep_verify, LockstepPhaseSummary, LockstepVerifyConfig, LockstepVerifyReport,
 };
 pub use parity::{run_parity_bench, ParityBenchConfig, ParityBenchReport};
 pub use ra_core::ENGINE_VERSION;
+pub use render::{run_render_golden, RenderGoldenConfig, RenderGoldenReport};
 pub use scanner::{
     run_scan_resources, EditionScanSummary, FormatStat, PairwiseOverlapRatio, ScanResourcesConfig,
     ScanResourcesReport,
@@ -33,6 +40,8 @@ pub fn run_cli(args: &[String]) -> Result<String, String> {
         "parity-bench" => handle_parity_bench(rest),
         "lockstep-verify" => handle_lockstep_verify(rest),
         "scan-resources" => handle_scan_resources(rest),
+        "campaign-golden" => handle_campaign_golden(rest),
+        "render-golden" => handle_render_golden(rest),
         other => Err(format!("unknown subcommand '{other}'\n\n{}", usage_text())),
     }
 }
@@ -48,7 +57,9 @@ pub fn usage_text() -> String {
          SUBCOMMANDS:\n\
            parity-bench     [--units 10000] [--ticks 1000] [--edition mo] [--seed 2026] [--no-repeat] [--json]\n\
            lockstep-verify  [--ticks 500] [--rtt-ms 120] [--seed 4242] [--json]\n\
-           scan-resources   --root <DIR> [--json [<OUT>]] [--strict]\n"
+           scan-resources   --root <DIR> [--json [<OUT>]] [--strict]\n\
+           campaign-golden  [--resources <DIR>] [--synthetic] [--json [<OUT>]]\n\
+           render-golden    [--width 320] [--height 240] [--json]\n"
     )
 }
 
@@ -269,5 +280,243 @@ fn handle_scan_resources(args: &[String]) -> Result<String, String> {
             out.push_str(&format!("\n  json_report={}", p.display()));
         }
         Ok(out)
+    }
+}
+
+fn handle_campaign_golden(args: &[String]) -> Result<String, String> {
+    let mut resources: Option<std::path::PathBuf> = None;
+    let mut explicit_synthetic = false;
+    let mut json_out: Option<std::path::PathBuf> = None;
+    let mut print_json = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--resources" => {
+                let raw = next_arg(args, &mut i, "--resources")?;
+                resources = Some(std::path::PathBuf::from(raw));
+            }
+            "--synthetic" => explicit_synthetic = true,
+            "--json" => {
+                if let Some(next) = args.get(i + 1) {
+                    if !next.starts_with("--") {
+                        i += 1;
+                        json_out = Some(std::path::PathBuf::from(next));
+                    } else {
+                        print_json = true;
+                    }
+                } else {
+                    print_json = true;
+                }
+            }
+            other => return Err(format!("unknown campaign-golden option '{other}'")),
+        }
+        i += 1;
+    }
+
+    let include_synthetic = explicit_synthetic || resources.is_none();
+    let cfg = CampaignGoldenConfig {
+        resources,
+        include_synthetic,
+        json_out: json_out.clone(),
+    };
+    let report = run_campaign_golden(&cfg)?;
+    if print_json {
+        serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize CampaignGoldenReport: {e}"))
+    } else {
+        let mut out = format!(
+            "campaign-golden (synthetic={} | real_missions={} | failures={} | combined_blake3={} | elapsed={:.1}ms)",
+            report.synthetic_suites.len(),
+            report.real_missions.len(),
+            report.total_failures,
+            report.combined_golden_blake3,
+            report.elapsed_ms
+        );
+        for suite in &report.synthetic_suites {
+            out.push_str(&format!(
+                "\n  [suite:{}] ed={} chunks={} triggers={} passed={} blake3={}",
+                suite.name,
+                suite.edition,
+                suite.chunks,
+                suite.triggers,
+                suite.passed,
+                suite.trace_blake3
+            ));
+        }
+        if let Some(p) = json_out {
+            out.push_str(&format!("\n  json_report={}", p.display()));
+        }
+        Ok(out)
+    }
+}
+
+fn handle_render_golden(args: &[String]) -> Result<String, String> {
+    let mut cfg = RenderGoldenConfig::default();
+    let mut json = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--width" => {
+                let raw = next_arg(args, &mut i, "--width")?;
+                cfg.width = raw
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --width '{raw}': {e}"))?;
+            }
+            "--height" => {
+                let raw = next_arg(args, &mut i, "--height")?;
+                cfg.height = raw
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --height '{raw}': {e}"))?;
+            }
+            "--json" => json = true,
+            other => return Err(format!("unknown render-golden option '{other}'")),
+        }
+        i += 1;
+    }
+
+    let report = run_render_golden(&cfg)?;
+    if json {
+        serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize RenderGoldenReport: {e}"))
+    } else {
+        Ok(format!(
+            "render-golden ({}x{} | dirs={} | pages={} | repeat_parity={} | distinct={} | elapsed={:.1}ms)\n  \
+             daylight_blake3={}\n  \
+             night_blake3   ={}\n  \
+             radar_on_blake3={}\n  \
+             radar_st_blake3={}\n  \
+             combined_blake3={}",
+            report.width,
+            report.height,
+            report.baked_voxel_directions,
+            report.atlas_pages_used,
+            report.repeat_bit_parity,
+            report.lighting_and_radar_distinct,
+            report.elapsed_ms,
+            report.daylight_battle_blake3,
+            report.night_ambient_blake3,
+            report.radar_online_blake3,
+            report.radar_offline_static_blake3,
+            report.combined_golden_blake3
+        ))
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use ra_formats::{build_plain_mix, Palette, ParsedMap};
+
+    use super::*;
+
+    static NEXT_CLI_TMP: AtomicU64 = AtomicU64::new(1);
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn cli_end_to_end_exercises_all_five_subcommands() {
+        let help = match run_cli(&args(&["--help"])) {
+            Ok(s) => s,
+            Err(e) => panic!("--help failed: {e}"),
+        };
+        assert!(help.contains("parity-bench"));
+        assert!(help.contains("lockstep-verify"));
+        assert!(help.contains("scan-resources"));
+        assert!(help.contains("campaign-golden"));
+        assert!(help.contains("render-golden"));
+
+        let parity_json = match run_cli(&args(&[
+            "parity-bench",
+            "--units",
+            "64",
+            "--ticks",
+            "15",
+            "--json",
+        ])) {
+            Ok(s) => s,
+            Err(e) => panic!("parity-bench CLI failed: {e}"),
+        };
+        let parity_rep: ParityBenchReport = match serde_json::from_str(&parity_json) {
+            Ok(r) => r,
+            Err(e) => panic!("parse ParityBenchReport JSON failed: {e}"),
+        };
+        assert!(parity_rep.repeat_bit_parity);
+
+        let lockstep_json = match run_cli(&args(&[
+            "lockstep-verify",
+            "--ticks",
+            "60",
+            "--rtt-ms",
+            "120",
+            "--json",
+        ])) {
+            Ok(s) => s,
+            Err(e) => panic!("lockstep-verify CLI failed: {e}"),
+        };
+        let lockstep_rep: LockstepVerifyReport = match serde_json::from_str(&lockstep_json) {
+            Ok(r) => r,
+            Err(e) => panic!("parse LockstepVerifyReport JSON failed: {e}"),
+        };
+        assert!(lockstep_rep.all_passed);
+
+        let camp_json = match run_cli(&args(&["campaign-golden", "--synthetic", "--json"])) {
+            Ok(s) => s,
+            Err(e) => panic!("campaign-golden CLI failed: {e}"),
+        };
+        let camp_rep: CampaignGoldenReport = match serde_json::from_str(&camp_json) {
+            Ok(r) => r,
+            Err(e) => panic!("parse CampaignGoldenReport JSON failed: {e}"),
+        };
+        assert!(camp_rep.all_passed);
+        assert_eq!(camp_rep.synthetic_suites.len(), 4);
+
+        let render_json = match run_cli(&args(&["render-golden", "--json"])) {
+            Ok(s) => s,
+            Err(e) => panic!("render-golden CLI failed: {e}"),
+        };
+        let render_rep: RenderGoldenReport = match serde_json::from_str(&render_json) {
+            Ok(r) => r,
+            Err(e) => panic!("parse RenderGoldenReport JSON failed: {e}"),
+        };
+        assert!(render_rep.repeat_bit_parity);
+
+        // End-to-end scan-resources via CLI against synthetic fixture dir.
+        let seq = NEXT_CLI_TMP.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("ra_qa_cli_{}_{}", std::process::id(), seq));
+        let _ = fs::remove_dir_all(&root);
+        let ra2_dir = root.join("ra2-vanilla");
+        if let Err(e) = fs::create_dir_all(&ra2_dir) {
+            panic!("mkdir failed: {e}");
+        }
+        let pal = Palette::synthetic_bytes();
+        let map = ParsedMap::build_synthetic(12, 12);
+        let mix = build_plain_mix(&[("unittem.pal", &pal), ("all01t.map", &map)], true);
+        if let Err(e) = fs::write(ra2_dir.join("local.mix"), &mix) {
+            panic!("write local.mix failed: {e}");
+        }
+
+        let root_str = root.to_string_lossy().into_owned();
+        let scan_json = match run_cli(&args(&[
+            "scan-resources",
+            "--root",
+            &root_str,
+            "--strict",
+            "--json",
+        ])) {
+            Ok(s) => s,
+            Err(e) => panic!("scan-resources CLI failed: {e}"),
+        };
+        let scan_rep: ScanResourcesReport = match serde_json::from_str(&scan_json) {
+            Ok(r) => r,
+            Err(e) => panic!("parse ScanResourcesReport JSON failed: {e}"),
+        };
+        assert!(scan_rep.zero_failures);
+        assert_eq!(scan_rep.total_mix_files, 1);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
