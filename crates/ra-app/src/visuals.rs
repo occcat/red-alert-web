@@ -163,6 +163,8 @@ enum CachedTechnoArt {
 pub struct TacticalVisuals {
     pub width: u32,
     pub height: u32,
+    pub map_w: u16,
+    pub map_h: u16,
     pub atlas: R8AtlasPacker,
     pub lut: PaletteLightingLut,
     /// Primary faction-remapped unit/building palette (`unit{th}.pal`).
@@ -245,6 +247,8 @@ impl TacticalVisuals {
         Self {
             width: w,
             height: h,
+            map_w,
+            map_h,
             atlas,
             lut,
             palette_id: unit_pal_id,
@@ -360,6 +364,8 @@ impl TacticalVisuals {
         self.techno_cache.clear();
         self.combat_fx.clear();
 
+        self.map_w = map_w;
+        self.map_h = map_h;
         self.terrain_chunks = TerrainChunkGrid::new(map_w, map_h);
         self.terrain_chunks.mark_all_dirty();
         let (min_px, max_px) = map_pixel_bounds(map_w, map_h);

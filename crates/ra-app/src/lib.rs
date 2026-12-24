@@ -519,6 +519,13 @@ mod tests {
         );
     }
 
+    fn parse_snapshot(app: &mut GameApp) -> AppStateSnapshot {
+        match serde_json::from_str(app.state_json()) {
+            Ok(s) => s,
+            Err(e) => panic!("state_json parse failed: {e}"),
+        }
+    }
+
     #[test]
     fn interactive_building_placement_building_selection_and_conflict_free_camera() {
         use ra_core::{blake3_256, world_to_screen_px, CellCoord, SimWorldBridge};
@@ -556,10 +563,10 @@ mod tests {
 
         // 'Q' arms attack-move, 'Esc' cancels it.
         app.handle_key(81, true, 0);
-        let snap_q: AppStateSnapshot = serde_json::from_str(app.state_json()).unwrap();
+        let snap_q = parse_snapshot(&mut app);
         assert!(snap_q.attack_move_armed);
         app.handle_key(27, true, 0);
-        let snap_esc: AppStateSnapshot = serde_json::from_str(app.state_json()).unwrap();
+        let snap_esc = parse_snapshot(&mut app);
         assert!(!snap_esc.attack_move_armed);
 
         // Re-center on player base.
@@ -569,7 +576,7 @@ mod tests {
         let _ = app.handle_ui_command(4, 2, 0); // toggle instant build on
         assert_eq!(app.handle_ui_command(0, 0, 0), 1); // queue first building (GAPOWR)
         app.tick(3);
-        let snap_ready: AppStateSnapshot = serde_json::from_str(app.state_json()).unwrap();
+        let snap_ready = parse_snapshot(&mut app);
         assert!(
             snap_ready.queues[0].ready,
             "expected building queue 0 ready"
@@ -577,7 +584,7 @@ mod tests {
 
         let baseline_hash = blake3_256(app.render_frame_rgba8(0));
         assert_eq!(app.handle_ui_command(1, 0, 0), 1); // arm interactive placement mode
-        let snap_armed: AppStateSnapshot = serde_json::from_str(app.state_json()).unwrap();
+        let snap_armed = parse_snapshot(&mut app);
         assert!(snap_armed.placement_active);
         assert_eq!(snap_armed.placement_queue, 0);
         assert!(!snap_armed.placement_building_id.is_empty());
@@ -597,7 +604,7 @@ mod tests {
 
         // Right-click cancels placement mode cleanly.
         app.handle_pointer(1, 2, hover_x, hover_y, 0);
-        let snap_cancel: AppStateSnapshot = serde_json::from_str(app.state_json()).unwrap();
+        let snap_cancel = parse_snapshot(&mut app);
         assert!(!snap_cancel.placement_active);
         assert_eq!(snap_cancel.placement_queue, -1);
 
@@ -621,21 +628,21 @@ mod tests {
             })
             .count();
         assert_eq!(buildings_after, buildings_before + 1);
-        let snap_placed: AppStateSnapshot = serde_json::from_str(app.state_json()).unwrap();
+        let snap_placed = parse_snapshot(&mut app);
         assert!(!snap_placed.placement_active);
 
         // 4. Left-click building selection -> SetRallyPoint, ToggleRepair (4,15), Sell (4,16).
-        let wf_idx = (0..app.world.units.len())
-            .find(|&i| {
-                app.world.units.is_alive(i)
-                    && app.world.units.house_id[i] == 0
-                    && app.world.units.has_flag(i, UNIT_FLAG_BUILDING)
-                    && app
-                        .world
-                        .entity_type_name(app.world.units.id_at(i))
-                        .is_some_and(|n| n.eq_ignore_ascii_case("GAWEAP"))
-            })
-            .expect("expected friendly War Factory");
+        let Some(wf_idx) = (0..app.world.units.len()).find(|&i| {
+            app.world.units.is_alive(i)
+                && app.world.units.house_id[i] == 0
+                && app.world.units.has_flag(i, UNIT_FLAG_BUILDING)
+                && app
+                    .world
+                    .entity_type_name(app.world.units.id_at(i))
+                    .is_some_and(|n| n.eq_ignore_ascii_case("GAWEAP"))
+        }) else {
+            panic!("expected friendly War Factory");
+        };
         let wf_id = app.world.units.id_at(wf_idx);
         let wf_sp = world_to_screen_px(app.world.units.coord_at(wf_idx));
         let [ox2, oy2] = app.visuals.camera.origin_px();
@@ -643,7 +650,7 @@ mod tests {
         let wf_sy = wf_sp.y - oy2;
         app.handle_pointer(1, 0, wf_sx, wf_sy, 0);
         app.handle_pointer(2, 0, wf_sx, wf_sy, 0);
-        let snap_bldg: AppStateSnapshot = serde_json::from_str(app.state_json()).unwrap();
+        let snap_bldg = parse_snapshot(&mut app);
         assert_eq!(snap_bldg.selected_building_count, 1);
         assert!(snap_bldg.can_sell_or_repair);
 
@@ -663,10 +670,112 @@ mod tests {
         assert!(app.world.units.hp[wf_idx] >= hp_before_repair);
 
         // Sell (4, 16, 0) sells the selected building and refunds credits.
-        let creds_pre_sell = app.world.house(0).unwrap().credits;
+        let creds_pre_sell = app.world.house(0).map_or(0, |h| h.credits);
         assert_eq!(app.handle_ui_command(4, 16, 0), 1);
         app.tick(1);
         assert!(!app.world.entity_exists(wf_id));
-        assert!(app.world.house(0).unwrap().credits > creds_pre_sell);
+        assert!(app.world.house(0).map_or(0, |h| h.credits) > creds_pre_sell);
+    }
+
+    #[test]
+    fn vfs_real_map_loading_and_spacious_96x96_synthetic_fallback() {
+        use ra_core::CellCoord;
+        use ra_formats::ParsedMap;
+        use ra_path::{BridgeKind, TerrainKind};
+
+        // 1. Zero-asset synthetic fallback must be 96x96 with >=35 cell base standoff,
+        //    dual broad highway bridges, middle gem island, and safe north-side maneuvers!
+        let mut fallback = GameApp::new(EditionId::Ra2, 320, 200);
+        assert_eq!(fallback.world.grid.width(), 96);
+        assert_eq!(fallback.world.grid.height(), 96);
+        assert_eq!(
+            fallback.world.grid.terrain_at(CellCoord::new(10, 46)),
+            TerrainKind::Water
+        );
+        assert_eq!(
+            fallback.world.grid.bridge_kind_at(CellCoord::new(29, 46)),
+            BridgeKind::Deck
+        );
+        assert_eq!(
+            fallback.world.grid.bridge_kind_at(CellCoord::new(65, 46)),
+            BridgeKind::Deck
+        );
+        assert!(
+            fallback.world.ore.get(CellCoord::new(44, 47)).is_gem,
+            "expected middle resource island gem field"
+        );
+
+        let p0_units_before = fallback.world.house_unit_count(0);
+        // Verify NW & SE bases are separated by >= 35 cells.
+        let Some(p_bldg) = (0..fallback.world.units.len())
+            .find(|&i| fallback.world.units.is_alive(i) && fallback.world.units.house_id[i] == 0)
+        else {
+            panic!("expected player asset");
+        };
+        let Some(e_bldg) = (0..fallback.world.units.len())
+            .find(|&i| fallback.world.units.is_alive(i) && fallback.world.units.house_id[i] == 1)
+        else {
+            panic!("expected enemy asset");
+        };
+        let standoff = fallback
+            .world
+            .units
+            .coord_at(p_bldg)
+            .to_cell()
+            .manhattan_distance(fallback.world.units.coord_at(e_bldg).to_cell());
+        assert!(
+            standoff >= 35,
+            "expected >= 35 cell base standoff on 96x96 map, got {standoff}"
+        );
+        // Tick 45 frames without moving across the river: zero friendly losses!
+        fallback.tick(45);
+        assert_eq!(fallback.world.house_unit_count(0), p0_units_before);
+
+        // 2. Real VFS `.mpr` skirmish map loading (ParsedMap + MissionIr + OreGrid + Waypoints).
+        let mut skirmish_app = GameApp::new(EditionId::Ra2, 320, 200);
+        let Ok(mut mpr_map) = String::from_utf8(ParsedMap::build_synthetic(52, 52)) else {
+            panic!("synthetic map must be UTF-8");
+        };
+        mpr_map = mpr_map.replace(
+            "Name=Synthetic Campaign Mission 01",
+            "Name=VFS Twin Rivers Skirmish\nMultiplayerOnly=yes",
+        );
+        mpr_map.push_str("\n[Waypoints]\n0=12012\n1=38038\n");
+        assert!(skirmish_app
+            .vfs_write("multi/twin_rivers.mpr", mpr_map.as_bytes())
+            .is_ok());
+        skirmish_app.start_skirmish(0, 0);
+        assert_eq!(skirmish_app.world.grid.width(), 52);
+        assert_eq!(skirmish_app.world.grid.height(), 52);
+        let snap_sk = parse_snapshot(&mut skirmish_app);
+        assert!(snap_sk.mission_name.contains("VFS Twin Rivers Skirmish"));
+        assert!(skirmish_app.world.house_unit_count(0) > 0);
+        assert!(skirmish_app.world.house_unit_count(1) > 0);
+
+        // 3. Real VFS `.map` campaign loading with preplaced units/structures & MissionIr triggers!
+        let mut camp_app = GameApp::new(EditionId::Ra2, 320, 200);
+        let Ok(mut camp_map) = String::from_utf8(ParsedMap::build_synthetic(60, 60)) else {
+            panic!("synthetic map must be UTF-8");
+        };
+        camp_map.push_str(
+            "\n[Waypoints]\n0=14014\n1=44044\n\
+             [Tags]\nTAG01=0,Intro Tag,01000001\n\
+             [Structures]\n0=Americans,GACNST,256,14,14,0,None,0,0,0,0,0,None,None,None,0,0\n\
+             1=Russians,NACNST,256,44,44,0,None,0,0,0,0,0,None,None,None,0,0\n\
+             [Units]\n0=Americans,MTNK,256,18,18,0,Guard,None,0,-1,0,-1,0,1\n",
+        );
+        assert!(camp_app
+            .vfs_write("all01t.map", camp_map.as_bytes())
+            .is_ok());
+        camp_app.start_campaign(0);
+        assert_eq!(camp_app.world.grid.width(), 60);
+        assert_eq!(camp_app.world.grid.height(), 60);
+        let snap_camp = parse_snapshot(&mut camp_app);
+        assert_eq!(snap_camp.mode, AppMode::Campaign);
+        assert!(snap_camp
+            .mission_name
+            .contains("Synthetic Campaign Mission 01"));
+        assert!(snap_camp.active_triggers >= 1);
+        assert!(camp_app.world.house_unit_count(0) >= 2);
     }
 }
