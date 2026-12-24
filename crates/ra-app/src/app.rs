@@ -1,0 +1,2017 @@
+//! Unified cross-platform `GameApp` runtime coordinating `ra-cas`, `ra-ini`, `ra-sim`,
+//! `ra-lua`, `ra-render`, `ra-audio`, and `ra-net` across all 4 editions (`ra2|roc|yr|mo`).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use ra_audio::{AudioMixer, EvaClipRequest, EvaPriority, SpatialListener};
+use ra_cas::{
+    blake3_hex, verify_and_assemble_pack, verifying_key_from_hex, DynamicMountQueue, MountPolicy,
+    PackManifest,
+};
+use ra_core::{
+    blake3_256, to_hex_lower, world_to_screen_px, CellCoord, EditionId, GenerationalId, MemoryVfs,
+    MissionOutcome, SimWorldBridge,
+};
+use ra_ini::{ArtRegistry, CodexCatalog, RulesRegistry, TechnoCategory};
+use ra_lua::{
+    CampaignTranspiler, HotReloadManager, HotReloadReport, LuaSandbox, PiccoloLuaPreflight,
+    TriggerBucketScheduler,
+};
+use ra_net::{
+    AdaptiveLockstepEngine, AuthoritativeTurn, ModPackHash, NetCommand, RoomManifest,
+    RoomManifestGuard, SyncMode,
+};
+use ra_path::{BridgeKind, PassabilityGrid, TerrainKind};
+use ra_render::SpriteInstance;
+use ra_sim::{
+    CrateEffectKind, ProductionQueueKind, SimCommand, SimEvent, SimWorld, UNIT_FLAG_BUILDING,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::editions::{
+    build_builtin_campaign_ir, edition_from_u32, edition_info, load_edition_data,
+    populate_audio_bank, CampaignMissionInfo, EditionInfo, SFX_CANNON_FIRE, SFX_EVA_CONSTRUCTION,
+    SFX_EVA_DEFEAT, SFX_EVA_LOW_POWER, SFX_EVA_MOD_RELOAD, SFX_EVA_ONLINE, SFX_EVA_REINFORCEMENTS,
+    SFX_EVA_SW_READY, SFX_EVA_UNIT_READY, SFX_EVA_VICTORY, SFX_EXPLOSION, SFX_SUPERWEAPON,
+    SFX_UI_CLICK, SFX_UNIT_MOVE, SFX_UNIT_SELECT,
+};
+use crate::visuals::{radar_px_to_cell, screen_to_world_lepton, TacticalVisuals};
+
+const DEFAULT_MAP_W: u16 = 48;
+const DEFAULT_MAP_H: u16 = 48;
+
+/// High-level screen state reported to Web and Desktop UI shells.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppScreen {
+    Title,
+    CampaignBriefing,
+    #[default]
+    Battle,
+    Victory,
+    Defeat,
+}
+
+/// Active match gameplay mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppMode {
+    #[default]
+    Skirmish,
+    Campaign,
+    Multiplayer,
+}
+
+/// Sidebar queue summary serialized inside [`AppStateSnapshot`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidebarQueueState {
+    pub category: String,
+    pub queue_index: usize,
+    pub active_id: Option<String>,
+    pub progress_pct: u8,
+    pub ready: bool,
+    pub on_hold: bool,
+    pub count: u16,
+}
+
+/// Buildable cameo entry for one of the 6 classic Westwood sidebar categories.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidebarBuildItem {
+    pub id: String,
+    pub display_name: String,
+    pub cost: i32,
+    pub queue_index: usize,
+    pub is_mod: bool,
+}
+
+/// Superweapon status item serialized for the right tactical sidebar.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuperWeaponHudState {
+    pub sw_id: String,
+    pub display_name: String,
+    pub ready: bool,
+    pub remaining_ticks: u32,
+    pub recharge_ticks: u32,
+    pub progress_pct: u8,
+}
+
+/// Active EVA / CSF subtitle overlay entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubtitleBanner {
+    pub key: String,
+    pub text: String,
+    pub remaining_ticks: u16,
+}
+
+/// Multiplayer lockstep status serialized for the Web/Desktop online drawer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnlineHudStatus {
+    pub active: bool,
+    pub local_slot: u8,
+    pub rtt_ms: u32,
+    pub sync_mode: String,
+    pub live_tick: u32,
+    pub confirmed_tick: u32,
+    pub rollbacks: u64,
+}
+
+/// Complete HUD state snapshot returned by [`GameApp::state_json`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AppStateSnapshot {
+    pub engine_version: String,
+    pub edition: String,
+    pub edition_name: String,
+    pub edition_info: EditionInfo,
+    pub screen: AppScreen,
+    pub mode: AppMode,
+    pub tick: u32,
+    pub game_speed_hz: u32,
+    pub paused: bool,
+    pub debug_overlay: bool,
+    pub instant_build: bool,
+    pub shroud_revealed: bool,
+    pub muted: bool,
+    pub credits: i32,
+    pub power_output: i32,
+    pub power_drain: i32,
+    pub low_power: bool,
+    pub radar_online: bool,
+    pub player_house: u8,
+    pub player_country: String,
+    pub active_faction_idx: u32,
+    pub unit_count: usize,
+    pub enemy_count: usize,
+    pub selected_count: usize,
+    pub selected_types: Vec<String>,
+    pub mission_name: String,
+    pub mission_subtitle: String,
+    pub mission_outcome: String,
+    pub active_triggers: u32,
+    pub queues: Vec<SidebarQueueState>,
+    pub build_items: Vec<SidebarBuildItem>,
+    pub superweapons: Vec<SuperWeaponHudState>,
+    pub active_subtitle: Option<SubtitleBanner>,
+    pub eva_log: Vec<String>,
+    pub world_hash: String,
+    pub folded_hash_hex: String,
+    pub rules_hash: String,
+    pub map_hash: String,
+    pub hot_reload_gen: u64,
+    pub last_hot_reload_msg: String,
+    pub mounted_packs: Vec<String>,
+    pub mounted_pack_hashes: Vec<String>,
+    pub canvas_w: u32,
+    pub canvas_h: u32,
+    pub radar_size: u16,
+    pub camera_x: i32,
+    pub camera_y: i32,
+    pub sprite_count: usize,
+    pub online: OnlineHudStatus,
+}
+
+/// Envelope accepted by [`GameApp::mount_pack_json`] supporting either a raw `PackManifest`
+/// (with blobs staged in VFS) or an inline self-contained JSON bundle with base64 blobs.
+#[derive(Clone, Debug, Deserialize)]
+struct InlinePackBundle {
+    manifest: PackManifest,
+    #[serde(default)]
+    blobs_base64: BTreeMap<String, String>,
+    #[serde(default)]
+    public_key_hex: Option<String>,
+}
+
+/// Unified cross-platform Red Alert Web application runtime.
+pub struct GameApp {
+    pub edition: EditionId,
+    pub screen: AppScreen,
+    pub mode: AppMode,
+    pub vfs: MemoryVfs,
+    pub mount_queue: DynamicMountQueue,
+    pub rules: RulesRegistry,
+    pub art: ArtRegistry,
+    pub csf_labels: BTreeMap<String, String>,
+    pub world: SimWorld,
+    pub sandbox: LuaSandbox,
+    pub scheduler: TriggerBucketScheduler,
+    pub hot_reload: HotReloadManager,
+    pub visuals: TacticalVisuals,
+    pub audio: AudioMixer,
+    pub lockstep: Option<AdaptiveLockstepEngine<SimWorld>>,
+
+    player_house: u8,
+    enemy_house: u8,
+    active_faction_idx: u32,
+    active_mission: Option<CampaignMissionInfo>,
+    selected_units: Vec<GenerationalId>,
+    control_groups: [Vec<GenerationalId>; 10],
+    pending_commands: Vec<SimCommand>,
+    marquee_start: Option<[i32; 2]>,
+    marquee_cur: Option<[i32; 2]>,
+    middle_drag_last: Option<[i32; 2]>,
+    attack_move_armed: bool,
+
+    pub paused: bool,
+    pub debug_overlay: bool,
+    pub instant_build: bool,
+    pub shroud_revealed: bool,
+    pub game_speed_hz: u32,
+
+    active_subtitle: Option<SubtitleBanner>,
+    eva_log: Vec<String>,
+    last_hot_reload_msg: String,
+    mounted_pack_ids: Vec<String>,
+    mounted_pack_hashes: Vec<String>,
+    rules_hash: [u8; 32],
+    map_hash: [u8; 32],
+    audio_mix_buf: Vec<f32>,
+    cached_state_json: String,
+    cached_codex_json: String,
+    cached_world_hash_hex: String,
+    state_dirty: bool,
+    codex_dirty: bool,
+    hash_dirty: bool,
+}
+
+impl GameApp {
+    /// Creates a new [`GameApp`] initialized on `edition` with viewport `(width, height)`.
+    pub fn new(edition: EditionId, width: u32, height: u32) -> Self {
+        let mut vfs = MemoryVfs::new();
+        let _ = vfs.mount_layer("user-overlay", 100, Vec::new());
+        let (rules, art, csf_labels) = load_edition_data(edition, &vfs);
+        let rules_hash = compute_rules_hash(edition, &rules);
+        let grid = build_skirmish_terrain_grid(edition, 0);
+        let map_hash = compute_map_hash(edition, 0, &grid);
+
+        let world = SimWorld::with_grid(
+            edition,
+            Arc::new(rules.clone()),
+            Arc::new(grid),
+            0x2026_0001u32 ^ (edition as u32),
+        );
+        let visuals =
+            TacticalVisuals::new(edition, width, height, DEFAULT_MAP_W, DEFAULT_MAP_H, &vfs);
+        let mut audio = AudioMixer::new();
+        populate_audio_bank(&mut audio, edition, &vfs);
+
+        let mut app = Self {
+            edition,
+            screen: AppScreen::Battle,
+            mode: AppMode::Skirmish,
+            vfs,
+            mount_queue: DynamicMountQueue::new(),
+            rules,
+            art,
+            csf_labels,
+            world,
+            sandbox: LuaSandbox::default(),
+            scheduler: TriggerBucketScheduler::new(),
+            hot_reload: HotReloadManager::new(),
+            visuals,
+            audio,
+            lockstep: None,
+            player_house: 0,
+            enemy_house: 1,
+            active_faction_idx: 0,
+            active_mission: None,
+            selected_units: Vec::new(),
+            control_groups: core::array::from_fn(|_| Vec::new()),
+            pending_commands: Vec::new(),
+            marquee_start: None,
+            marquee_cur: None,
+            middle_drag_last: None,
+            attack_move_armed: false,
+            paused: false,
+            debug_overlay: false,
+            instant_build: false,
+            shroud_revealed: true,
+            game_speed_hz: 30,
+            active_subtitle: None,
+            eva_log: Vec::new(),
+            last_hot_reload_msg: String::from("就绪（支持帧边界 <1 ms 无缝 Lua 热重载）"),
+            mounted_pack_ids: Vec::new(),
+            mounted_pack_hashes: Vec::new(),
+            rules_hash,
+            map_hash,
+            audio_mix_buf: vec![0.0; 1024],
+            cached_state_json: String::new(),
+            cached_codex_json: String::new(),
+            cached_world_hash_hex: String::new(),
+            state_dirty: true,
+            codex_dirty: true,
+            hash_dirty: true,
+        };
+        app.start_skirmish(0, 0);
+        app
+    }
+
+    /// Hot-switches between `ra2` / `roc` / `yr` / `mo` immediately while keeping mounted VFS overlays.
+    pub fn switch_edition(&mut self, edition: EditionId) -> EditionId {
+        self.edition = edition;
+        let (rules, art, csf_labels) = load_edition_data(edition, &self.vfs);
+        self.rules = rules;
+        self.art = art;
+        self.csf_labels = csf_labels;
+        self.sync_lua_defs_into_rules();
+        self.rules_hash = compute_rules_hash(edition, &self.rules);
+        self.visuals
+            .apply_edition_theme(edition, DEFAULT_MAP_W, DEFAULT_MAP_H, &self.vfs);
+        populate_audio_bank(&mut self.audio, edition, &self.vfs);
+        self.start_skirmish(0, 0);
+        self.push_eva_log(format!(
+            "已热切换至 {} ({})",
+            edition.display_name(),
+            edition.slug()
+        ));
+        self.codex_dirty = true;
+        self.state_dirty = true;
+        self.hash_dirty = true;
+        self.edition
+    }
+
+    /// Writes a file into the runtime user VFS overlay layer.
+    pub fn vfs_write(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
+        self.vfs
+            .insert_file("user-overlay", path, bytes.to_vec())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Removes a file from the runtime user VFS overlay layer (rebuilding layer cleanly).
+    pub fn vfs_unlink(&mut self, path: &str) -> bool {
+        let Ok(clean) = ra_core::normalize_vfs_key(path) else {
+            return false;
+        };
+        if !self.vfs.contains(&clean) {
+            return false;
+        }
+        let remaining: Vec<(String, Vec<u8>)> = self
+            .vfs
+            .list_paths()
+            .into_iter()
+            .filter(|p| p != &clean)
+            .filter_map(|p| self.vfs.resolve(&p).map(|b| (p, b.to_vec())))
+            .collect();
+        self.vfs.mount_layer("user-overlay", 100, remaining).is_ok()
+    }
+
+    /// Reloads INI rules, art, CSF stringtables, palette, and audio from mounted VFS layers.
+    pub fn vfs_reload_assets(&mut self) -> u32 {
+        let (rules, art, csf_labels) = load_edition_data(self.edition, &self.vfs);
+        self.rules = rules;
+        self.art = art;
+        self.csf_labels = csf_labels;
+        self.sync_lua_defs_into_rules();
+        self.rules_hash = compute_rules_hash(self.edition, &self.rules);
+        self.world.rules = Arc::new(self.rules.clone());
+        self.visuals.apply_edition_theme(
+            self.edition,
+            self.world.grid.width(),
+            self.world.grid.height(),
+            &self.vfs,
+        );
+        populate_audio_bank(&mut self.audio, self.edition, &self.vfs);
+        self.codex_dirty = true;
+        self.state_dirty = true;
+        self.rules.technos.len() as u32
+    }
+
+    /// Starts a playable Skirmish match (`遭遇战`) against `AiSkirmishDirector` on `edition`.
+    pub fn start_skirmish(&mut self, faction_idx: u32, map_idx: u32) {
+        let info = edition_info(self.edition);
+        let p_idx = (faction_idx as usize) % info.factions.len().max(1);
+        let e_idx = (p_idx + 1) % info.factions.len().max(1);
+        let player_fac = info.factions.get(p_idx).cloned();
+        let enemy_fac = info.factions.get(e_idx).cloned();
+
+        let p_country = player_fac
+            .as_ref()
+            .map_or("Americans", |f| f.country_id.as_str());
+        let e_country = enemy_fac
+            .as_ref()
+            .map_or("Russians", |f| f.country_id.as_str());
+
+        let grid = build_skirmish_terrain_grid(self.edition, map_idx);
+        self.map_hash = compute_map_hash(self.edition, map_idx, &grid);
+
+        let seed = 0x5241_3200u32 ^ ((self.edition as u32) << 16) ^ (faction_idx << 8) ^ map_idx;
+        let mut world = SimWorld::with_grid(
+            self.edition,
+            Arc::new(self.rules.clone()),
+            Arc::new(grid),
+            seed,
+        );
+        seed_ore_and_gems(&mut world);
+
+        let h0 = world.add_house(p_country, 15_000, false);
+        let h1 = world.add_house(e_country, 12_000, true);
+        self.player_house = h0;
+        self.enemy_house = h1;
+        self.active_faction_idx = p_idx as u32;
+        self.active_mission = None;
+        self.mode = AppMode::Skirmish;
+        self.screen = AppScreen::Battle;
+        self.paused = false;
+
+        // Place initial bases so the battlefield and 6-category sidebar are immediately active.
+        let p_cy = match self.edition {
+            EditionId::Roc if p_country.eq_ignore_ascii_case("Confederation") => "CACNST",
+            _ if p_country.eq_ignore_ascii_case("Russians") => "NACNST",
+            _ => "GACNST",
+        };
+        let _ = world.place_building_direct(p_cy, h0, CellCoord::new(8, 10), 2, 2);
+        let _ = world.place_building_direct("GAPOWR", h0, CellCoord::new(6, 12), 2, 2);
+        let _ = world.place_building_direct("GAPOWR", h0, CellCoord::new(6, 15), 2, 2);
+        let _ = world.place_building_direct("GAREFN", h0, CellCoord::new(11, 12), 2, 2);
+        let _ = world.place_building_direct("GAPILE", h0, CellCoord::new(11, 8), 2, 2);
+        let _ = world.place_building_direct("GAWEAP", h0, CellCoord::new(14, 10), 2, 2);
+        let _ = world.place_building_direct("GARADA", h0, CellCoord::new(8, 14), 2, 2);
+        let _ = world.place_building_direct("GAYARD", h0, CellCoord::new(20, 21), 2, 2);
+
+        // Spawn player vanguard units and select them for instant tactical control.
+        let mut initial_sel = Vec::new();
+        if let Some(ref pf) = player_fac {
+            for (k, u_type) in pf.vanguard_types.iter().enumerate() {
+                let c = CellCoord::new(14 + (k as i16 % 3) * 2, 14 + (k as i16 / 3) * 2);
+                let id = world.spawn_unit(u_type, h0, c.to_lepton_center(0));
+                if id.is_valid() {
+                    initial_sel.push(id);
+                }
+            }
+        }
+
+        // Spawn enemy base + vanguard across the central river/bridge.
+        let e_cy = if e_country.eq_ignore_ascii_case("Russians") {
+            "NACNST"
+        } else {
+            "GACNST"
+        };
+        let _ = world.place_building_direct(e_cy, h1, CellCoord::new(34, 34), 2, 2);
+        let _ = world.place_building_direct("GAPOWR", h1, CellCoord::new(31, 34), 2, 2);
+        let _ = world.place_building_direct("GAREFN", h1, CellCoord::new(34, 31), 2, 2);
+        let _ = world.place_building_direct("GAWEAP", h1, CellCoord::new(31, 31), 2, 2);
+        if let Some(ref ef) = enemy_fac {
+            for (k, u_type) in ef.vanguard_types.iter().enumerate() {
+                let c = CellCoord::new(28 + (k as i16 % 3) * 2, 29 + (k as i16 / 3) * 2);
+                let _ = world.spawn_unit(u_type, h1, c.to_lepton_center(0));
+            }
+        }
+
+        // Spawn two bonus goodie crates along the contested bridge corridor.
+        let _ = world.spawn_crate(CellCoord::new(22, 18), CrateEffectKind::Money(2000));
+        let _ = world.spawn_crate(CellCoord::new(24, 26), CrateEffectKind::Veteran);
+
+        // Grant edition-signature superweapons to the player house so the SW bar is live.
+        grant_edition_superweapons(&mut world, h0, self.edition);
+
+        if self.shroud_revealed {
+            if let Some(house) = world.house_mut(h0) {
+                house.shroud_explored.reveal_all();
+                house.fog_visible.reveal_all();
+            }
+        }
+
+        // Sync existing Lua Mod definitions into the fresh SimWorld.
+        self.sandbox.registry().sync_defs_to_world(&mut world);
+
+        self.world = world;
+        self.scheduler = TriggerBucketScheduler::new();
+        self.selected_units = initial_sel;
+        self.pending_commands.clear();
+        self.lockstep = None;
+
+        // Configure house colors & center camera on player base.
+        let p_color = player_fac.as_ref().map_or(3, |f| f.color_slot);
+        let e_color = enemy_fac.as_ref().map_or(2, |f| f.color_slot);
+        self.visuals.configure_house_color(h0, p_color);
+        self.visuals.configure_house_color(h1, e_color);
+        self.visuals.terrain_chunks.mark_all_dirty();
+        self.visuals
+            .camera
+            .center_on_world(CellCoord::new(13, 13).to_lepton_center(0));
+        self.visuals.camera.snap_to_target();
+        self.sync_audio_listener();
+
+        self.queue_eva_cue(SFX_EVA_ONLINE, EvaPriority::Normal, "EVA_ONLINE");
+        self.set_subtitle(
+            "TXT_MISSION_START",
+            format!(
+                "{} 遭遇战已就绪：左键框选部队，右键移动/进攻，右侧面板建造与发射超武。",
+                self.edition.display_name()
+            ),
+            180,
+        );
+        self.state_dirty = true;
+        self.hash_dirty = true;
+    }
+
+    /// Starts a Campaign Mission (`闯关`) by transpiling its `MissionIr` into Lua 5.4 chunks
+    /// and attaching `TriggerBucketScheduler` to `SimWorld`.
+    pub fn start_campaign(&mut self, mission_idx: u32) {
+        let (mission_info, ir) = build_builtin_campaign_ir(self.edition, mission_idx);
+        self.start_skirmish(0, mission_idx.saturating_add(1));
+
+        self.mode = AppMode::Campaign;
+        self.active_mission = Some(mission_info.clone());
+
+        let ir_arc = Arc::new(ir);
+        self.world.load_mission_ir(Arc::clone(&ir_arc));
+
+        // Transpile campaign MissionIr -> chunked Lua 5.4 modules and attach 7-bucket scheduler!
+        let transpiled = CampaignTranspiler::transpile(&mission_info.id, &ir_arc);
+        if self
+            .sandbox
+            .load_mission_chunks(&mission_info.id, &transpiled.chunks)
+            .is_ok()
+        {
+            let _ = self
+                .scheduler
+                .attach_mission(&self.sandbox, &mission_info.id, &mut self.world);
+        }
+
+        self.push_eva_log(format!("战役启动：{}", mission_info.title));
+        self.set_subtitle(&mission_info.id, mission_info.subtitle.clone(), 240);
+        self.state_dirty = true;
+    }
+
+    /// Handles pointer events (`0=Move`, `1=Down`, `2=Up`, `3=Wheel`, `4=RadarClick`).
+    pub fn handle_pointer(&mut self, kind: u32, button: u32, x: i32, y: i32, mods: u32) {
+        let shift = (mods & 1) != 0;
+        match kind {
+            // Radar minimap click -> pan camera immediately to clicked cell!
+            4 => {
+                let cell = radar_px_to_cell(
+                    self.visuals.radar.width(),
+                    x,
+                    y,
+                    self.world.grid.width(),
+                    self.world.grid.height(),
+                );
+                self.visuals
+                    .camera
+                    .center_on_world(cell.to_lepton_center(0));
+                self.visuals.camera.snap_to_target();
+                self.sync_audio_listener();
+                let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
+                self.state_dirty = true;
+            }
+            // Pointer Down
+            1 => {
+                if button == 0 {
+                    if self.attack_move_armed && !self.selected_units.is_empty() {
+                        let dest = screen_to_world_lepton(&self.visuals.camera, x, y);
+                        self.pending_commands.push(SimCommand::AttackMove {
+                            units: self.selected_units.clone(),
+                            dest,
+                        });
+                        self.attack_move_armed = false;
+                        let _ = self.audio.play_ui(self.world.tick, SFX_UNIT_MOVE);
+                    } else {
+                        self.marquee_start = Some([x, y]);
+                        self.marquee_cur = Some([x, y]);
+                    }
+                } else if button == 1 {
+                    self.middle_drag_last = Some([x, y]);
+                } else if button == 2 {
+                    self.issue_right_click_order(x, y, shift);
+                }
+            }
+            // Pointer Move
+            0 => {
+                if self.marquee_start.is_some() {
+                    self.marquee_cur = Some([x, y]);
+                }
+                if let Some(prev) = self.middle_drag_last {
+                    let dx = prev[0] - x;
+                    let dy = prev[1] - y;
+                    self.visuals.camera.pan_delta_px(dx, dy);
+                    self.visuals.camera.snap_to_target();
+                    self.middle_drag_last = Some([x, y]);
+                    self.sync_audio_listener();
+                }
+            }
+            // Pointer Up
+            2 => {
+                if button == 0 {
+                    if let Some(start) = self.marquee_start.take() {
+                        let end = self.marquee_cur.take().unwrap_or([x, y]);
+                        self.select_units_in_screen_rect(start, end, shift);
+                    }
+                } else if button == 1 {
+                    self.middle_drag_last = None;
+                }
+            }
+            // Wheel -> vertical camera nudge
+            3 => {
+                self.visuals.camera.pan_delta_px(0, y.clamp(-120, 120));
+                self.visuals.camera.snap_to_target();
+                self.sync_audio_listener();
+            }
+            _ => {}
+        }
+        self.state_dirty = true;
+    }
+
+    /// Handles keyboard input (`code` = ASCII/VK keycode, `pressed`, `mods`: 1=Shift, 2=Ctrl).
+    pub fn handle_key(&mut self, code: u32, pressed: bool, mods: u32) {
+        if !pressed {
+            return;
+        }
+        let ctrl = (mods & 2) != 0;
+        let pan_step = 48;
+        match code {
+            // Arrow keys & WASD camera pan
+            37 | 65 => {
+                if code == 65 && !self.selected_units.is_empty() && (mods & 4) != 0 {
+                    self.attack_move_armed = true;
+                } else {
+                    self.visuals.camera.pan_delta_px(-pan_step, 0);
+                    self.visuals.camera.snap_to_target();
+                    self.sync_audio_listener();
+                }
+            }
+            38 | 87 => {
+                self.visuals.camera.pan_delta_px(0, -pan_step);
+                self.visuals.camera.snap_to_target();
+                self.sync_audio_listener();
+            }
+            39 | 68 => {
+                if code == 68 && !self.selected_units.is_empty() {
+                    self.deploy_selected_units();
+                } else {
+                    self.visuals.camera.pan_delta_px(pan_step, 0);
+                    self.visuals.camera.snap_to_target();
+                    self.sync_audio_listener();
+                }
+            }
+            40 | 83 => {
+                if code == 83 && !self.selected_units.is_empty() {
+                    self.stop_selected_units();
+                } else {
+                    self.visuals.camera.pan_delta_px(0, pan_step);
+                    self.visuals.camera.snap_to_target();
+                    self.sync_audio_listener();
+                }
+            }
+            // Control groups `0..9` (ASCII 48..=57)
+            48..=57 => {
+                let grp = (code - 48) as usize;
+                if ctrl {
+                    self.control_groups[grp] = self.selected_units.clone();
+                    let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
+                } else {
+                    let alive: Vec<GenerationalId> = self.control_groups[grp]
+                        .iter()
+                        .copied()
+                        .filter(|&id| self.world.entity_exists(id))
+                        .collect();
+                    self.control_groups[grp] = alive.clone();
+                    if !alive.is_empty() {
+                        self.selected_units = alive;
+                        let _ = self.audio.play_ui(self.world.tick, SFX_UNIT_SELECT);
+                    }
+                }
+            }
+            // 'H' -> Center camera on player base
+            72 => {
+                self.center_camera_on_player_base();
+            }
+            // F1 (112) -> Pause toggle
+            112 => {
+                self.paused = !self.paused;
+            }
+            // F2 (113) -> Single-step 1 deterministic tick
+            113 => {
+                self.paused = true;
+                self.step_one_tick();
+            }
+            // F10 (121) -> Toggle hitbox / range / flow-field / trigger debug overlay
+            121 => {
+                self.debug_overlay = !self.debug_overlay;
+            }
+            _ => {}
+        }
+        self.state_dirty = true;
+    }
+
+    /// Executes high-level HUD / sidebar / practice / debug commands.
+    ///
+    /// - `cmd_kind == 0`: Train/build sidebar item (`arg0 = queue 0..5`, `arg1 = item index`)
+    /// - `cmd_kind == 1`: Place ready building (`arg0 = queue 0..5`)
+    /// - `cmd_kind == 2`: Hold (`arg1 == 0`) or Cancel (`arg1 == 1`) production (`arg0 = queue 0..5`)
+    /// - `cmd_kind == 3`: Fire superweapon (`arg0 = sw index`, `arg1 = packed Y*1000+X or 0 for enemy base`)
+    /// - `cmd_kind == 4`: Practice/Debug/Utility controls (`arg0 = sub-command`, `arg1 = param`)
+    pub fn handle_ui_command(&mut self, cmd_kind: u32, arg0: u32, arg1: u32) -> u32 {
+        match cmd_kind {
+            // 0: Train / build by queue & item index
+            0 => {
+                let items = self.buildable_items_for_player();
+                let queue_items: Vec<&SidebarBuildItem> = items
+                    .iter()
+                    .filter(|it| it.queue_index == (arg0 as usize))
+                    .collect();
+                if let Some(item) = queue_items.get(arg1 as usize) {
+                    self.pending_commands.push(SimCommand::Train {
+                        house_id: self.player_house,
+                        techno_id: item.id.clone(),
+                    });
+                    let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
+                    self.state_dirty = true;
+                    return 1;
+                }
+                0
+            }
+            // 1: Place ready building near player base
+            1 => {
+                let q = queue_kind_from_u32(arg0);
+                let origin = self.find_build_spot_near_base();
+                self.pending_commands.push(SimCommand::PlaceBuilding {
+                    house_id: self.player_house,
+                    queue: q,
+                    origin,
+                });
+                let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
+                self.state_dirty = true;
+                1
+            }
+            // 2: Hold / Cancel production
+            2 => {
+                let q = queue_kind_from_u32(arg0);
+                let cmd = if arg1 == 0 {
+                    SimCommand::HoldProduction {
+                        house_id: self.player_house,
+                        queue: q,
+                    }
+                } else {
+                    SimCommand::CancelProduction {
+                        house_id: self.player_house,
+                        queue: q,
+                    }
+                };
+                self.pending_commands.push(cmd);
+                let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
+                self.state_dirty = true;
+                1
+            }
+            // 3: Fire SuperWeapon
+            3 => {
+                let sw_list: Vec<String> = self
+                    .world
+                    .extensions
+                    .superweapons
+                    .get(&self.player_house)
+                    .map(|m| m.values().map(|s| s.sw_id.clone()).collect())
+                    .unwrap_or_default();
+                let Some(sw_id) = sw_list.get(arg0 as usize).cloned() else {
+                    return 0;
+                };
+                let target = if arg1 > 0 {
+                    let x = (arg1 % 1000) as i16;
+                    let y = (arg1 / 1000) as i16;
+                    CellCoord::new(x, y).to_lepton_center(0)
+                } else {
+                    CellCoord::new(33, 33).to_lepton_center(0)
+                };
+                // Allow instant demonstration if ready or instant_build practice toggle is active.
+                if self.instant_build {
+                    let _ = self.world.fire_superweapon_internal(
+                        self.player_house,
+                        &sw_id,
+                        target,
+                        true,
+                    );
+                } else {
+                    self.pending_commands.push(SimCommand::FireSuperWeapon {
+                        house_id: self.player_house,
+                        sw_id: sw_id.clone(),
+                        target,
+                    });
+                }
+                self.visuals
+                    .push_radar_ping(target.to_cell(), [255, 80, 220, 255], 60);
+                let _ = self.audio.play_ui(self.world.tick, SFX_SUPERWEAPON);
+                self.push_eva_log(format!(
+                    "发射超级武器：{}",
+                    self.resolve_display_name(&sw_id)
+                ));
+                self.state_dirty = true;
+                1
+            }
+            // 4: Practice / Debug / Camera / Audio utilities
+            4 => match arg0 {
+                // 0: Reveal all shroud
+                0 => {
+                    self.shroud_revealed = !self.shroud_revealed;
+                    if self.shroud_revealed {
+                        if let Some(h) = self.world.house_mut(self.player_house) {
+                            h.shroud_explored.reveal_all();
+                            h.fog_visible.reveal_all();
+                        }
+                    }
+                    self.state_dirty = true;
+                    u32::from(self.shroud_revealed)
+                }
+                // 1: +10,000 Credits
+                1 => {
+                    if let Some(h) = self.world.house_mut(self.player_house) {
+                        h.credits = h.credits.saturating_add(10_000);
+                        h.total_earned = h.total_earned.saturating_add(10_000);
+                    }
+                    let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
+                    self.push_eva_log(String::from("演习指令：已注入 $10,000 军费"));
+                    self.state_dirty = true;
+                    1
+                }
+                // 2: Toggle instant build & instant SW charge
+                2 => {
+                    self.instant_build = !self.instant_build;
+                    if self.instant_build {
+                        self.boost_player_queues_and_sws();
+                    }
+                    self.state_dirty = true;
+                    u32::from(self.instant_build)
+                }
+                // 3: Toggle F10 debug overlay
+                3 => {
+                    self.debug_overlay = !self.debug_overlay;
+                    self.state_dirty = true;
+                    u32::from(self.debug_overlay)
+                }
+                // 4: Toggle pause (F1)
+                4 => {
+                    self.paused = !self.paused;
+                    self.state_dirty = true;
+                    u32::from(self.paused)
+                }
+                // 5: Single-step tick (F2)
+                5 => {
+                    self.paused = true;
+                    self.step_one_tick();
+                    self.state_dirty = true;
+                    self.world.tick
+                }
+                // 6: Spawn first available Lua Mod unit near player base
+                6 => {
+                    let mod_unit = self.sandbox.registry().units.keys().next().cloned();
+                    if let Some(uid) = mod_unit {
+                        let pos = CellCoord::new(16, 15).to_lepton_center(0);
+                        let id = self.world.spawn_unit(&uid, self.player_house, pos);
+                        if id.is_valid() {
+                            self.selected_units = vec![id];
+                            let _ = self.audio.play_ui(self.world.tick, SFX_EVA_UNIT_READY);
+                            self.push_eva_log(format!("已召唤 Lua 自定义单位：{uid}"));
+                            self.state_dirty = true;
+                            return 1;
+                        }
+                    }
+                    0
+                }
+                // 7: Toggle audio mute
+                7 => {
+                    let next = !self.audio.is_muted();
+                    self.audio.set_muted(next);
+                    self.state_dirty = true;
+                    u32::from(next)
+                }
+                // 8: Set master volume (`arg1 = 0..=100`)
+                8 => {
+                    let vol = (arg1.min(100) as f32) / 100.0;
+                    self.audio.set_master_volume(vol);
+                    1
+                }
+                // 9: Set game tick rate (`15|20|30|60`)
+                9 => {
+                    self.game_speed_hz = arg1.clamp(10, 60);
+                    self.state_dirty = true;
+                    self.game_speed_hz
+                }
+                // 10: Deploy selected units
+                10 => {
+                    self.deploy_selected_units();
+                    1
+                }
+                // 11: Stop selected units
+                11 => {
+                    self.stop_selected_units();
+                    1
+                }
+                // 12: Select all friendly mobile combat units
+                12 => {
+                    self.select_all_friendly_units();
+                    self.selected_units.len() as u32
+                }
+                // 13: Attack-Move all selected (or all friendly) units toward enemy base
+                13 => {
+                    if self.selected_units.is_empty() {
+                        self.select_all_friendly_units();
+                    }
+                    if !self.selected_units.is_empty() {
+                        self.pending_commands.push(SimCommand::AttackMove {
+                            units: self.selected_units.clone(),
+                            dest: CellCoord::new(32, 32).to_lepton_center(0),
+                        });
+                        let _ = self.audio.play_ui(self.world.tick, SFX_UNIT_MOVE);
+                        self.push_eva_log(String::from("战术命令：全军向敌方主基地发起攻击移动！"));
+                        self.state_dirty = true;
+                        return 1;
+                    }
+                    0
+                }
+                // 14: Center camera on player base
+                14 => {
+                    self.center_camera_on_player_base();
+                    1
+                }
+                // 15: Pan camera by signed 16-bit packed `(dx, dy)` in `arg1`
+                15 => {
+                    let dx = (arg1 & 0xFFFF) as i16 as i32;
+                    let dy = ((arg1 >> 16) & 0xFFFF) as i16 as i32;
+                    self.visuals.camera.pan_delta_px(dx, dy);
+                    self.visuals.camera.snap_to_target();
+                    self.sync_audio_listener();
+                    self.state_dirty = true;
+                    1
+                }
+                // 16: Test EVA audio cue
+                16 => {
+                    self.queue_eva_cue(SFX_EVA_ONLINE, EvaPriority::High, "EVA_ONLINE");
+                    1
+                }
+                _ => 0,
+            },
+            _ => 0,
+        }
+    }
+
+    /// Advances simulation by `steps` deterministic ticks (no-op if paused).
+    pub fn tick(&mut self, steps: u32) -> u32 {
+        if self.paused || steps == 0 {
+            return self.world.tick;
+        }
+        let capped = steps.min(64);
+        for _ in 0..capped {
+            self.step_one_tick();
+        }
+        self.world.tick
+    }
+
+    /// Executes exactly one deterministic simulation tick (used by normal loop & F2 single-step).
+    pub fn step_one_tick(&mut self) {
+        // 1. Atomic tick-boundary CAS pack mount.
+        if self.mount_queue.pending_count() > 0 {
+            let _ = self.mount_queue.mount_at_tick_boundary();
+        }
+
+        // 2. Atomic tick-boundary Lua 5.4 hot-reload.
+        if self.hot_reload.pending_count() > 0 {
+            let report = self.hot_reload.apply_at_tick_boundary(
+                &mut self.sandbox,
+                &mut self.world,
+                Some(&mut self.scheduler),
+            );
+            self.record_hot_reload_report(&report);
+        }
+
+        // 3. Step campaign 7-bucket trigger scheduler when in Campaign mode.
+        if self.mode == AppMode::Campaign && !self.scheduler.mission_id().is_empty() {
+            let _ = self.scheduler.step_tick(&mut self.sandbox, &mut self.world);
+            self.world.flush_actions();
+        }
+
+        // 4. Instant-build practice boost if toggled on.
+        if self.instant_build {
+            self.boost_player_queues_and_sws();
+        }
+
+        // 5. Step deterministic SimWorld with pending player commands.
+        let cmds = core::mem::take(&mut self.pending_commands);
+        self.world.step_tick(&cmds);
+
+        // Keep full map visible when practice reveal toggle is active.
+        if self.shroud_revealed {
+            if let Some(h) = self.world.house_mut(self.player_house) {
+                h.shroud_explored.reveal_all();
+                h.fog_visible.reveal_all();
+            }
+        }
+
+        // Prune dead units from selection.
+        self.selected_units
+            .retain(|&id| self.world.entity_exists(id));
+
+        // 6. Drain SimEvents into AudioMixer, Radar pings, and HUD subtitle ticker.
+        let events = self.world.events.drain();
+        self.process_sim_events(&events);
+        self.audio.flush_tick(self.world.tick);
+        self.visuals.step_visual_pings();
+
+        if let Some(ref mut sub) = self.active_subtitle {
+            if sub.remaining_ticks > 0 {
+                sub.remaining_ticks -= 1;
+            }
+            if sub.remaining_ticks == 0 {
+                self.active_subtitle = None;
+            }
+        }
+
+        self.state_dirty = true;
+        self.hash_dirty = true;
+    }
+
+    /// Evaluates and transactionally hot-reloads a Lua 5.4 script at the tick boundary.
+    pub fn eval_lua_mod(&mut self, name: &str, code: &str) -> Result<HotReloadReport, String> {
+        self.hot_reload.queue_reload(name, code);
+        let report = self.hot_reload.apply_at_tick_boundary(
+            &mut self.sandbox,
+            &mut self.world,
+            Some(&mut self.scheduler),
+        );
+        self.record_hot_reload_report(&report);
+        if !report.failed.is_empty() {
+            let msg = report
+                .failed
+                .iter()
+                .map(|(m, e)| format!("{m}: {e}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(msg);
+        }
+        let _ = self.audio.play_ui(self.world.tick, SFX_EVA_MOD_RELOAD);
+        Ok(report)
+    }
+
+    /// Validates and mounts a remote/local CAS `pack.json` bundle through all 4 security layers
+    /// (`ra-cas` + `PiccoloLuaPreflight`), atomically swapping VFS & auto-loading Lua scripts.
+    pub fn mount_pack_json(&mut self, json_bytes: &[u8]) -> Result<usize, String> {
+        let (manifest, inline_blobs, pub_key_hex) = if let Ok(bundle) =
+            serde_json::from_slice::<InlinePackBundle>(json_bytes)
+        {
+            (bundle.manifest, bundle.blobs_base64, bundle.public_key_hex)
+        } else {
+            let manifest = PackManifest::from_json_slice(json_bytes).map_err(|e| e.to_string())?;
+            (manifest, BTreeMap::new(), None)
+        };
+
+        let verifying_key = match pub_key_hex.as_deref() {
+            Some(hex_str) if !hex_str.is_empty() => {
+                Some(verifying_key_from_hex(hex_str).map_err(|e| e.to_string())?)
+            }
+            _ => None,
+        };
+        let policy = MountPolicy {
+            require_signature: verifying_key.is_some() || manifest.ed25519_sig.is_some(),
+            ..MountPolicy::default()
+        };
+
+        let preflight = PiccoloLuaPreflight::default();
+        let vfs_ref = &self.vfs;
+        let verified = verify_and_assemble_pack(
+            &manifest,
+            verifying_key.as_ref(),
+            policy,
+            &preflight,
+            |sha_hex| {
+                if let Some(b64) = inline_blobs.get(sha_hex) {
+                    if let Ok(decoded) = decode_base64_str(b64) {
+                        return Some(decoded);
+                    }
+                }
+                let blob_path = format!("blobs/{sha_hex}");
+                vfs_ref.resolve(&blob_path).map(|b| b.to_vec())
+            },
+        )
+        .map_err(|e| e.to_string())?;
+
+        let pack_id = verified.pack_id.clone();
+        let root_hash = verified.root_sha256.clone();
+        let asset_count = verified.assets.len();
+
+        // Copy decoded assets into user VFS & collect any `.lua` mod scripts for live eval.
+        let mut lua_scripts = Vec::new();
+        for asset in &verified.assets {
+            let _ = self.vfs_write(&asset.logical_path, &asset.bytes);
+            if asset.logical_path.ends_with(".lua") {
+                if let Ok(src) = std::str::from_utf8(&asset.bytes) {
+                    lua_scripts.push((asset.logical_path.clone(), src.to_owned()));
+                }
+            }
+        }
+
+        self.mount_queue.enqueue_pack(verified);
+        let _ = self
+            .mount_queue
+            .mount_at_tick_boundary()
+            .map_err(|e| e.to_string())?;
+
+        if !self.mounted_pack_ids.contains(&pack_id) {
+            self.mounted_pack_ids.push(pack_id.clone());
+        }
+        if !self.mounted_pack_hashes.contains(&root_hash) {
+            self.mounted_pack_hashes.push(root_hash);
+            self.mounted_pack_hashes.sort();
+        }
+
+        for (path, src) in lua_scripts {
+            self.eval_lua_mod(&path, &src)?;
+        }
+
+        let _ = self.vfs_reload_assets();
+        self.push_eva_log(format!(
+            "已安全挂载 Mod 包：{pack_id}（{asset_count} 项资产）"
+        ));
+        self.codex_dirty = true;
+        self.state_dirty = true;
+        Ok(asset_count)
+    }
+
+    /// Renders the current frame into the internal `RGBA8` framebuffer + GPU `SpriteInstance` list
+    /// + `128×128` radar minimap, returning the `RGBA8` slice.
+    pub fn render_frame_rgba8(&mut self, alpha_q16: u16) -> &[u8] {
+        let marquee = self.marquee_start.zip(self.marquee_cur);
+        self.visuals.render_world(
+            &self.world,
+            self.player_house,
+            &self.selected_units,
+            marquee,
+            alpha_q16,
+            self.shroud_revealed,
+            self.debug_overlay,
+        );
+        self.visuals.software.rgba8()
+    }
+
+    /// Returns the flat contiguous slice of 16-byte `SpriteInstance` records built for the latest frame.
+    #[inline]
+    pub fn sprite_instances(&self) -> &[SpriteInstance] {
+        &self.visuals.flat_instances
+    }
+
+    /// Returns the latest `128×128` `RGBA8` isometric diamond radar minimap bytes.
+    #[inline]
+    pub fn radar_rgba8(&self) -> &[u8] {
+        self.visuals.radar.rgba8()
+    }
+
+    /// Mixes `stereo_frames` of `44_100 Hz` interleaved stereo `f32` PCM samples from `AudioMixer`.
+    pub fn mix_audio_f32(&mut self, stereo_frames: usize) -> &[f32] {
+        let frames = stereo_frames.clamp(1, 4096);
+        let needed = frames * 2;
+        if self.audio_mix_buf.len() != needed {
+            self.audio_mix_buf.resize(needed, 0.0);
+        }
+        self.audio.mix_stereo_f32(&mut self.audio_mix_buf);
+        &self.audio_mix_buf
+    }
+
+    /// Builds a live searchable [`CodexCatalog`] combining active edition rules, art, CSF names,
+    /// and all hot-reloaded Lua Mod definitions.
+    pub fn build_codex(&self) -> CodexCatalog {
+        self.rules
+            .build_codex_with_csf_map(Some(&self.art), &self.csf_labels)
+    }
+
+    /// Returns the cached JSON serialization of [`CodexCatalog`].
+    pub fn codex_json(&mut self) -> &str {
+        if self.codex_dirty || self.cached_codex_json.is_empty() {
+            let catalog = self.build_codex();
+            self.cached_codex_json = serde_json::to_string(&catalog)
+                .unwrap_or_else(|_| String::from("{\"entries\":[]}"));
+            self.codex_dirty = false;
+        }
+        &self.cached_codex_json
+    }
+
+    /// Returns the 64-character lowercase BLAKE3 hex digest of the current deterministic `SimWorld`.
+    pub fn world_hash_hex(&mut self) -> &str {
+        if self.hash_dirty || self.cached_world_hash_hex.is_empty() {
+            let digest = self.world.world_blake3();
+            self.cached_world_hash_hex = to_hex_lower(&digest);
+            self.hash_dirty = false;
+        }
+        &self.cached_world_hash_hex
+    }
+
+    /// Returns the compact HUD/engine telemetry JSON snapshot.
+    pub fn state_json(&mut self) -> &str {
+        if !self.state_dirty && !self.cached_state_json.is_empty() {
+            return &self.cached_state_json;
+        }
+        let digest = self.world.world_blake3();
+        let world_hash = to_hex_lower(&digest);
+        self.cached_world_hash_hex = world_hash.clone();
+        self.hash_dirty = false;
+        let folded_hash_hex = format!("{:016x}", self.world.folded_blake3_64());
+
+        let house = self.world.house(self.player_house);
+        let (credits, power_output, power_drain, low_power, radar_online, player_country) =
+            match house {
+                Some(h) => (
+                    h.credits,
+                    h.power_output,
+                    h.power_drain,
+                    h.low_power,
+                    h.radar_online,
+                    h.country_id.clone(),
+                ),
+                None => (0, 0, 0, false, false, String::from("Americans")),
+            };
+
+        let mut queues = Vec::with_capacity(ProductionQueueKind::COUNT);
+        let queue_labels = ["主建筑", "防御", "步兵", "战车", "空军", "海军"];
+        for (q_idx, qk) in ProductionQueueKind::ALL.iter().enumerate() {
+            let front = house.and_then(|h| h.queues[qk.index()].orders.first());
+            let (active_id, progress_pct, ready, on_hold, count) = match front {
+                Some(o) => {
+                    let pct = if o.ready {
+                        100
+                    } else {
+                        ((u64::from(o.progress_ticks) * 100) / u64::from(o.total_ticks.max(1)))
+                            .min(100) as u8
+                    };
+                    (Some(o.techno_id.clone()), pct, o.ready, o.on_hold, o.count)
+                }
+                None => (None, 0, false, false, 0),
+            };
+            queues.push(SidebarQueueState {
+                category: queue_labels[q_idx].to_owned(),
+                queue_index: q_idx,
+                active_id,
+                progress_pct,
+                ready,
+                on_hold,
+                count,
+            });
+        }
+
+        let superweapons: Vec<SuperWeaponHudState> = self
+            .world
+            .extensions
+            .superweapons
+            .get(&self.player_house)
+            .map(|slots| {
+                slots
+                    .values()
+                    .map(|s| {
+                        let elapsed = s.recharge_ticks.saturating_sub(s.remaining_ticks);
+                        let pct = if s.ready {
+                            100
+                        } else {
+                            ((u64::from(elapsed) * 100) / u64::from(s.recharge_ticks.max(1)))
+                                .min(100) as u8
+                        };
+                        SuperWeaponHudState {
+                            sw_id: s.sw_id.clone(),
+                            display_name: self.resolve_display_name(&s.sw_id),
+                            ready: s.ready,
+                            remaining_ticks: s.remaining_ticks,
+                            recharge_ticks: s.recharge_ticks,
+                            progress_pct: pct,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let selected_types: Vec<String> = self
+            .selected_units
+            .iter()
+            .filter_map(|&id| self.world.entity_type_name(id).map(str::to_owned))
+            .take(8)
+            .collect();
+
+        let (mission_name, mission_subtitle) = match &self.active_mission {
+            Some(m) => (m.title.clone(), m.subtitle.clone()),
+            None => (
+                format!("{} · 遭遇战", self.edition.display_name()),
+                String::from("建立矿区经济与装甲集群，摧毁敌方基地。"),
+            ),
+        };
+
+        let outcome_str = match self.world.mission_blackboard.outcome() {
+            MissionOutcome::InProgress => "in_progress",
+            MissionOutcome::Victory => "victory",
+            MissionOutcome::Defeat => "defeat",
+        };
+
+        let [cam_x, cam_y] = self.visuals.camera.origin_px();
+        let online = match &self.lockstep {
+            Some(ls) => OnlineHudStatus {
+                active: true,
+                local_slot: ls.local_slot(),
+                rtt_ms: ls.rtt_ms(),
+                sync_mode: match ls.mode() {
+                    SyncMode::CrispLockstep { .. } => String::from("crisp_lockstep"),
+                    SyncMode::PredictiveRollback { .. } => String::from("predictive_rollback_8t"),
+                },
+                live_tick: ls.live_tick(),
+                confirmed_tick: ls.confirmed_tick(),
+                rollbacks: ls.total_rollbacks,
+            },
+            None => OnlineHudStatus::default(),
+        };
+
+        let snap = AppStateSnapshot {
+            engine_version: ra_core::ENGINE_VERSION.to_owned(),
+            edition: self.edition.slug().to_owned(),
+            edition_name: self.edition.display_name().to_owned(),
+            edition_info: edition_info(self.edition),
+            screen: self.screen,
+            mode: self.mode,
+            tick: self.world.tick,
+            game_speed_hz: self.game_speed_hz,
+            paused: self.paused,
+            debug_overlay: self.debug_overlay,
+            instant_build: self.instant_build,
+            shroud_revealed: self.shroud_revealed,
+            muted: self.audio.is_muted(),
+            credits,
+            power_output,
+            power_drain,
+            low_power,
+            radar_online,
+            player_house: self.player_house,
+            player_country,
+            active_faction_idx: self.active_faction_idx,
+            unit_count: self.world.house_unit_count(self.player_house),
+            enemy_count: self.world.house_unit_count(self.enemy_house),
+            selected_count: self.selected_units.len(),
+            selected_types,
+            mission_name,
+            mission_subtitle,
+            mission_outcome: outcome_str.to_owned(),
+            active_triggers: self.world.mission_blackboard.active_triggers,
+            queues,
+            build_items: self.buildable_items_for_player(),
+            superweapons,
+            active_subtitle: self.active_subtitle.clone(),
+            eva_log: self.eva_log.clone(),
+            world_hash,
+            folded_hash_hex,
+            rules_hash: to_hex_lower(&self.rules_hash),
+            map_hash: to_hex_lower(&self.map_hash),
+            hot_reload_gen: self.hot_reload.generation(),
+            last_hot_reload_msg: self.last_hot_reload_msg.clone(),
+            mounted_packs: self.mounted_pack_ids.clone(),
+            mounted_pack_hashes: self.mounted_pack_hashes.clone(),
+            canvas_w: self.visuals.width,
+            canvas_h: self.visuals.height,
+            radar_size: self.visuals.radar.width(),
+            camera_x: cam_x,
+            camera_y: cam_y,
+            sprite_count: self.visuals.flat_instances.len(),
+            online,
+        };
+
+        self.cached_state_json =
+            serde_json::to_string(&snap).unwrap_or_else(|_| String::from("{}"));
+        self.state_dirty = false;
+        &self.cached_state_json
+    }
+
+    /// Initializes the adaptive multiplayer lockstep engine for a verified room match.
+    pub fn online_begin(&mut self, local_slot: u8, player_count: u8, rtt_ms: u32) {
+        let mod_packs: Vec<ModPackHash> = self
+            .mounted_pack_ids
+            .iter()
+            .zip(self.mounted_pack_hashes.iter())
+            .map(|(name, hash_hex)| ModPackHash::new(name.clone(), blake3_256(hash_hex.as_bytes())))
+            .collect();
+        let manifest = RoomManifest::new(self.edition, self.rules_hash, self.map_hash, mod_packs);
+        let mut guard = RoomManifestGuard::new(manifest.clone(), player_count);
+        for slot in 0..player_count.min(8) {
+            let _ = guard.verify_peer(slot, &manifest);
+        }
+        let folded = self.world.folded_blake3_64();
+        let mut engine = AdaptiveLockstepEngine::new(local_slot, self.world.clone(), folded, guard);
+        engine.update_rtt_ms(rtt_ms);
+        self.lockstep = Some(engine);
+        self.mode = AppMode::Multiplayer;
+        self.state_dirty = true;
+    }
+
+    /// Pumps one authoritative lockstep turn through `AdaptiveLockstepEngine`.
+    pub fn online_pump_turn(&mut self, turn: &AuthoritativeTurn) -> Result<u64, String> {
+        let Some(ref mut engine) = self.lockstep else {
+            return Err(String::from("multiplayer session not active"));
+        };
+        let report = engine
+            .receive_authoritative_turn(
+                &mut self.world,
+                turn.clone(),
+                |sim, _tick, slot_cmds| {
+                    let mut cmds = Vec::new();
+                    for (slot, net_cmds) in slot_cmds {
+                        for nc in net_cmds {
+                            if let Some(sc) = net_command_to_sim_command(*slot, nc) {
+                                cmds.push(sc);
+                            }
+                        }
+                    }
+                    sim.step_tick(&cmds);
+                },
+                |sim| sim.folded_blake3_64(),
+            )
+            .map_err(|e| format!("{e:?}"))?;
+        self.state_dirty = true;
+        Ok(report.local_folded_hash)
+    }
+
+    /// Updates multiplayer RTT telemetry, auto-switching between 1-2t lockstep and 8t rollback.
+    pub fn online_update_rtt(&mut self, rtt_ms: u32) {
+        if let Some(ref mut engine) = self.lockstep {
+            engine.update_rtt_ms(rtt_ms);
+            self.state_dirty = true;
+        }
+    }
+
+    fn buildable_items_for_player(&self) -> Vec<SidebarBuildItem> {
+        let mut out = Vec::new();
+        for (ids, _) in [
+            (&self.rules.building_ids, TechnoCategory::Building),
+            (&self.rules.infantry_ids, TechnoCategory::Infantry),
+            (&self.rules.vehicle_ids, TechnoCategory::Vehicle),
+            (&self.rules.aircraft_ids, TechnoCategory::Aircraft),
+        ] {
+            for id in ids {
+                let Some(t) = self.rules.techno(id) else {
+                    continue;
+                };
+                if t.cost <= 0 || t.tech_level < 0 {
+                    continue;
+                }
+                let q = ProductionQueueKind::classify(t).index();
+                out.push(SidebarBuildItem {
+                    id: t.id.clone(),
+                    display_name: self.resolve_display_name(&t.id),
+                    cost: t.cost,
+                    queue_index: q,
+                    is_mod: t.is_mod_injected,
+                });
+            }
+        }
+        out
+    }
+
+    fn resolve_display_name(&self, id: &str) -> String {
+        let key = format!("Name:{id}");
+        if let Some(found) = self
+            .csf_labels
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&key))
+            .map(|(_, v)| v.clone())
+        {
+            return found;
+        }
+        if let Some(t) = self.rules.techno(id) {
+            return t.name.clone();
+        }
+        if let Some(sw) = self.rules.superweapon(id) {
+            return sw.name.clone();
+        }
+        id.to_owned()
+    }
+
+    fn sync_lua_defs_into_rules(&mut self) {
+        let reg = self.sandbox.registry();
+        for def in reg.warheads.values() {
+            self.rules.inject_mod_warhead(def);
+        }
+        for def in reg.weapons.values() {
+            self.rules.inject_mod_weapon(def);
+        }
+        for def in reg.units.values() {
+            self.rules.inject_mod_unit(def);
+        }
+        for def in reg.crates.values() {
+            self.rules.inject_mod_crate(def);
+        }
+        for def in reg.superweapons.values() {
+            self.rules.inject_mod_superweapon(def);
+            self.world.grant_superweapon(self.player_house, &def.id);
+        }
+        self.world.rules = Arc::new(self.rules.clone());
+        self.rules_hash = compute_rules_hash(self.edition, &self.rules);
+        self.codex_dirty = true;
+    }
+
+    fn record_hot_reload_report(&mut self, report: &HotReloadReport) {
+        if !report.failed.is_empty() {
+            self.last_hot_reload_msg = format!(
+                "热重载已回滚（{} 处错误）：{}",
+                report.failed.len(),
+                report
+                    .failed
+                    .iter()
+                    .map(|(m, e)| format!("{m}: {e}"))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            );
+        } else if report.any_applied() {
+            self.sync_lua_defs_into_rules();
+            self.last_hot_reload_msg = format!(
+                "第 {} 代热重载生效（{} 项定义已同步至活体战场与图鉴）",
+                report.generation,
+                report.applied_ids.len()
+            );
+            self.push_eva_log(self.last_hot_reload_msg.clone());
+        }
+        self.state_dirty = true;
+        self.codex_dirty = true;
+    }
+
+    fn process_sim_events(&mut self, events: &[SimEvent]) {
+        for ev in events {
+            match ev {
+                SimEvent::ProjectileImpact { coord, .. } => {
+                    self.audio
+                        .queue_spatial(self.world.tick, 0, SFX_CANNON_FIRE, *coord);
+                }
+                SimEvent::UnitDestroyed {
+                    coord,
+                    house,
+                    type_id,
+                    ..
+                } => {
+                    self.audio
+                        .queue_spatial(self.world.tick, 1, SFX_EXPLOSION, *coord);
+                    if *house == self.player_house {
+                        self.visuals
+                            .push_radar_ping(coord.to_cell(), [255, 64, 64, 255], 45);
+                        self.push_eva_log(format!(
+                            "战损警报：{} 被摧毁",
+                            self.resolve_display_name(type_id)
+                        ));
+                    }
+                }
+                SimEvent::UnitSpawned { house, type_id, .. } => {
+                    if *house == self.player_house && self.world.tick > 2 {
+                        self.queue_eva_cue(SFX_EVA_UNIT_READY, EvaPriority::Low, "EVA_UNIT_READY");
+                        self.push_eva_log(format!(
+                            "单位就绪：{}",
+                            self.resolve_display_name(type_id)
+                        ));
+                    }
+                }
+                SimEvent::BuildingPlaced { house, type_id, .. } => {
+                    if *house == self.player_house && self.world.tick > 2 {
+                        self.queue_eva_cue(
+                            SFX_EVA_CONSTRUCTION,
+                            EvaPriority::Normal,
+                            "EVA_CONSTRUCTION",
+                        );
+                        self.push_eva_log(format!(
+                            "建筑部署完成：{}",
+                            self.resolve_display_name(type_id)
+                        ));
+                    }
+                }
+                SimEvent::SuperWeaponReady { house, sw_id } => {
+                    if *house == self.player_house {
+                        self.queue_eva_cue(SFX_EVA_SW_READY, EvaPriority::High, "EVA_SW_READY");
+                        self.push_eva_log(format!(
+                            "超级武器就绪：{}",
+                            self.resolve_display_name(sw_id)
+                        ));
+                    }
+                }
+                SimEvent::SuperWeaponFired { target, sw_id, .. } => {
+                    self.visuals
+                        .push_radar_ping(target.to_cell(), [255, 96, 255, 255], 75);
+                    self.audio
+                        .queue_spatial(self.world.tick, 2, SFX_SUPERWEAPON, *target);
+                    self.push_eva_log(format!(
+                        "警报：{} 已启动！",
+                        self.resolve_display_name(sw_id)
+                    ));
+                }
+                SimEvent::EvaCue { speech_id } => {
+                    let clip = if speech_id.to_ascii_lowercase().contains("reinf") {
+                        SFX_EVA_REINFORCEMENTS
+                    } else if speech_id.to_ascii_lowercase().contains("power") {
+                        SFX_EVA_LOW_POWER
+                    } else {
+                        SFX_EVA_ONLINE
+                    };
+                    self.queue_eva_cue(clip, EvaPriority::Normal, speech_id);
+                }
+                SimEvent::Subtitle {
+                    csf_key,
+                    duration_ticks,
+                } => {
+                    let text = self
+                        .csf_labels
+                        .get(csf_key)
+                        .cloned()
+                        .unwrap_or_else(|| csf_key.clone());
+                    self.set_subtitle(csf_key, text, (*duration_ticks).max(90));
+                }
+                SimEvent::CameraPan { coord } => {
+                    self.visuals.camera.center_on_world(*coord);
+                    self.visuals.camera.snap_to_target();
+                    self.sync_audio_listener();
+                }
+                SimEvent::MissionOutcomeChanged { outcome } => match outcome {
+                    MissionOutcome::Victory => {
+                        self.screen = AppScreen::Victory;
+                        self.queue_eva_cue(SFX_EVA_VICTORY, EvaPriority::Critical, "EVA_VICTORY");
+                        self.push_eva_log(String::from("战役胜利！全部作战目标已达成。"));
+                    }
+                    MissionOutcome::Defeat => {
+                        self.screen = AppScreen::Defeat;
+                        self.queue_eva_cue(SFX_EVA_DEFEAT, EvaPriority::Critical, "EVA_DEFEAT");
+                        self.push_eva_log(String::from("作战失利！基地指挥链中断。"));
+                    }
+                    MissionOutcome::InProgress => {}
+                },
+                _ => {}
+            }
+        }
+    }
+
+    fn select_units_in_screen_rect(&mut self, a: [i32; 2], b: [i32; 2], additive: bool) {
+        let min_x = a[0].min(b[0]) - 14;
+        let max_x = a[0].max(b[0]) + 14;
+        let min_y = a[1].min(b[1]) - 14;
+        let max_y = a[1].max(b[1]) + 14;
+        let [ox, oy] = self.visuals.camera.origin_px();
+
+        if !additive {
+            self.selected_units.clear();
+        }
+        for idx in 0..self.world.units.len() {
+            if !self.world.units.is_alive(idx)
+                || self.world.units.house_id[idx] != self.player_house
+                || self.world.units.has_flag(idx, UNIT_FLAG_BUILDING)
+            {
+                continue;
+            }
+            let sp = world_to_screen_px(self.world.units.coord_at(idx));
+            let sx = sp.x - ox;
+            let sy = sp.y - oy;
+            if sx >= min_x && sx <= max_x && sy >= min_y && sy <= max_y {
+                let id = self.world.units.id_at(idx);
+                if !self.selected_units.contains(&id) {
+                    self.selected_units.push(id);
+                }
+            }
+        }
+        if !self.selected_units.is_empty() {
+            let _ = self.audio.play_ui(self.world.tick, SFX_UNIT_SELECT);
+        }
+    }
+
+    fn issue_right_click_order(&mut self, x: i32, y: i32, attack_move: bool) {
+        if self.selected_units.is_empty() {
+            return;
+        }
+        let [ox, oy] = self.visuals.camera.origin_px();
+        // Check if player right-clicked directly on an enemy unit or building.
+        let mut clicked_enemy: Option<GenerationalId> = None;
+        for idx in 0..self.world.units.len() {
+            if !self.world.units.is_alive(idx)
+                || self.world.units.house_id[idx] == self.player_house
+            {
+                continue;
+            }
+            let sp = world_to_screen_px(self.world.units.coord_at(idx));
+            let dx = (sp.x - ox - x).abs();
+            let dy = (sp.y - oy - y).abs();
+            if dx <= 22 && dy <= 22 {
+                clicked_enemy = Some(self.world.units.id_at(idx));
+                break;
+            }
+        }
+
+        if let Some(target) = clicked_enemy {
+            self.pending_commands.push(SimCommand::AttackTarget {
+                units: self.selected_units.clone(),
+                target,
+            });
+        } else {
+            let dest = screen_to_world_lepton(&self.visuals.camera, x, y);
+            if attack_move {
+                self.pending_commands.push(SimCommand::AttackMove {
+                    units: self.selected_units.clone(),
+                    dest,
+                });
+            } else {
+                self.pending_commands.push(SimCommand::Move {
+                    units: self.selected_units.clone(),
+                    dest,
+                    on_bridge: false,
+                    group_id: 1,
+                });
+            }
+        }
+        let _ = self.audio.play_ui(self.world.tick, SFX_UNIT_MOVE);
+    }
+
+    fn deploy_selected_units(&mut self) {
+        for &id in &self.selected_units {
+            self.pending_commands.push(SimCommand::Deploy { unit: id });
+        }
+        if !self.selected_units.is_empty() {
+            let _ = self.audio.play_ui(self.world.tick, SFX_UI_CLICK);
+        }
+    }
+
+    fn stop_selected_units(&mut self) {
+        for &id in &self.selected_units {
+            if let Some(pos) = self.world.entity_position(id) {
+                self.pending_commands.push(SimCommand::Move {
+                    units: vec![id],
+                    dest: pos,
+                    on_bridge: false,
+                    group_id: 0,
+                });
+            }
+        }
+    }
+
+    fn select_all_friendly_units(&mut self) {
+        self.selected_units.clear();
+        for idx in 0..self.world.units.len() {
+            if self.world.units.is_alive(idx)
+                && self.world.units.house_id[idx] == self.player_house
+                && !self.world.units.has_flag(idx, UNIT_FLAG_BUILDING)
+            {
+                self.selected_units.push(self.world.units.id_at(idx));
+            }
+        }
+        if !self.selected_units.is_empty() {
+            let _ = self.audio.play_ui(self.world.tick, SFX_UNIT_SELECT);
+        }
+    }
+
+    fn center_camera_on_player_base(&mut self) {
+        self.visuals
+            .camera
+            .center_on_world(CellCoord::new(12, 12).to_lepton_center(0));
+        self.visuals.camera.snap_to_target();
+        self.sync_audio_listener();
+        self.state_dirty = true;
+    }
+
+    fn sync_audio_listener(&mut self) {
+        let center = screen_to_world_lepton(
+            &self.visuals.camera,
+            (self.visuals.width / 2) as i32,
+            (self.visuals.height / 2) as i32,
+        );
+        self.audio.set_listener(SpatialListener {
+            camera_center: center,
+            ..SpatialListener::default()
+        });
+    }
+
+    fn find_build_spot_near_base(&self) -> CellCoord {
+        let base_spots = [
+            CellCoord::new(10, 16),
+            CellCoord::new(14, 14),
+            CellCoord::new(6, 8),
+            CellCoord::new(16, 8),
+            CellCoord::new(16, 12),
+            CellCoord::new(4, 14),
+        ];
+        let idx = (self.world.tick as usize) % base_spots.len();
+        base_spots[idx]
+    }
+
+    fn boost_player_queues_and_sws(&mut self) {
+        if let Some(h) = self.world.house_mut(self.player_house) {
+            for q in &mut h.queues {
+                if let Some(front) = q.orders.first_mut() {
+                    front.progress_ticks = front.total_ticks.saturating_sub(1);
+                }
+            }
+        }
+        if let Some(sws) = self
+            .world
+            .extensions
+            .superweapons
+            .get_mut(&self.player_house)
+        {
+            for slot in sws.values_mut() {
+                slot.remaining_ticks = 0;
+                slot.ready = true;
+            }
+        }
+    }
+
+    fn queue_eva_cue(&mut self, sound_id: u16, priority: EvaPriority, key: &str) {
+        let _ = self.audio.enqueue_eva(
+            self.world.tick,
+            EvaClipRequest {
+                sound_id,
+                priority,
+                subtitle_key: key.to_owned(),
+                cooldown_ticks: 15,
+            },
+        );
+        if let Some(label) = self.csf_labels.get(key).cloned() {
+            self.push_eva_log(label);
+        }
+    }
+
+    fn set_subtitle(&mut self, key: &str, text: String, ticks: u16) {
+        self.active_subtitle = Some(SubtitleBanner {
+            key: key.to_owned(),
+            text,
+            remaining_ticks: ticks,
+        });
+    }
+
+    fn push_eva_log(&mut self, msg: String) {
+        if self.eva_log.len() >= 12 {
+            self.eva_log.remove(0);
+        }
+        self.eva_log.push(msg);
+    }
+}
+
+fn queue_kind_from_u32(idx: u32) -> ProductionQueueKind {
+    match idx {
+        0 => ProductionQueueKind::Building,
+        1 => ProductionQueueKind::Defense,
+        2 => ProductionQueueKind::Infantry,
+        3 => ProductionQueueKind::Vehicle,
+        4 => ProductionQueueKind::Aircraft,
+        _ => ProductionQueueKind::Naval,
+    }
+}
+
+fn grant_edition_superweapons(world: &mut SimWorld, house_id: u8, edition: EditionId) {
+    let sws: &[&str] = match edition {
+        EditionId::Ra2 => &["ChronoSphereSpecial", "LightningStormSpecial"],
+        EditionId::Roc => &["NukeSpecial", "IronCurtainSpecial"],
+        EditionId::Yr => &[
+            "PsychicDominatorSpecial",
+            "ForceShieldSpecial",
+            "SpyPlaneSpecial",
+        ],
+        EditionId::Mo => &["EMPulseSpecial", "UnitDeliverySpecial", "DropPodSpecial"],
+    };
+    for sw in sws {
+        world.grant_superweapon(house_id, sw);
+    }
+}
+
+fn build_skirmish_terrain_grid(edition: EditionId, map_idx: u32) -> PassabilityGrid {
+    let mut grid = PassabilityGrid::new(DEFAULT_MAP_W, DEFAULT_MAP_H);
+    // Diagonal/horizontal river separating NW player base from SE enemy base, crossed by 2 bridges!
+    let river_y = 22i16 + (map_idx % 3) as i16;
+    for y in river_y..=(river_y + 2) {
+        for x in 0..DEFAULT_MAP_W as i16 {
+            grid.set_terrain(CellCoord::new(x, y), TerrainKind::Water, 0);
+        }
+    }
+    // Two tactical bridges across the river (west & east lanes).
+    for bx in [16i16, 17, 30, 31] {
+        grid.set_terrain(CellCoord::new(bx, river_y - 1), TerrainKind::Road, 0);
+        grid.set_terrain(CellCoord::new(bx, river_y + 3), TerrainKind::Road, 0);
+        grid.set_bridge(CellCoord::new(bx, river_y - 1), BridgeKind::Ramp);
+        grid.set_bridge(CellCoord::new(bx, river_y + 3), BridgeKind::Ramp);
+        for y in river_y..=(river_y + 2) {
+            grid.set_bridge(CellCoord::new(bx, y), BridgeKind::Deck);
+        }
+    }
+    // Main tactical road connecting bases through the west bridge.
+    for y in 8..38i16 {
+        if y < river_y - 1 || y > river_y + 3 {
+            grid.set_terrain(CellCoord::new(16, y), TerrainKind::Road, 0);
+        }
+    }
+    // Slight edition-specific terrain landmark ridge.
+    if matches!(edition, EditionId::Mo | EditionId::Yr) {
+        for x in 22..26i16 {
+            grid.set_terrain(CellCoord::new(x, 12), TerrainKind::Cliff, 2);
+        }
+    }
+    grid
+}
+
+fn seed_ore_and_gems(world: &mut SimWorld) {
+    // Player ore patch (NW)
+    for y in 14..18i16 {
+        for x in 10..14i16 {
+            world.ore.set_ore(CellCoord::new(x, y), 10, false);
+        }
+    }
+    // Contested gem field near bridges
+    for y in 17..20i16 {
+        for x in 21..25i16 {
+            world.ore.set_ore(CellCoord::new(x, y), 8, true);
+        }
+    }
+    // Enemy ore patch (SE)
+    for y in 28..32i16 {
+        for x in 32..36i16 {
+            world.ore.set_ore(CellCoord::new(x, y), 10, false);
+        }
+    }
+}
+
+fn compute_rules_hash(edition: EditionId, rules: &RulesRegistry) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(512);
+    buf.push(edition as u8);
+    for id in rules.technos.keys() {
+        buf.extend_from_slice(id.as_bytes());
+        buf.push(b'|');
+    }
+    for id in rules.superweapons.keys() {
+        buf.extend_from_slice(id.as_bytes());
+        buf.push(b'#');
+    }
+    blake3_256(&buf)
+}
+
+fn compute_map_hash(edition: EditionId, map_idx: u32, grid: &PassabilityGrid) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(64);
+    buf.push(edition as u8);
+    buf.extend_from_slice(&map_idx.to_le_bytes());
+    buf.extend_from_slice(&grid.width().to_le_bytes());
+    buf.extend_from_slice(&grid.height().to_le_bytes());
+    blake3_256(&buf)
+}
+
+fn net_command_to_sim_command(slot: u8, cmd: &NetCommand) -> Option<SimCommand> {
+    match cmd {
+        NetCommand::MegaMission {
+            units,
+            dest,
+            target,
+            ..
+        } => {
+            if let Some(t) = target {
+                Some(SimCommand::AttackTarget {
+                    units: units.clone(),
+                    target: *t,
+                })
+            } else {
+                Some(SimCommand::Move {
+                    units: units.clone(),
+                    dest: *dest,
+                    on_bridge: false,
+                    group_id: slot.saturating_add(1),
+                })
+            }
+        }
+        NetCommand::FireSuperWeapon {
+            sw_index,
+            target_cell,
+            ..
+        } => Some(SimCommand::FireSuperWeapon {
+            house_id: slot,
+            sw_id: format!("SW_{sw_index}"),
+            target: target_cell.to_lepton_center(0),
+        }),
+        _ => None,
+    }
+}
+
+/// Minimal dependency-free RFC 4648 base64 decoder (zero external crate requirement).
+fn decode_base64_str(input: &str) -> Result<Vec<u8>, String> {
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !clean.len().is_multiple_of(4) {
+        return Err(String::from("invalid base64 length"));
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for chunk in clean.chunks_exact(4) {
+        let mut vals = [0u8; 4];
+        let mut pad = 0usize;
+        for (i, &b) in chunk.iter().enumerate() {
+            if b == b'=' {
+                pad += 1;
+                vals[i] = 0;
+            } else {
+                vals[i] = match b {
+                    b'A'..=b'Z' => b - b'A',
+                    b'a'..=b'z' => b - b'a' + 26,
+                    b'0'..=b'9' => b - b'0' + 52,
+                    b'+' => 62,
+                    b'/' => 63,
+                    _ => return Err(format!("invalid base64 byte: {b}")),
+                };
+            }
+        }
+        out.push((vals[0] << 2) | (vals[1] >> 4));
+        if pad < 2 {
+            out.push((vals[1] << 4) | (vals[2] >> 2));
+        }
+        if pad < 1 {
+            out.push((vals[2] << 6) | vals[3]);
+        }
+    }
+    Ok(out)
+}
+
+/// Helper converting raw `edition_id` (`0..=3`) into [`EditionId`].
+#[inline]
+pub const fn parse_edition_u32(raw: u32) -> EditionId {
+    edition_from_u32(raw)
+}
+
+/// Convenience helper computing hex BLAKE3 digest for manifest tooling.
+#[inline]
+pub fn digest_hex(bytes: &[u8]) -> String {
+    blake3_hex(bytes)
+}
