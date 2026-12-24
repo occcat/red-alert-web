@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from functools import partial
+import errno
 import http.server
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import sys
 from console import use_utf8_output
 
 DIST = Path(__file__).resolve().parents[1] / "dist"
+DEFAULT_PORT = 18770
 RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 
 
@@ -68,6 +70,7 @@ class RangeHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         pass
 
     def end_headers(self) -> None:
+        self.send_header("X-Application", "red-alert-web")
         self.send_header("Accept-Ranges", "bytes")
         if self.path.startswith("/cas/"):
             self.send_header("Cache-Control", "public, max-age=31536000, immutable")
@@ -147,12 +150,21 @@ class ThreadingHTTPServer(http.server.ThreadingHTTPServer):
 def main(argv: list[str] | None = None) -> None:
     use_utf8_output()
     args = argv if argv is not None else sys.argv[1:]
-    port = int(args[0]) if len(args) >= 1 else 18765
+    port = int(args[0]) if len(args) >= 1 else DEFAULT_PORT
     dist_dir = Path(args[1]) if len(args) >= 2 else DIST
     if not (dist_dir / "index.html").is_file():
         sys.exit(f"缺少 {dist_dir / 'index.html'}，请先运行 python tools/build_engine.py。")
     handler = partial(RangeHTTPRequestHandler, directory=str(dist_dir))
-    with ThreadingHTTPServer(("127.0.0.1", port), handler) as httpd:
+    try:
+        httpd = ThreadingHTTPServer(("127.0.0.1", port), handler)
+    except OSError as exc:
+        if exc.errno == errno.EADDRINUSE:
+            sys.exit(
+                f"本地端口 {port} 已被其他进程占用（默认端口已由 18765 迁至 {DEFAULT_PORT} 以避开 lf2-web）。\n"
+                f"请改用其他端口重新启动，例如：python3 tools/server.py {port + 1}"
+            )
+        raise
+    with httpd:
         print(f"Serving Red Alert Web on http://127.0.0.1:{httpd.server_port}/", flush=True)
         httpd.serve_forever()
 
