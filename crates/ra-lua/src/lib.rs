@@ -9,6 +9,8 @@ pub mod dsl;
 pub mod error;
 pub mod preflight;
 pub mod sandbox;
+pub mod scheduler;
+pub mod transpiler;
 
 pub use dsl::{
     CrateHookKind, LuaMissionDef, LuaModRegistry, LuaScriptStep, LuaTagDef, LuaTeamDef,
@@ -22,3 +24,8 @@ pub use preflight::{
 };
 pub use ra_core::ENGINE_VERSION;
 pub use sandbox::{CampaignBridgeContext, HookOutcome, LuaSandbox, SandboxConfig};
+pub use scheduler::{
+    BucketIndexStats, TickDispatchStats, TriggerBucketScheduler, MAX_LINKED_TRIGGER_DEPTH,
+    MAX_VAR_CASCADE_WAVES,
+};
+pub use transpiler::{CampaignTranspiler, TranspiledCampaign, DEFAULT_MAX_TRIGGERS_PER_CHUNK};
