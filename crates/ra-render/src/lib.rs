@@ -9,8 +9,11 @@
 pub mod atlas;
 pub mod batcher;
 pub mod error;
+pub mod headless;
 pub mod instance;
+pub mod interp;
 pub mod palette;
+pub mod radar;
 pub mod shaders;
 pub mod voxel;
 
@@ -23,15 +26,24 @@ pub use batcher::{
     TerrainTileSprite, DEPTH_SORT_BUCKETS, TERRAIN_CHUNK_CELLS,
 };
 pub use error::RenderError;
+pub use headless::{HeadlessSoftwareRenderer, LaserBeamCmd, SelectionBoxCmd};
 pub use instance::{
     SpriteFlags, SpriteInstance, MAX_ATLAS_LAYER, MAX_HOUSE_ID, MAX_INSTANCE_DIM, MAX_SHADE_LEVEL,
     NEUTRAL_SHADE_LEVEL,
+};
+pub use interp::{
+    interpolate_coord_q16, interpolate_dir256_q16, interpolate_entity_pose, interpolate_i32_q16,
+    EntityVisualPose, SimTickRate, SubTickInterpolator, SubTickStepResult, TacticalCamera,
 };
 pub use palette::{
     generate_house_remap_ramp, AmbientLightingTint, HouseColorPreset, PaletteData,
     PaletteLightingLut, HOUSE_REMAP_END, HOUSE_REMAP_START, PALETTE_ENTRIES, SHADE_LEVEL_COUNT,
 };
 pub use ra_core::ENGINE_VERSION;
+pub use radar::{
+    RadarBlip, RadarMinimapSynthesizer, RadarPing, RadarPowerState, RadarSize, RadarTerrainCell,
+    RadarViewportBox, RadarVisibility,
+};
 pub use shaders::{
     has_balanced_delimiters, GlslEs300ShaderPair, ShaderBindingSpec, ShaderPipelineContract,
     ShaderResourceKind, VertexAttrSpec, PALETTED_INSTANCED_CONTRACT, PALETTED_INSTANCED_GLSL_ES300,
