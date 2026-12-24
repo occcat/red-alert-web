@@ -6,7 +6,18 @@ use serde::{Deserialize, Serialize};
 /// 64-bit generational handle eliminating O(N) global pointer-expiry scans.
 #[repr(C)]
 #[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Pod, Zeroable, Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Pod,
+    Zeroable,
+    Serialize,
     Deserialize,
 )]
 pub struct GenerationalId {

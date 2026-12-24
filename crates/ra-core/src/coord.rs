@@ -22,7 +22,9 @@ pub const ISO_LEVEL_PX: i32 = 15;
 
 /// Westwood 3D integer lepton coordinate (`12` bytes, `Pod`).
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Pod, Zeroable, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Pod, Zeroable, Serialize, Deserialize,
+)]
 pub struct CoordStruct {
     pub x: i32,
     pub y: i32,
@@ -84,7 +86,9 @@ impl CoordStruct {
 
 /// Isometric map cell coordinate (`4` bytes, `Pod`).
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Pod, Zeroable, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Pod, Zeroable, Serialize, Deserialize,
+)]
 pub struct CellCoord {
     pub x: i16,
     pub y: i16,
@@ -114,7 +118,9 @@ impl CellCoord {
 
 /// 2D projected screen pixel coordinate (`8` bytes, `Pod`).
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Pod, Zeroable, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Pod, Zeroable, Serialize, Deserialize,
+)]
 pub struct ScreenPx {
     pub x: i32,
     pub y: i32,

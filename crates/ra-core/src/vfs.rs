@@ -117,7 +117,7 @@ impl MemoryVfs {
         });
         // Keep highest priority at index 0; stable sort preserves newer equal-priority layers last
         // so reversing scan or sorting descending with newest first keeps lookup O(layers).
-        self.layers.sort_by(|a, b| b.priority.cmp(&a.priority));
+        self.layers.sort_by_key(|b| core::cmp::Reverse(b.priority));
         Ok(())
     }
 
@@ -187,7 +187,10 @@ mod tests {
     #[test]
     fn sanitize_blocks_unsafe_paths() {
         assert_eq!(sanitize_vfs_path(""), Err(VfsError::EmptyPath));
-        assert_eq!(sanitize_vfs_path("/etc/passwd"), Err(VfsError::AbsolutePath));
+        assert_eq!(
+            sanitize_vfs_path("/etc/passwd"),
+            Err(VfsError::AbsolutePath)
+        );
         assert_eq!(
             sanitize_vfs_path("maps\\all01t.map"),
             Err(VfsError::BackslashForbidden)

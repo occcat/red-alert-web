@@ -46,7 +46,18 @@ pub const fn isqrt_u128(n: u128) -> u128 {
 /// Deterministic signed Q32.32 fixed-point scalar backed by `i64`.
 #[repr(transparent)]
 #[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Pod, Zeroable, Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Pod,
+    Zeroable,
+    Serialize,
     Deserialize,
 )]
 pub struct I32F32(pub i64);
@@ -212,7 +223,18 @@ impl Neg for I32F32 {
 /// Westwood 256-step discrete heading (`0` = +X, `64` = +Y, `128` = -X, `192` = -Y).
 #[repr(transparent)]
 #[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Pod, Zeroable, Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Pod,
+    Zeroable,
+    Serialize,
     Deserialize,
 )]
 pub struct Dir256(pub u8);

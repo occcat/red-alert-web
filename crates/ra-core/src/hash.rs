@@ -221,12 +221,7 @@ impl ChunkState {
     }
 }
 
-fn parent_output(
-    left_cv: [u32; 8],
-    right_cv: [u32; 8],
-    key_words: [u32; 8],
-    flags: u32,
-) -> Output {
+fn parent_output(left_cv: [u32; 8], right_cv: [u32; 8], key_words: [u32; 8], flags: u32) -> Output {
     let mut block_words = [0u32; 16];
     block_words[..8].copy_from_slice(&left_cv);
     block_words[8..].copy_from_slice(&right_cv);
@@ -239,12 +234,7 @@ fn parent_output(
     }
 }
 
-fn parent_cv(
-    left_cv: [u32; 8],
-    right_cv: [u32; 8],
-    key_words: [u32; 8],
-    flags: u32,
-) -> [u32; 8] {
+fn parent_cv(left_cv: [u32; 8], right_cv: [u32; 8], key_words: [u32; 8], flags: u32) -> [u32; 8] {
     parent_output(left_cv, right_cv, key_words, flags).chaining_value()
 }
 
