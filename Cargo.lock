@@ -1768,6 +1768,7 @@ dependencies = [
  "ra-audio",
  "ra-cas",
  "ra-core",
+ "ra-formats",
  "ra-net",
  "ra-render",
  "wgpu",

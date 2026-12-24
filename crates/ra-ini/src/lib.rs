@@ -27,9 +27,9 @@ pub use mission::{
 pub use ra_core::ENGINE_VERSION;
 pub use rules::{
     AresAttachEffectRules, AresEmpRules, AresShieldRules, ArtEntry, ArtRegistry, CodexCatalog,
-    CodexEntry, CodexKind, CountryDef, CrateRules, GeneralRules, LocomotorKind, RulesRegistry,
-    SideDef, SuperWeaponRules, SuperWeaponType, TechnoCategory, TechnoRules, WarheadRules,
-    WeaponRules,
+    CodexEntry, CodexKind, CountryDef, CrateRules, GeneralRules, InfantrySequence, LocomotorKind,
+    ResolvedArt, RulesRegistry, SeqSpan, SideDef, SuperWeaponRules, SuperWeaponType,
+    TechnoCategory, TechnoRules, WarheadRules, WeaponRules,
 };
 
 #[cfg(test)]

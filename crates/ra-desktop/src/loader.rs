@@ -1,19 +1,33 @@
 //! Local resource directory, CAS remote pack (`pack.json` + `blobs/`), and Lua 5.4 mod
 //! directory loader mounting host files safely into `GameApp`'s `MemoryVfs` & `LuaSandbox`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use ra_app::GameApp;
+use ra_core::normalize_vfs_key;
+use ra_formats::MixArchive;
 
 use crate::cli::DesktopConfig;
 
-/// Maximum single file size loaded from a local resource overlay (`64 MiB`).
+/// Maximum single loose file size loaded from a local resource overlay (`64 MiB`).
 const MAX_LOCAL_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum `.MIX` archive size unpacked natively on 64-bit desktop (`1024 MiB`).
+const MAX_LOCAL_MIX_BYTES: u64 = 1024 * 1024 * 1024;
+/// Maximum recursive nesting depth when unpacking Westwood `.MIX` archives.
+const MAX_MIX_NEST_DEPTH: usize = 3;
 
-/// Allowed asset file extensions mounted automatically from `--resources`.
-const RESOURCE_EXTENSIONS: [&str; 13] = [
-    "ini", "pal", "shp", "tmp", "vxl", "hva", "csf", "pcx", "aud", "wav", "mix", "map", "yrm",
+/// Allowed loose asset file extensions mounted automatically from `--resources`.
+const RESOURCE_EXTENSIONS: [&str; 22] = [
+    "ini", "pal", "shp", "tmp", "vxl", "hva", "csf", "pcx", "aud", "wav", "mix", "map", "mpr",
+    "mmx", "yrm", "idx", "bag", "tem", "sno", "urb", "ubn", "des",
+];
+
+/// Extensions extracted from `.MIX` archives into the `"edition-pack"` VFS layer.
+const MIX_EXTRACT_EXTENSIONS: [&str; 22] = [
+    "ini", "pal", "shp", "tmp", "vxl", "hva", "csf", "pcx", "aud", "wav", "idx", "bag", "map",
+    "mpr", "mmx", "yrm", "tem", "sno", "urb", "ubn", "des", "lun",
 ];
 
 /// Summary of local resources, mod packs, and Lua scripts mounted at startup.
@@ -47,15 +61,66 @@ pub fn load_local_resources(
             res_root.clone()
         };
         let files = collect_sorted_files(&scan_dir)?;
+        let mut mix_files: Vec<PathBuf> = Vec::new();
+        let mut loose_files: Vec<PathBuf> = Vec::new();
         for file_path in files {
             let ext = file_path
                 .extension()
                 .and_then(|e| e.to_str())
                 .map(str::to_ascii_lowercase)
                 .unwrap_or_default();
-            if !RESOURCE_EXTENSIONS.contains(&ext.as_str()) {
+            if ext == "mix" {
+                mix_files.push(file_path);
+            } else if RESOURCE_EXTENSIONS.contains(&ext.as_str()) || ext == "lun" {
+                loose_files.push(file_path);
+            }
+        }
+
+        // Unpack `.MIX` archives in Westwood base->expansion priority order into `"edition-pack"` (priority 50).
+        mix_files.sort_by_key(|p| {
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            let tier: u8 = if name.starts_with("ra2") || name.starts_with("lang") {
+                0
+            } else if name.starts_with("ecache") || name.starts_with("elocal") {
+                1
+            } else if name.starts_with("expand") {
+                2
+            } else {
+                1
+            };
+            (tier, name)
+        });
+
+        let mut mix_entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for mix_path in mix_files {
+            let Ok(meta) = fs::metadata(&mix_path) else {
+                continue;
+            };
+            if meta.len() > MAX_LOCAL_MIX_BYTES {
+                report.warnings.push(format!(
+                    "skipped oversized MIX archive (>1024 MiB): {}",
+                    mix_path.display()
+                ));
                 continue;
             }
+            let bytes = fs::read(&mix_path)
+                .map_err(|e| format!("failed to read {}: {e}", mix_path.display()))?;
+            unpack_mix_recursive(&bytes, 0, &mut mix_entries, &mut report.warnings);
+        }
+        if !mix_entries.is_empty() {
+            let unpacked_count = mix_entries.len();
+            app.vfs
+                .mount_layer("edition-pack", 50, mix_entries)
+                .map_err(|e| format!("failed to mount unpacked MIX edition-pack: {e}"))?;
+            report.vfs_files_mounted += unpacked_count;
+        }
+
+        // Mount loose files on top in `"user-overlay"` (priority 100) so overrides always win.
+        for file_path in loose_files {
             let Ok(meta) = fs::metadata(&file_path) else {
                 continue;
             };
@@ -203,4 +268,48 @@ pub fn to_posix_relative(base: &Path, child: &Path) -> Result<String, String> {
         parts.push(s.into_owned());
     }
     Ok(parts.join("/"))
+}
+
+fn unpack_mix_recursive(
+    data: &[u8],
+    depth: usize,
+    out: &mut BTreeMap<String, Vec<u8>>,
+    warnings: &mut Vec<String>,
+) {
+    if depth > MAX_MIX_NEST_DEPTH {
+        return;
+    }
+    let archive = match MixArchive::parse(data) {
+        Ok(arc) => arc,
+        Err(e) => {
+            warnings.push(format!("skipped unreadable MIX at depth {depth}: {e}"));
+            return;
+        }
+    };
+    for (idx, entry) in archive.entries.iter().enumerate() {
+        let Some(ref raw_name) = entry.name else {
+            continue;
+        };
+        let lower = raw_name.to_ascii_lowercase();
+        if lower == "local mix database.dat" {
+            continue;
+        }
+        let Some(payload) = archive.entry_bytes_by_index(idx) else {
+            continue;
+        };
+        if lower.ends_with(".mix") {
+            if depth < MAX_MIX_NEST_DEPTH {
+                unpack_mix_recursive(payload, depth + 1, out, warnings);
+            }
+            continue;
+        }
+        let ext = lower.rsplit('.').next().unwrap_or("");
+        if !MIX_EXTRACT_EXTENSIONS.contains(&ext) {
+            continue;
+        }
+        let sanitized_raw = lower.replace('\\', "/");
+        if let Ok(clean) = normalize_vfs_key(&sanitized_raw) {
+            out.insert(clean, payload.to_vec());
+        }
+    }
 }

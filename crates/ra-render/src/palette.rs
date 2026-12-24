@@ -358,6 +358,7 @@ pub fn generate_house_remap_ramp(base_palette: &PaletteData, house_rgb: [u8; 3])
 #[derive(Clone, Debug)]
 pub struct PaletteLightingLut {
     palettes: Vec<PaletteData>,
+    remappable: Vec<bool>,
     house_colors: Vec<[u8; 3]>,
     ambient: AmbientLightingTint,
     rgba8_texels: Vec<u8>,
@@ -377,6 +378,7 @@ impl PaletteLightingLut {
         }
         Ok(Self {
             palettes: Vec::new(),
+            remappable: Vec::new(),
             house_colors,
             ambient,
             rgba8_texels: Vec::new(),
@@ -388,6 +390,7 @@ impl PaletteLightingLut {
     pub fn with_default_factions(ambient: AmbientLightingTint) -> Self {
         Self {
             palettes: Vec::new(),
+            remappable: Vec::new(),
             house_colors: HouseColorPreset::ALL.iter().map(|p| p.rgb()).collect(),
             ambient,
             rgba8_texels: Vec::new(),
@@ -395,10 +398,22 @@ impl PaletteLightingLut {
         }
     }
 
-    /// Registers a base palette and appends its `house_slots × 32` LUT rows, returning `palette_id`.
+    /// Registers a faction-remappable base palette (`16..=31` remapped per house) and appends its
+    /// `house_slots × 32` LUT rows, returning `palette_id`.
     pub fn add_palette(&mut self, palette: PaletteData) -> u8 {
         let id = self.palettes.len().min(255) as u8;
         self.palettes.push(palette);
+        self.remappable.push(true);
+        self.rebuild_texels();
+        id
+    }
+
+    /// Registers a non-remappable palette (e.g. `isotem.pal` terrain, `anim.pal` FX, or
+    /// `Remapable=no` civilian structures) preserving original `16..=31` colors across all houses.
+    pub fn add_unremapped_palette(&mut self, palette: PaletteData) -> u8 {
+        let id = self.palettes.len().min(255) as u8;
+        self.palettes.push(palette);
+        self.remappable.push(false);
         self.rebuild_texels();
         id
     }
@@ -499,10 +514,13 @@ impl PaletteLightingLut {
             core::array::from_fn(|s| self.ambient.shade_multiplier(s as u8));
 
         for (p_idx, pal) in self.palettes.iter().enumerate() {
+            let apply_remap = self.remappable.get(p_idx).copied().unwrap_or(true);
             for (h_idx, &house_rgb) in self.house_colors.iter().enumerate() {
                 let mut remapped = pal.rgba;
-                let ramp = generate_house_remap_ramp(pal, house_rgb);
-                remapped[HOUSE_REMAP_START..=HOUSE_REMAP_END].copy_from_slice(&ramp);
+                if apply_remap {
+                    let ramp = generate_house_remap_ramp(pal, house_rgb);
+                    remapped[HOUSE_REMAP_START..=HOUSE_REMAP_END].copy_from_slice(&ramp);
+                }
 
                 let base_row =
                     (p_idx * self.house_colors.len() + h_idx) * (SHADE_LEVEL_COUNT as usize);
@@ -584,5 +602,38 @@ mod tests {
         lut.set_ambient(AmbientLightingTint::ION_STORM);
         let ion = lut.sample(0, HouseColorPreset::Neutral as u8, 16, 16);
         assert!(ion[2] > ion[0]);
+    }
+
+    #[test]
+    fn unremapped_palette_preserves_indices_16_to_31_across_houses() {
+        let mut raw = [0u8; 768];
+        // Populate indices 16..=31 with distinct grass greens (not faction ramp!)
+        for idx in HOUSE_REMAP_START..=HOUSE_REMAP_END {
+            raw[idx * 3] = 12;
+            raw[idx * 3 + 1] = 48;
+            raw[idx * 3 + 2] = 10;
+        }
+        let Ok(iso_pal) = PaletteData::from_westwood_6bit(&raw) else {
+            panic!("iso palette parse failed");
+        };
+        let expected_green = iso_pal.rgba[16];
+
+        let mut lut = PaletteLightingLut::with_default_factions(AmbientLightingTint::DAYLIGHT);
+        let remapped_id = lut.add_palette(iso_pal.clone());
+        let unremapped_id = lut.add_unremapped_palette(iso_pal);
+
+        // Remapped palette turns index 16 blue for Blue house & gray for Neutral house.
+        let remapped_blue = lut.sample(remapped_id, HouseColorPreset::Blue as u8, 16, 16);
+        assert!(remapped_blue[2] > remapped_blue[1]);
+
+        // Unremapped palette preserves exact terrain green for Neutral, Red, and Blue houses!
+        for preset in [
+            HouseColorPreset::Neutral,
+            HouseColorPreset::Red,
+            HouseColorPreset::Blue,
+        ] {
+            let sampled = lut.sample(unremapped_id, preset as u8, 16, 16);
+            assert_eq!(sampled, expected_green);
+        }
     }
 }

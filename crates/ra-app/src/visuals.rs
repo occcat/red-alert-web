@@ -1,30 +1,40 @@
-//! Unified tactical visual renderer driving `R8AtlasPacker`, `PaletteLightingLut`,
+//! Unified tactical visual renderer driving `R8AtlasPacker`, multi-palette `PaletteLightingLut`,
 //! `TerrainChunkGrid`, `SceneBatcher`, `HeadlessSoftwareRenderer`, `RadarMinimapSynthesizer`,
-//! and `TacticalCamera` across all 4 editions (with real VFS `.pal`/`.shp` overlay support
-//! and crisp procedural fallback sprites).
+//! Mode-A 32-direction `.VXL`+`.HVA` voxel baking, real `.TMP` terrain, `.SHP` buildings/anims/
+//! infantry sequences, and crisp procedural fallback sprites for zero-asset tests.
+
+use std::collections::BTreeMap;
 
 use ra_core::{
-    world_to_screen_px, CellCoord, CoordStruct, EditionId, GenerationalId, MemoryVfs,
-    ISO_TILE_HEIGHT, ISO_TILE_WIDTH, LEPTONS_PER_CELL,
+    lerp_angle_256, world_to_screen_px, CellCoord, CoordStruct, Dir256, EditionId, GenerationalId,
+    MemoryVfs, ISO_TILE_HEIGHT, ISO_TILE_WIDTH, LEPTONS_PER_CELL,
 };
-use ra_ini::TechnoCategory;
+use ra_formats::{HvaFile, NormalMode, ShpFile, TmpFile, VxlFile};
+use ra_ini::{ArtRegistry, InfantrySequence, ResolvedArt, TechnoCategory};
 use ra_path::{BridgeKind, TerrainKind};
 use ra_render::{
-    AtlasRegion, CameraViewport, FrameDrawBatch, HeadlessSoftwareRenderer, HouseColorPreset,
-    LaserBeamCmd, PaletteData, PaletteLightingLut, R8AtlasPacker, R8SpriteInput, RadarBlip,
+    bake_voxel_limbs_32_directions, build_westwood_normal_table, AtlasRegion, CameraViewport,
+    FrameDrawBatch, HeadlessSoftwareRenderer, HouseColorPreset, HvaTransform3x4, LaserBeamCmd,
+    PackedVoxelHull32, PaletteData, PaletteLightingLut, R8AtlasPacker, R8SpriteInput, RadarBlip,
     RadarMinimapSynthesizer, RadarPing, RadarPowerState, RadarSize, RadarTerrainCell,
     RadarViewportBox, RadarVisibility, RenderPass, RenderableItem, SceneBatcher, SelectionBoxCmd,
-    SpriteFlags, SpriteInstance, TacticalCamera, TerrainChunkGrid, TerrainTileSprite,
-    NEUTRAL_SHADE_LEVEL,
+    SpriteFlags, SpriteInstance, TacticalCamera, TerrainChunkGrid, TerrainTileSprite, VoxelCell,
+    VoxelNormalMode, VoxelSpanVolume, NEUTRAL_SHADE_LEVEL,
 };
 use ra_sim::{
     SimWorld, UNIT_FLAG_AIRBORNE, UNIT_FLAG_BUILDING, UNIT_FLAG_CHRONO_FROZEN, UNIT_FLAG_CLOAKED,
-    UNIT_FLAG_FORCE_SHIELD, UNIT_FLAG_HARVESTER, UNIT_FLAG_IRON_CURTAIN, UNIT_FLAG_MIND_CONTROLLED,
+    UNIT_FLAG_DEPLOYED, UNIT_FLAG_FORCE_SHIELD, UNIT_FLAG_HARVESTER, UNIT_FLAG_IRON_CURTAIN,
+    UNIT_FLAG_MIND_CONTROLLED, UNIT_FLAG_PRONE,
 };
 
 use crate::editions::edition_ambient_tint;
 
-/// Active procedural/VFS sprite handles packed into `R8AtlasPacker`.
+/// Empirically verified uniform Westwood `.VXL` voxel scale producing crisp, gap-free RA2 tanks.
+const VOXEL_BAKE_SCALE: f32 = 0.62;
+/// Canonical Westwood isometric sun vector for voxel directional shading and ground shadows.
+const VOXEL_SUN_DIR: [f32; 3] = [0.577_350_3, -0.577_350_3, 0.577_350_3];
+
+/// Active procedural fallback sprite handles packed into `R8AtlasPacker`.
 #[derive(Clone, Copy, Debug, Default)]
 struct SpriteCatalog {
     tile_grass: AtlasRegion,
@@ -48,6 +58,83 @@ struct SpriteCatalog {
     shadow_oval: AtlasRegion,
 }
 
+/// Packed real `.TMP` isometric diamond tile plus optional cliff/bridge overhang & radar colors.
+#[derive(Clone, Copy, Debug)]
+struct PackedTmpTile {
+    diamond: AtlasRegion,
+    extra: Option<(AtlasRegion, i16, i16)>,
+    radar_left: [u8; 3],
+    radar_right: [u8; 3],
+}
+
+/// Real `.TMP` terrain tiles, `.SHP` ore/gem overlays, and crate/projectile FX loaded from VFS.
+#[derive(Clone, Debug, Default)]
+struct TerrainAssetBank {
+    grass: Vec<PackedTmpTile>,
+    water: Vec<PackedTmpTile>,
+    road: Vec<PackedTmpTile>,
+    bridge: Vec<PackedTmpTile>,
+    cliff: Vec<PackedTmpTile>,
+    ore_frames: Vec<AtlasRegion>,
+    gem_frames: Vec<AtlasRegion>,
+    crate_region: Option<AtlasRegion>,
+    projectile_region: Option<AtlasRegion>,
+}
+
+impl TerrainAssetBank {
+    #[inline]
+    fn has_authentic_terrain(&self) -> bool {
+        !self.grass.is_empty()
+            || !self.water.is_empty()
+            || !self.road.is_empty()
+            || !self.bridge.is_empty()
+            || !self.cliff.is_empty()
+    }
+}
+
+/// Packed looping building animation (e.g. `ggcnst_a.shp`, `ggpowr_a.shp`, `ggweap_a.shp`).
+#[derive(Clone, Debug)]
+struct CachedShpAnim {
+    frames: Vec<AtlasRegion>,
+}
+
+/// Cached authentic Westwood visual art entry packed into `R8AtlasPacker` on demand.
+#[derive(Clone, Debug)]
+enum CachedTechnoArt {
+    Voxel {
+        hull: Box<PackedVoxelHull32>,
+        turret: Option<Box<PackedVoxelHull32>>,
+        turret_lift_px: i16,
+        is_remappable: bool,
+    },
+    BuildingShp {
+        healthy: AtlasRegion,
+        healthy_shadow: Option<AtlasRegion>,
+        damaged: Option<AtlasRegion>,
+        damaged_shadow: Option<AtlasRegion>,
+        active_anims: Vec<CachedShpAnim>,
+        is_remappable: bool,
+    },
+    InfantryShp {
+        shp: ShpFile,
+        body_count: usize,
+        has_shadow_half: bool,
+        sequence: InfantrySequence,
+        packed_body: BTreeMap<usize, AtlasRegion>,
+        packed_shadow: BTreeMap<usize, AtlasRegion>,
+        is_remappable: bool,
+    },
+    VehicleShp {
+        shp: ShpFile,
+        body_count: usize,
+        has_shadow_half: bool,
+        packed_body: BTreeMap<usize, AtlasRegion>,
+        packed_shadow: BTreeMap<usize, AtlasRegion>,
+        is_remappable: bool,
+    },
+    ProceduralFallback,
+}
+
 /// Complete per-app rendering state producing GPU `SpriteInstance` batches, `RGBA8` framebuffers,
 /// and `128×128` isometric diamond radar minimaps.
 #[derive(Clone, Debug)]
@@ -56,7 +143,16 @@ pub struct TacticalVisuals {
     pub height: u32,
     pub atlas: R8AtlasPacker,
     pub lut: PaletteLightingLut,
+    /// Primary faction-remapped unit/building palette (`unit{th}.pal`).
     pub palette_id: u8,
+    /// Unremapped terrain/ore/gem palette (`iso{th}.pal`) preserving indices `16..=31`.
+    pub iso_palette_id: u8,
+    /// Unremapped fire/FX/muzzle palette (`anim.pal`) preserving indices `16..=31`.
+    pub anim_palette_id: u8,
+    /// Unremapped unit palette for `Remapable=no` civilian buildings & props.
+    pub unit_unremapped_palette_id: u8,
+    /// Active Westwood theater code (`TEMPERATE`, `SNOW`, `URBAN`, `NEWURBAN`, `DESERT`, `LUNAR`).
+    pub theater: String,
     pub terrain_chunks: TerrainChunkGrid,
     pub batcher: SceneBatcher,
     pub batch: FrameDrawBatch,
@@ -65,7 +161,12 @@ pub struct TacticalVisuals {
     pub radar: RadarMinimapSynthesizer,
     pub camera: TacticalCamera,
     pub radar_pings: Vec<RadarPing>,
+    cameo_palette: PaletteData,
+    house_color_slots: BTreeMap<u8, u8>,
     sprites: SpriteCatalog,
+    terrain_bank: TerrainAssetBank,
+    techno_cache: BTreeMap<String, CachedTechnoArt>,
+    frame_counter: u64,
     radar_terrain_scratch: Vec<RadarTerrainCell>,
     radar_blips_scratch: Vec<RadarBlip>,
     items_scratch: Vec<RenderableItem>,
@@ -85,11 +186,19 @@ impl TacticalVisuals {
     ) -> Self {
         let w = width.clamp(160, 2560);
         let h = height.clamp(120, 1440);
-        let mut atlas = R8AtlasPacker::new(512, 4).unwrap_or_default();
-        let mut lut = PaletteLightingLut::with_default_factions(edition_ambient_tint(edition));
-        let palette = load_or_build_palette(edition, vfs);
-        let palette_id = lut.add_palette(palette);
+        let theater = String::from("TEMPERATE");
+        let mut atlas = new_main_atlas();
         let sprites = pack_procedural_sprites(&mut atlas);
+
+        let (
+            lut,
+            unit_pal_id,
+            iso_pal_id,
+            anim_pal_id,
+            unit_unremapped_pal_id,
+            cameo_palette,
+            terrain_bank,
+        ) = build_theater_resources(edition, &theater, &mut atlas, vfs);
 
         let software = HeadlessSoftwareRenderer::new(w, h).unwrap_or_else(|_| {
             HeadlessSoftwareRenderer::new(640, 400).unwrap_or_else(|_| unreachable_fallback())
@@ -109,7 +218,11 @@ impl TacticalVisuals {
             height: h,
             atlas,
             lut,
-            palette_id,
+            palette_id: unit_pal_id,
+            iso_palette_id: iso_pal_id,
+            anim_palette_id: anim_pal_id,
+            unit_unremapped_palette_id: unit_unremapped_pal_id,
+            theater,
             terrain_chunks: TerrainChunkGrid::new(map_w, map_h),
             batcher: SceneBatcher::with_capacity(512),
             batch: FrameDrawBatch::with_capacity(2048, 512, 512),
@@ -118,7 +231,12 @@ impl TacticalVisuals {
             radar,
             camera,
             radar_pings: Vec::new(),
+            cameo_palette,
+            house_color_slots: BTreeMap::new(),
             sprites,
+            terrain_bank,
+            techno_cache: BTreeMap::new(),
+            frame_counter: 0,
             radar_terrain_scratch: Vec::with_capacity(usize::from(map_w) * usize::from(map_h)),
             radar_blips_scratch: Vec::with_capacity(256),
             items_scratch: Vec::with_capacity(512),
@@ -127,7 +245,45 @@ impl TacticalVisuals {
         }
     }
 
-    /// Refreshes palette ambient tint & VFS overrides when switching edition or reloading assets.
+    /// Returns the active Westwood `cameo.pal` (falling back to the active unit palette) for `60×48` cameo decoding.
+    #[inline]
+    pub fn cameo_palette(&self) -> &PaletteData {
+        &self.cameo_palette
+    }
+
+    /// Returns `true` when authentic Westwood `.TMP` terrain tiles are loaded from VFS.
+    #[inline]
+    pub fn has_authentic_terrain(&self) -> bool {
+        self.terrain_bank.has_authentic_terrain()
+    }
+
+    /// Returns the number of cached technos currently backed by authentic `.SHP` or `.VXL` assets.
+    pub fn authentic_techno_cache_count(&self) -> usize {
+        self.techno_cache
+            .values()
+            .filter(|v| !matches!(v, CachedTechnoArt::ProceduralFallback))
+            .count()
+    }
+
+    /// Updates active theater (`TEMPERATE`/`SNOW`/`URBAN`/`NEWURBAN`/`DESERT`/`LUNAR`) and reloads assets.
+    pub fn set_theater(
+        &mut self,
+        theater: &str,
+        edition: EditionId,
+        map_w: u16,
+        map_h: u16,
+        vfs: &MemoryVfs,
+    ) {
+        self.theater = if theater.trim().is_empty() {
+            String::from("TEMPERATE")
+        } else {
+            theater.trim().to_ascii_uppercase()
+        };
+        self.apply_edition_theme(edition, map_w, map_h, vfs);
+    }
+
+    /// Refreshes multi-palette LUTs, `.TMP` terrain bank, and dynamic `.SHP`/`.VXL` cache
+    /// when switching editions or mounting VFS assets.
     pub fn apply_edition_theme(
         &mut self,
         edition: EditionId,
@@ -135,18 +291,54 @@ impl TacticalVisuals {
         map_h: u16,
         vfs: &MemoryVfs,
     ) {
-        self.lut = PaletteLightingLut::with_default_factions(edition_ambient_tint(edition));
-        let pal = load_or_build_palette(edition, vfs);
-        self.palette_id = self.lut.add_palette(pal);
+        let mut atlas = new_main_atlas();
+        let sprites = pack_procedural_sprites(&mut atlas);
+        let (
+            mut lut,
+            unit_pal_id,
+            iso_pal_id,
+            anim_pal_id,
+            unit_unremapped_pal_id,
+            cameo_palette,
+            terrain_bank,
+        ) = build_theater_resources(edition, &self.theater, &mut atlas, vfs);
+
+        // Preserve configured house colors across live VFS asset reloads.
+        for (&house_id, &color_slot) in &self.house_color_slots {
+            let preset =
+                HouseColorPreset::ALL[usize::from(color_slot) % HouseColorPreset::ALL.len()];
+            let rgb = preset.rgb();
+            lut.set_house_color(house_id, rgb);
+            self.radar.set_house_color(house_id, rgb);
+        }
+
+        self.atlas = atlas;
+        self.sprites = sprites;
+        self.lut = lut;
+        self.palette_id = unit_pal_id;
+        self.iso_palette_id = iso_pal_id;
+        self.anim_palette_id = anim_pal_id;
+        self.unit_unremapped_palette_id = unit_unremapped_pal_id;
+        self.cameo_palette = cameo_palette;
+        self.terrain_bank = terrain_bank;
+        self.techno_cache.clear();
+
         self.terrain_chunks = TerrainChunkGrid::new(map_w, map_h);
         self.terrain_chunks.mark_all_dirty();
         let (min_px, max_px) = map_pixel_bounds(map_w, map_h);
+        let prev_origin = self.camera.origin_px();
         self.camera = TacticalCamera::new(self.width as i32, self.height as i32, min_px, max_px);
+        self.camera.pan_delta_px(
+            prev_origin[0] - self.camera.origin_px()[0],
+            prev_origin[1] - self.camera.origin_px()[1],
+        );
+        self.camera.snap_to_target();
         self.radar_pings.clear();
     }
 
     /// Updates house faction colors on both the palette LUT and radar minimap synthesizer.
     pub fn configure_house_color(&mut self, house_id: u8, color_slot: u8) {
+        self.house_color_slots.insert(house_id, color_slot);
         let preset = HouseColorPreset::ALL[usize::from(color_slot) % HouseColorPreset::ALL.len()];
         let rgb = preset.rgb();
         self.lut.set_house_color(house_id, rgb);
@@ -187,62 +379,165 @@ impl TacticalVisuals {
         alpha_q16: u16,
         shroud_revealed: bool,
         debug_overlay: bool,
+        vfs: &MemoryVfs,
+        art: &ArtRegistry,
     ) {
-        // 1. Rebuild any dirty 16x16 isometric terrain chunks.
+        self.frame_counter = self.frame_counter.saturating_add(1);
+
+        // 1. Rebuild any dirty 16x16 isometric terrain chunks using real `.TMP` tiles & `.SHP` ore/gems.
         let sprites = self.sprites;
-        let pal_id = self.palette_id;
+        let iso_pal = self.iso_palette_id;
+        let has_real_terrain = self.terrain_bank.has_authentic_terrain();
+        let terrain_bank = &self.terrain_bank;
+
         self.terrain_chunks.rebuild_dirty_chunks(|cell, out_tiles| {
             let terrain = world.grid.terrain_at(cell);
             let bridge = world.grid.bridge_kind_at(cell);
             let ore = world.ore.get(cell);
-            let region = if bridge != BridgeKind::None {
-                sprites.tile_bridge
-            } else if ore.amount > 0 {
-                if ore.is_gem {
-                    sprites.tile_gem
-                } else {
-                    sprites.tile_ore
-                }
-            } else {
-                match terrain {
-                    TerrainKind::Water => sprites.tile_water,
-                    TerrainKind::Road => sprites.tile_road,
-                    _ => sprites.tile_grass,
-                }
-            };
             let elev_lvl = i32::from(world.grid.elevation_at(cell));
             let (wx, wy) = TerrainChunkGrid::cell_diamond_top_left_px(cell, elev_lvl * 104);
-            let shade = (NEUTRAL_SHADE_LEVEL as i32 + ((cell.x + cell.y) & 1) as i32 - 1)
-                .clamp(8, 24) as u8;
-            out_tiles.push(TerrainTileSprite {
-                world_screen_x: wx,
-                world_screen_y: wy,
-                region,
-                palette_id: pal_id,
-                house_id: 0,
-                shade_level: shade,
-                flags: SpriteFlags::NONE,
-            });
+            let cell_hash = cell_variant_hash(cell);
+
+            let picked_real: Option<&PackedTmpTile> = if bridge != BridgeKind::None {
+                pick_slice(&terrain_bank.bridge, cell_hash)
+                    .or_else(|| pick_slice(&terrain_bank.road, cell_hash))
+            } else {
+                match terrain {
+                    TerrainKind::Water => pick_slice(&terrain_bank.water, cell_hash),
+                    TerrainKind::Road => pick_slice(&terrain_bank.road, cell_hash),
+                    TerrainKind::Cliff => pick_slice(&terrain_bank.cliff, cell_hash)
+                        .or_else(|| pick_slice(&terrain_bank.grass, cell_hash)),
+                    _ => pick_slice(&terrain_bank.grass, cell_hash),
+                }
+            };
+
+            if let Some(real_tile) = picked_real {
+                out_tiles.push(TerrainTileSprite {
+                    world_screen_x: wx,
+                    world_screen_y: wy,
+                    region: real_tile.diamond,
+                    palette_id: iso_pal,
+                    house_id: 0,
+                    shade_level: NEUTRAL_SHADE_LEVEL,
+                    flags: SpriteFlags::NONE,
+                });
+                if let Some((extra_reg, dx, dy)) = real_tile.extra {
+                    out_tiles.push(TerrainTileSprite {
+                        world_screen_x: wx + i32::from(dx),
+                        world_screen_y: wy + i32::from(dy),
+                        region: extra_reg,
+                        palette_id: iso_pal,
+                        house_id: 0,
+                        shade_level: NEUTRAL_SHADE_LEVEL,
+                        flags: SpriteFlags::NONE,
+                    });
+                }
+            } else {
+                let region = if bridge != BridgeKind::None {
+                    sprites.tile_bridge
+                } else if ore.amount > 0 && !has_real_terrain {
+                    if ore.is_gem {
+                        sprites.tile_gem
+                    } else {
+                        sprites.tile_ore
+                    }
+                } else {
+                    match terrain {
+                        TerrainKind::Water => sprites.tile_water,
+                        TerrainKind::Road => sprites.tile_road,
+                        _ => sprites.tile_grass,
+                    }
+                };
+                let shade = if has_real_terrain {
+                    NEUTRAL_SHADE_LEVEL
+                } else {
+                    (NEUTRAL_SHADE_LEVEL as i32 + ((cell.x + cell.y) & 1) as i32 - 1).clamp(8, 24)
+                        as u8
+                };
+                out_tiles.push(TerrainTileSprite {
+                    world_screen_x: wx,
+                    world_screen_y: wy,
+                    region,
+                    palette_id: iso_pal,
+                    house_id: 0,
+                    shade_level: shade,
+                    flags: SpriteFlags::NONE,
+                });
+            }
+
+            // Overlay authentic `.SHP` gold ore (`tib01.tem`) or gems (`gem01.tem`) on top of base tile.
+            if ore.amount > 0 {
+                let shp_frames = if ore.is_gem {
+                    &terrain_bank.gem_frames
+                } else {
+                    &terrain_bank.ore_frames
+                };
+                if !shp_frames.is_empty() {
+                    let f_idx =
+                        (usize::from(ore.amount).saturating_sub(1)).min(shp_frames.len() - 1);
+                    let reg = shp_frames[f_idx];
+                    out_tiles.push(TerrainTileSprite {
+                        world_screen_x: wx + (ISO_TILE_WIDTH / 2) + i32::from(reg.offset_x),
+                        world_screen_y: wy + (ISO_TILE_HEIGHT / 2) + i32::from(reg.offset_y),
+                        region: reg,
+                        palette_id: iso_pal,
+                        house_id: 0,
+                        shade_level: NEUTRAL_SHADE_LEVEL,
+                        flags: SpriteFlags::NONE,
+                    });
+                } else if picked_real.is_some() {
+                    // Real terrain TMP loaded without tib01/gem01 SHP -> keep ore visible with procedural diamond.
+                    let proc_ore = if ore.is_gem {
+                        sprites.tile_gem
+                    } else {
+                        sprites.tile_ore
+                    };
+                    out_tiles.push(TerrainTileSprite {
+                        world_screen_x: wx,
+                        world_screen_y: wy,
+                        region: proc_ore,
+                        palette_id: iso_pal,
+                        house_id: 0,
+                        shade_level: NEUTRAL_SHADE_LEVEL,
+                        flags: SpriteFlags::NONE,
+                    });
+                }
+            }
         });
 
         // 2. Collect dynamic units, buildings, crates, projectiles, lasers, and selection brackets.
-        let viewport = self.camera.to_viewport(96);
+        let viewport = self.camera.to_viewport(128);
         self.items_scratch.clear();
         self.lasers_scratch.clear();
         self.selections_scratch.clear();
         self.radar_blips_scratch.clear();
 
         let house_vis = world.house(player_house);
+        let unit_pal_id = self.palette_id;
+        let unit_unremapped_pal_id = self.unit_unremapped_palette_id;
+        let anim_pal_id = self.anim_palette_id;
+        let (th_char, th_ext) = theater_char_and_ext(&self.theater);
 
         // Crates
+        let crate_reg = self.terrain_bank.crate_region.unwrap_or(sprites.crate_box);
+        let crate_anchor = if self.terrain_bank.crate_region.is_some() {
+            [0, 0]
+        } else {
+            [-8, -10]
+        };
+        let crate_pal = if self.terrain_bank.crate_region.is_some() {
+            unit_unremapped_pal_id
+        } else {
+            unit_pal_id
+        };
         for cr in &world.crates {
             let coord = cr.cell.to_lepton_center(0);
             self.items_scratch.push(RenderableItem {
                 world_coord: coord,
                 z_layer_bias: 32,
-                region: sprites.crate_box,
-                anchor_offset_px: [-8, -10],
-                palette_id: pal_id,
+                region: crate_reg,
+                anchor_offset_px: crate_anchor,
+                palette_id: crate_pal,
                 house_id: 1,
                 shade_level: NEUTRAL_SHADE_LEVEL,
                 flags: SpriteFlags::NONE,
@@ -273,26 +568,26 @@ impl TacticalVisuals {
                 || house_vis.is_some_and(|h| h.fog_visible.is_set(cell));
 
             let is_building = world.units.has_flag(idx, UNIT_FLAG_BUILDING);
+            let fw = world
+                .cold
+                .foundation_w
+                .get(idx)
+                .copied()
+                .unwrap_or(1)
+                .max(1);
+            let fh = world
+                .cold
+                .foundation_h
+                .get(idx)
+                .copied()
+                .unwrap_or(1)
+                .max(1);
+
             if visible {
                 self.radar_blips_scratch.push(RadarBlip {
                     cell,
                     house_id: house,
-                    footprint: [
-                        world
-                            .cold
-                            .foundation_w
-                            .get(idx)
-                            .copied()
-                            .unwrap_or(1)
-                            .max(1),
-                        world
-                            .cold
-                            .foundation_h
-                            .get(idx)
-                            .copied()
-                            .unwrap_or(1)
-                            .max(1),
-                    ],
+                    footprint: [fw, fh],
                     is_building,
                     is_ally: !is_enemy,
                     under_attack: false,
@@ -304,7 +599,10 @@ impl TacticalVisuals {
 
             let category = world.units.category_at(idx);
             let type_name = world.entity_type_name(id).unwrap_or("");
-            let (region, anchor) = pick_sprite_for_unit(&sprites, category, type_name, idx, world);
+            let cache_key = format!("{}|{}", type_name.to_ascii_lowercase(), category as u8);
+            self.ensure_techno_cached(
+                &cache_key, type_name, category, world, vfs, art, th_char, th_ext,
+            );
 
             let mut flags = SpriteFlags::NONE;
             if world.units.has_flag(idx, UNIT_FLAG_CLOAKED) {
@@ -330,20 +628,6 @@ impl TacticalVisuals {
                 flags = flags.union(SpriteFlags::SHIELD_RIM);
             }
 
-            // Ground shadow silhouette in Pass 3.
-            let ground_coord = CoordStruct::new(interp_coord.x, interp_coord.y, 0);
-            self.items_scratch.push(RenderableItem {
-                world_coord: ground_coord,
-                z_layer_bias: -16,
-                region: sprites.shadow_oval,
-                anchor_offset_px: [-10, -4],
-                palette_id: pal_id,
-                house_id: house,
-                shade_level: NEUTRAL_SHADE_LEVEL,
-                flags: SpriteFlags::SHADOW_50,
-                pass: RenderPass::TranslucentAndHud,
-            });
-
             let z_bias = if world.units.has_flag(idx, UNIT_FLAG_AIRBORNE) {
                 1024
             } else if is_building {
@@ -351,30 +635,358 @@ impl TacticalVisuals {
             } else {
                 128
             };
-            self.items_scratch.push(RenderableItem {
-                world_coord: interp_coord,
-                z_layer_bias: z_bias,
-                region,
-                anchor_offset_px: anchor,
-                palette_id: pal_id,
-                house_id: house,
-                shade_level: NEUTRAL_SHADE_LEVEL,
-                flags,
-                pass: RenderPass::OpaqueEntity,
-            });
+            let ground_coord = CoordStruct::new(interp_coord.x, interp_coord.y, 0);
 
-            // Selection box & HP bar for selected or damaged units.
-            let is_selected = selected_units.contains(&id);
             let hp = world.units.hp[idx].max(0);
             let max_hp = world.cold.max_hp.get(idx).copied().unwrap_or(100).max(1);
+            let is_damaged = hp.saturating_mul(2) < max_hp;
+
+            let curr_body_dir = Dir256::new(world.units.body_facing[idx]);
+            let prev_body_dir = Dir256::new(
+                world
+                    .interp
+                    .prev_body_facing
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(curr_body_dir.raw()),
+            );
+            let body_dir =
+                lerp_angle_256(prev_body_dir, curr_body_dir, i32::from(alpha_q16), 65_536);
+
+            let curr_tur_dir = Dir256::new(world.units.turret_facing[idx]);
+            let prev_tur_dir = Dir256::new(
+                world
+                    .interp
+                    .prev_turret_facing
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(curr_tur_dir.raw()),
+            );
+            let tur_dir = lerp_angle_256(prev_tur_dir, curr_tur_dir, i32::from(alpha_q16), 65_536);
+
+            // Emit authentic `.VXL`/`.SHP` sprites (or procedural fallback in zero-asset mode)
+            // without cloning heavy cached `ShpFile`/`PackedVoxelHull32` payloads per frame.
+            let is_infantry_shp = matches!(
+                self.techno_cache.get(&cache_key),
+                Some(CachedTechnoArt::InfantryShp { .. })
+            );
+            let is_vehicle_shp = matches!(
+                self.techno_cache.get(&cache_key),
+                Some(CachedTechnoArt::VehicleShp { .. })
+            );
+            let (sel_region, sel_anchor) = if is_infantry_shp {
+                let is_deployed = world.units.has_flag(idx, UNIT_FLAG_DEPLOYED);
+                let is_prone = world.units.has_flag(idx, UNIT_FLAG_PRONE);
+                let is_firing = world.units.cooldown[idx] > 0
+                    && world.units.target_id[idx] != GenerationalId::INVALID.to_u64();
+                let is_moving = prev.x != curr.x
+                    || prev.y != curr.y
+                    || world.cold.has_move_order.get(idx).copied().unwrap_or(0) != 0;
+
+                let (body_reg, shadow_reg, is_remappable) = self.fetch_infantry_shp_frame(
+                    &cache_key,
+                    body_dir,
+                    world.tick,
+                    is_deployed,
+                    is_prone,
+                    is_firing,
+                    is_moving,
+                );
+                let pal = if is_remappable {
+                    unit_pal_id
+                } else {
+                    unit_unremapped_pal_id
+                };
+
+                if let Some(sh) = shadow_reg.filter(|r| !r.is_empty()) {
+                    self.items_scratch.push(RenderableItem {
+                        world_coord: ground_coord,
+                        z_layer_bias: -16,
+                        region: sh,
+                        anchor_offset_px: [0, 0],
+                        palette_id: pal,
+                        house_id: house,
+                        shade_level: NEUTRAL_SHADE_LEVEL,
+                        flags: SpriteFlags::SHADOW_50,
+                        pass: RenderPass::TranslucentAndHud,
+                    });
+                } else {
+                    self.items_scratch.push(RenderableItem {
+                        world_coord: ground_coord,
+                        z_layer_bias: -16,
+                        region: sprites.shadow_oval,
+                        anchor_offset_px: [-8, -3],
+                        palette_id: pal,
+                        house_id: house,
+                        shade_level: NEUTRAL_SHADE_LEVEL,
+                        flags: SpriteFlags::SHADOW_50,
+                        pass: RenderPass::TranslucentAndHud,
+                    });
+                }
+
+                self.items_scratch.push(RenderableItem {
+                    world_coord: interp_coord,
+                    z_layer_bias: z_bias,
+                    region: body_reg,
+                    anchor_offset_px: [0, 0],
+                    palette_id: pal,
+                    house_id: house,
+                    shade_level: NEUTRAL_SHADE_LEVEL,
+                    flags,
+                    pass: RenderPass::OpaqueEntity,
+                });
+
+                (body_reg, [0, 0])
+            } else if is_vehicle_shp {
+                let (body_reg, shadow_reg, is_remappable) =
+                    self.fetch_vehicle_shp_frame(&cache_key, body_dir);
+                let pal = if is_remappable {
+                    unit_pal_id
+                } else {
+                    unit_unremapped_pal_id
+                };
+
+                if let Some(sh) = shadow_reg.filter(|r| !r.is_empty()) {
+                    self.items_scratch.push(RenderableItem {
+                        world_coord: ground_coord,
+                        z_layer_bias: -16,
+                        region: sh,
+                        anchor_offset_px: [0, 0],
+                        palette_id: pal,
+                        house_id: house,
+                        shade_level: NEUTRAL_SHADE_LEVEL,
+                        flags: SpriteFlags::SHADOW_50,
+                        pass: RenderPass::TranslucentAndHud,
+                    });
+                } else {
+                    self.items_scratch.push(RenderableItem {
+                        world_coord: ground_coord,
+                        z_layer_bias: -16,
+                        region: sprites.shadow_oval,
+                        anchor_offset_px: [-10, -4],
+                        palette_id: pal,
+                        house_id: house,
+                        shade_level: NEUTRAL_SHADE_LEVEL,
+                        flags: SpriteFlags::SHADOW_50,
+                        pass: RenderPass::TranslucentAndHud,
+                    });
+                }
+
+                self.items_scratch.push(RenderableItem {
+                    world_coord: interp_coord,
+                    z_layer_bias: z_bias,
+                    region: body_reg,
+                    anchor_offset_px: [0, 0],
+                    palette_id: pal,
+                    house_id: house,
+                    shade_level: NEUTRAL_SHADE_LEVEL,
+                    flags,
+                    pass: RenderPass::OpaqueEntity,
+                });
+
+                (body_reg, [0, 0])
+            } else {
+                match self.techno_cache.get(&cache_key) {
+                    Some(CachedTechnoArt::Voxel {
+                        hull,
+                        turret,
+                        turret_lift_px,
+                        is_remappable,
+                    }) => {
+                        let pal = if *is_remappable {
+                            unit_pal_id
+                        } else {
+                            unit_unremapped_pal_id
+                        };
+                        let (hull_reg, hull_shadow, raw_shade) = hull.for_dir256(body_dir);
+                        self.atlas.touch_page(hull_reg.layer, self.frame_counter);
+                        let hull_shade = ((u16::from(raw_shade) / 2) + 8).clamp(11, 21) as u8;
+
+                        if !hull_shadow.is_empty() {
+                            self.atlas.touch_page(hull_shadow.layer, self.frame_counter);
+                            self.items_scratch.push(RenderableItem {
+                                world_coord: ground_coord,
+                                z_layer_bias: -16,
+                                region: hull_shadow,
+                                anchor_offset_px: [0, 2],
+                                palette_id: pal,
+                                house_id: house,
+                                shade_level: NEUTRAL_SHADE_LEVEL,
+                                flags: SpriteFlags::SHADOW_50,
+                                pass: RenderPass::TranslucentAndHud,
+                            });
+                        }
+
+                        self.items_scratch.push(RenderableItem {
+                            world_coord: interp_coord,
+                            z_layer_bias: z_bias,
+                            region: hull_reg,
+                            anchor_offset_px: [0, 0],
+                            palette_id: pal,
+                            house_id: house,
+                            shade_level: hull_shade,
+                            flags,
+                            pass: RenderPass::OpaqueEntity,
+                        });
+
+                        if let Some(tur) = turret.as_deref() {
+                            let (tur_reg, _tur_shadow, tur_raw_shade) = tur.for_dir256(tur_dir);
+                            if !tur_reg.is_empty() {
+                                self.atlas.touch_page(tur_reg.layer, self.frame_counter);
+                                let tur_shade =
+                                    ((u16::from(tur_raw_shade) / 2) + 8).clamp(11, 21) as u8;
+                                self.items_scratch.push(RenderableItem {
+                                    world_coord: interp_coord,
+                                    z_layer_bias: z_bias + 4,
+                                    region: tur_reg,
+                                    anchor_offset_px: [0, -*turret_lift_px],
+                                    palette_id: pal,
+                                    house_id: house,
+                                    shade_level: tur_shade,
+                                    flags,
+                                    pass: RenderPass::OpaqueEntity,
+                                });
+                            }
+                        }
+
+                        (hull_reg, [0, 0])
+                    }
+                    Some(CachedTechnoArt::BuildingShp {
+                        healthy,
+                        healthy_shadow,
+                        damaged,
+                        damaged_shadow,
+                        active_anims,
+                        is_remappable,
+                    }) => {
+                        let pal = if *is_remappable {
+                            unit_pal_id
+                        } else {
+                            unit_unremapped_pal_id
+                        };
+                        let anchor = building_top_cell_anchor_px(fw, fh);
+                        let (body_reg, shadow_opt) = if is_damaged {
+                            (
+                                damaged.unwrap_or(*healthy),
+                                damaged_shadow.or(*healthy_shadow),
+                            )
+                        } else {
+                            (*healthy, *healthy_shadow)
+                        };
+                        self.atlas.touch_page(body_reg.layer, self.frame_counter);
+
+                        if let Some(sh) = shadow_opt {
+                            if !sh.is_empty() {
+                                self.atlas.touch_page(sh.layer, self.frame_counter);
+                                self.items_scratch.push(RenderableItem {
+                                    world_coord: ground_coord,
+                                    z_layer_bias: -16,
+                                    region: sh,
+                                    anchor_offset_px: anchor,
+                                    palette_id: pal,
+                                    house_id: house,
+                                    shade_level: NEUTRAL_SHADE_LEVEL,
+                                    flags: SpriteFlags::SHADOW_50,
+                                    pass: RenderPass::TranslucentAndHud,
+                                });
+                            }
+                        }
+
+                        self.items_scratch.push(RenderableItem {
+                            world_coord: interp_coord,
+                            z_layer_bias: z_bias,
+                            region: body_reg,
+                            anchor_offset_px: anchor,
+                            palette_id: pal,
+                            house_id: house,
+                            shade_level: NEUTRAL_SHADE_LEVEL,
+                            flags,
+                            pass: RenderPass::OpaqueEntity,
+                        });
+
+                        // Overlay cycling Westwood building ActiveAnim / IdleAnim frames at the exact same top-cell anchor.
+                        for (anim_i, anim) in active_anims.iter().enumerate() {
+                            if anim.frames.is_empty() {
+                                continue;
+                            }
+                            let af = (world.tick as usize / 3) % anim.frames.len();
+                            let areg = anim.frames[af];
+                            if !areg.is_empty() && self.atlas.is_region_valid(areg) {
+                                self.atlas.touch_page(areg.layer, self.frame_counter);
+                                self.items_scratch.push(RenderableItem {
+                                    world_coord: interp_coord,
+                                    z_layer_bias: z_bias + 8 + anim_i as i32,
+                                    region: areg,
+                                    anchor_offset_px: anchor,
+                                    palette_id: pal,
+                                    house_id: house,
+                                    shade_level: NEUTRAL_SHADE_LEVEL,
+                                    flags,
+                                    pass: RenderPass::OpaqueEntity,
+                                });
+                            }
+                        }
+
+                        (body_reg, anchor)
+                    }
+                    _ => {
+                        // Procedural zero-asset fallback.
+                        let (region, anchor) =
+                            pick_sprite_for_unit(&sprites, category, type_name, idx, world);
+                        self.items_scratch.push(RenderableItem {
+                            world_coord: ground_coord,
+                            z_layer_bias: -16,
+                            region: sprites.shadow_oval,
+                            anchor_offset_px: [-10, -4],
+                            palette_id: unit_pal_id,
+                            house_id: house,
+                            shade_level: NEUTRAL_SHADE_LEVEL,
+                            flags: SpriteFlags::SHADOW_50,
+                            pass: RenderPass::TranslucentAndHud,
+                        });
+                        self.items_scratch.push(RenderableItem {
+                            world_coord: interp_coord,
+                            z_layer_bias: z_bias,
+                            region,
+                            anchor_offset_px: anchor,
+                            palette_id: unit_pal_id,
+                            house_id: house,
+                            shade_level: NEUTRAL_SHADE_LEVEL,
+                            flags,
+                            pass: RenderPass::OpaqueEntity,
+                        });
+                        (region, anchor)
+                    }
+                }
+            };
+
+            // Selection brackets & HP bar strictly for selected, damaged, or debug-overlay entities.
+            let is_selected = selected_units.contains(&id);
             let hp_q8 = ((i64::from(hp) * 255) / i64::from(max_hp)).clamp(0, 255) as u8;
             let sp = world_to_screen_px(interp_coord);
-            let sx = sp.x - viewport.origin_x + i32::from(anchor[0]);
-            let sy = sp.y - viewport.origin_y + i32::from(anchor[1]);
-            let box_w = region.width.max(14);
-            let box_h = region.height.max(12);
 
             if is_selected || hp < max_hp || debug_overlay {
+                let raw_w = sel_region.width.max(14);
+                let raw_h = sel_region.height.max(12);
+                let box_w = if is_building {
+                    raw_w.min(160)
+                } else {
+                    raw_w.min(96)
+                };
+                let box_h = if is_building {
+                    raw_h.min(128)
+                } else {
+                    raw_h.min(84)
+                };
+                let sprite_x = sp.x - viewport.origin_x
+                    + i32::from(sel_anchor[0])
+                    + i32::from(sel_region.offset_x);
+                let sprite_y = sp.y - viewport.origin_y
+                    + i32::from(sel_anchor[1])
+                    + i32::from(sel_region.offset_y);
+                let sx = sprite_x + (i32::from(raw_w) - i32::from(box_w)) / 2;
+                let sy = sprite_y + (i32::from(raw_h) - i32::from(box_h)) / 2;
+
                 let bracket_rgba = if is_selected {
                     [255, 240, 80, 255]
                 } else if is_enemy {
@@ -424,7 +1036,7 @@ impl TacticalVisuals {
                 }
             }
 
-            // F10 Debug Overlay: draw movement vectors & weapon range ticks!
+            // F10 Debug Overlay: draw movement vectors.
             if debug_overlay && world.cold.has_move_order.get(idx).copied().unwrap_or(0) != 0 {
                 let dest = CoordStruct::new(
                     world.cold.move_dest_x.get(idx).copied().unwrap_or(curr.x),
@@ -443,7 +1055,21 @@ impl TacticalVisuals {
             }
         }
 
-        // In-flight projectiles
+        // In-flight projectiles (authentic `.SHP` shell/muzzle with `anim_palette_id` if present).
+        let proj_reg = self
+            .terrain_bank
+            .projectile_region
+            .unwrap_or(sprites.projectile);
+        let proj_anchor = if self.terrain_bank.projectile_region.is_some() {
+            [0, 0]
+        } else {
+            [-3, -3]
+        };
+        let proj_pal = if self.terrain_bank.projectile_region.is_some() {
+            anim_pal_id
+        } else {
+            unit_pal_id
+        };
         for p_idx in 0..world.projectiles.alive.len() {
             if world.projectiles.alive[p_idx] == 0 {
                 continue;
@@ -456,9 +1082,9 @@ impl TacticalVisuals {
             self.items_scratch.push(RenderableItem {
                 world_coord: pcoord,
                 z_layer_bias: 2048,
-                region: sprites.projectile,
-                anchor_offset_px: [-3, -3],
-                palette_id: pal_id,
+                region: proj_reg,
+                anchor_offset_px: proj_anchor,
+                palette_id: proj_pal,
                 house_id: world.projectiles.owner_house[p_idx],
                 shade_level: 28,
                 flags: SpriteFlags::ADDITIVE_FX,
@@ -516,6 +1142,479 @@ impl TacticalVisuals {
         self.synthesize_radar(world, player_house, viewport, shroud_revealed);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_techno_cached(
+        &mut self,
+        cache_key: &str,
+        type_name: &str,
+        category: TechnoCategory,
+        world: &SimWorld,
+        vfs: &MemoryVfs,
+        art: &ArtRegistry,
+        th_char: char,
+        th_ext: &str,
+    ) {
+        if let Some(existing) = self.techno_cache.get(cache_key) {
+            let valid = match existing {
+                CachedTechnoArt::Voxel { hull, .. } => {
+                    self.atlas.is_region_valid(hull.body_regions[0])
+                }
+                CachedTechnoArt::BuildingShp { healthy, .. } => {
+                    self.atlas.is_region_valid(*healthy)
+                }
+                CachedTechnoArt::InfantryShp { .. }
+                | CachedTechnoArt::VehicleShp { .. }
+                | CachedTechnoArt::ProceduralFallback => true,
+            };
+            if valid {
+                return;
+            }
+        }
+
+        let resolved: ResolvedArt = match world.rules.techno(type_name) {
+            Some(tr) => art.resolve_for_techno(tr),
+            None => art.resolve_by_id(type_name),
+        };
+
+        let entry = match category {
+            TechnoCategory::Building => {
+                self.load_building_art(type_name, &resolved, vfs, th_char, th_ext)
+            }
+            TechnoCategory::Infantry => self.load_infantry_art(type_name, &resolved, vfs, art),
+            TechnoCategory::Vehicle | TechnoCategory::Aircraft => {
+                self.load_vehicle_or_aircraft_art(type_name, &resolved, vfs)
+            }
+        };
+
+        self.techno_cache.insert(cache_key.to_owned(), entry);
+    }
+
+    fn load_building_art(
+        &mut self,
+        type_name: &str,
+        resolved: &ResolvedArt,
+        vfs: &MemoryVfs,
+        th_char: char,
+        th_ext: &str,
+    ) -> CachedTechnoArt {
+        let mut stems = Vec::new();
+        push_unique_lower(&mut stems, &resolved.image);
+        match type_name.to_ascii_uppercase().as_str() {
+            "CACNST" => push_unique_lower(&mut stems, "nacnst"),
+            "GARADA" => push_unique_lower(&mut stems, "gaairc"),
+            "NARADR" => push_unique_lower(&mut stems, "naradr"),
+            _ => {}
+        }
+        push_unique_lower(&mut stems, type_name);
+
+        let mut loaded_shp: Option<ShpFile> = None;
+        for stem in &stems {
+            if let Some(bytes) = resolve_building_shp_bytes(vfs, stem, th_char, th_ext) {
+                if let Ok(shp) = ShpFile::parse(bytes) {
+                    if !shp.frames.is_empty() {
+                        loaded_shp = Some(shp);
+                        break;
+                    }
+                }
+            }
+        }
+
+        let Some(shp) = loaded_shp else {
+            return CachedTechnoArt::ProceduralFallback;
+        };
+
+        let (body_count, has_shadow) = shp_body_and_shadow_info(&shp);
+        if body_count == 0 {
+            return CachedTechnoArt::ProceduralFallback;
+        }
+
+        let healthy = pack_shp_frame(&mut self.atlas, &shp, 0, self.frame_counter)
+            .unwrap_or(AtlasRegion::EMPTY);
+        if healthy.is_empty() {
+            return CachedTechnoArt::ProceduralFallback;
+        }
+
+        let healthy_shadow = if has_shadow {
+            pack_shp_frame(&mut self.atlas, &shp, body_count, self.frame_counter)
+                .filter(|r| !r.is_empty())
+        } else {
+            None
+        };
+
+        let damaged = if body_count >= 2 {
+            pack_shp_frame(&mut self.atlas, &shp, 1, self.frame_counter).filter(|r| !r.is_empty())
+        } else {
+            None
+        };
+        let damaged_shadow = if has_shadow && body_count >= 2 {
+            pack_shp_frame(&mut self.atlas, &shp, body_count + 1, self.frame_counter)
+                .filter(|r| !r.is_empty())
+        } else {
+            None
+        };
+
+        // Resolve & pack building ActiveAnim / IdleAnim looping SHP animations.
+        let mut active_anims = Vec::new();
+        for anim_name in &resolved.active_anims {
+            let anim_bytes = resolve_building_shp_bytes(vfs, anim_name, th_char, th_ext)
+                .or_else(|| resolve_plain_shp_bytes(vfs, anim_name));
+            let Some(bytes) = anim_bytes else {
+                continue;
+            };
+            let Ok(anim_shp) = ShpFile::parse(bytes) else {
+                continue;
+            };
+            let (anim_body_count, _) = shp_body_and_shadow_info(&anim_shp);
+            let frame_cap = anim_body_count.min(32);
+            let mut frames = Vec::with_capacity(frame_cap);
+            for fi in 0..frame_cap {
+                if let Some(reg) =
+                    pack_shp_frame(&mut self.atlas, &anim_shp, fi, self.frame_counter)
+                {
+                    if !reg.is_empty() {
+                        frames.push(reg);
+                    }
+                }
+            }
+            if !frames.is_empty() {
+                active_anims.push(CachedShpAnim { frames });
+            }
+        }
+
+        CachedTechnoArt::BuildingShp {
+            healthy,
+            healthy_shadow,
+            damaged,
+            damaged_shadow,
+            active_anims,
+            is_remappable: resolved.remapable,
+        }
+    }
+
+    fn load_infantry_art(
+        &mut self,
+        type_name: &str,
+        resolved: &ResolvedArt,
+        vfs: &MemoryVfs,
+        art: &ArtRegistry,
+    ) -> CachedTechnoArt {
+        let mut stems = Vec::new();
+        push_unique_lower(&mut stems, &resolved.image);
+        match type_name.to_ascii_uppercase().as_str() {
+            "E1" => push_unique_lower(&mut stems, "gi"),
+            "E2" => push_unique_lower(&mut stems, "cons"),
+            "PLA" => {
+                push_unique_lower(&mut stems, "pla");
+                push_unique_lower(&mut stems, "cons");
+            }
+            _ => {}
+        }
+        push_unique_lower(&mut stems, type_name);
+
+        for stem in &stems {
+            if let Some(bytes) = resolve_plain_shp_bytes(vfs, stem) {
+                if let Ok(shp) = ShpFile::parse(bytes) {
+                    let (body_count, has_shadow_half) = shp_body_and_shadow_info(&shp);
+                    if body_count > 0
+                        && shp.frames[..body_count]
+                            .iter()
+                            .any(|f| !f.pixels.is_empty())
+                    {
+                        let sequence = resolved
+                            .sequence
+                            .as_deref()
+                            .and_then(|name| art.sequence(name))
+                            .cloned()
+                            .unwrap_or_default();
+                        return CachedTechnoArt::InfantryShp {
+                            shp,
+                            body_count,
+                            has_shadow_half,
+                            sequence,
+                            packed_body: BTreeMap::new(),
+                            packed_shadow: BTreeMap::new(),
+                            is_remappable: resolved.remapable,
+                        };
+                    }
+                }
+            }
+        }
+
+        CachedTechnoArt::ProceduralFallback
+    }
+
+    fn load_vehicle_or_aircraft_art(
+        &mut self,
+        type_name: &str,
+        resolved: &ResolvedArt,
+        vfs: &MemoryVfs,
+    ) -> CachedTechnoArt {
+        let mut stems = Vec::new();
+        let upper_id = type_name.to_ascii_uppercase();
+        let upper_img = resolved.image.to_ascii_uppercase();
+
+        // In vanilla RA2 rules without art.ini mounted, Grizzly `[MTNK]` uses `gtnk.vxl`
+        // while Apocalypse `[APOC]` uses `mtnk.vxl`.
+        if upper_id == "MTNK" && upper_img == "MTNK" {
+            push_unique_lower(&mut stems, "gtnk");
+        }
+        push_unique_lower(&mut stems, &resolved.image);
+
+        match upper_id.as_str() {
+            "APOC" => {
+                push_unique_lower(&mut stems, "mtnk");
+                push_unique_lower(&mut stems, "htnk");
+            }
+            "AMCV" => push_unique_lower(&mut stems, "mcv"),
+            "CMCV" => {
+                push_unique_lower(&mut stems, "smcv");
+                push_unique_lower(&mut stems, "mcv");
+            }
+            "LTNK" => {
+                push_unique_lower(&mut stems, "ltank");
+                push_unique_lower(&mut stems, "htnk");
+            }
+            "HOWI" => {
+                push_unique_lower(&mut stems, "cmmtk");
+                push_unique_lower(&mut stems, "htnk");
+            }
+            "CHAR" => {
+                push_unique_lower(&mut stems, "cminer");
+                push_unique_lower(&mut stems, "harv");
+            }
+            "FOEHNTNK" => {
+                push_unique_lower(&mut stems, "msaw");
+                push_unique_lower(&mut stems, "jackal");
+                push_unique_lower(&mut stems, "mtnk");
+            }
+            "ORCA" => {
+                push_unique_lower(&mut stems, "falc");
+                push_unique_lower(&mut stems, "beag");
+            }
+            _ => {}
+        }
+        push_unique_lower(&mut stems, type_name);
+
+        // 1. Try authentic `.VXL` + optional `.HVA` + optional `<stem>tur.vxl` + `<stem>barl.vxl`.
+        for stem in &stems {
+            if let Some(vxl_bytes) = resolve_vxl_bytes(vfs, stem) {
+                if let Ok(hull_vxl) = VxlFile::parse(vxl_bytes) {
+                    if hull_vxl.total_voxels() > 0 {
+                        let hull_hva =
+                            resolve_hva_bytes(vfs, stem).and_then(|b| HvaFile::parse(b).ok());
+                        if let Some((hull_packed, hull_sz)) = bake_vxl_into_atlas(
+                            &mut self.atlas,
+                            &hull_vxl,
+                            hull_hva.as_ref(),
+                            None,
+                            0.0,
+                            self.frame_counter,
+                        ) {
+                            // Try independently rotating turret + barrel assembly!
+                            let tur_stem = format!("{stem}tur");
+                            let barl_stem = format!("{stem}barl");
+                            let turret_packed = resolve_vxl_bytes(vfs, &tur_stem)
+                                .and_then(|tb| VxlFile::parse(tb).ok())
+                                .filter(|tv| tv.total_voxels() > 0)
+                                .and_then(|tur_vxl| {
+                                    let tur_hva = resolve_hva_bytes(vfs, &tur_stem)
+                                        .and_then(|b| HvaFile::parse(b).ok());
+                                    let barl_vxl = resolve_vxl_bytes(vfs, &barl_stem)
+                                        .and_then(|bb| VxlFile::parse(bb).ok())
+                                        .filter(|bv| bv.total_voxels() > 0);
+                                    let tur_off_x =
+                                        (resolved.turret_offset as f32 / 16.0).clamp(-10.0, 10.0);
+                                    bake_vxl_into_atlas(
+                                        &mut self.atlas,
+                                        &tur_vxl,
+                                        tur_hva.as_ref(),
+                                        barl_vxl.as_ref(),
+                                        tur_off_x,
+                                        self.frame_counter,
+                                    )
+                                    .map(|(p, _)| p)
+                                });
+
+                            let turret_lift_px = ((f32::from(hull_sz) * 0.45 * VOXEL_BAKE_SCALE)
+                                .round() as i16)
+                                .clamp(2, 18);
+                            return CachedTechnoArt::Voxel {
+                                hull: Box::new(hull_packed),
+                                turret: turret_packed.map(Box::new),
+                                turret_lift_px,
+                                is_remappable: resolved.remapable,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Fallback to `.SHP` vehicle/walker/drone sprites (e.g. YR/MO `Voxel=no` vehicles).
+        for stem in &stems {
+            if let Some(shp_bytes) = resolve_plain_shp_bytes(vfs, stem) {
+                if let Ok(shp) = ShpFile::parse(shp_bytes) {
+                    let (body_count, has_shadow_half) = shp_body_and_shadow_info(&shp);
+                    if body_count > 0
+                        && shp.frames[..body_count]
+                            .iter()
+                            .any(|f| !f.pixels.is_empty())
+                    {
+                        return CachedTechnoArt::VehicleShp {
+                            shp,
+                            body_count,
+                            has_shadow_half,
+                            packed_body: BTreeMap::new(),
+                            packed_shadow: BTreeMap::new(),
+                            is_remappable: resolved.remapable,
+                        };
+                    }
+                }
+            }
+        }
+
+        CachedTechnoArt::ProceduralFallback
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_infantry_shp_frame(
+        &mut self,
+        cache_key: &str,
+        body_dir: Dir256,
+        tick: u32,
+        is_deployed: bool,
+        is_prone: bool,
+        is_firing: bool,
+        is_moving: bool,
+    ) -> (AtlasRegion, Option<AtlasRegion>, bool) {
+        let Some(CachedTechnoArt::InfantryShp {
+            shp,
+            body_count,
+            has_shadow_half,
+            sequence,
+            packed_body,
+            packed_shadow,
+            is_remappable,
+        }) = self.techno_cache.get_mut(cache_key)
+        else {
+            return (self.sprites.infantry, None, true);
+        };
+
+        let span = if is_firing {
+            if is_deployed {
+                sequence.deployed_fire
+            } else if is_prone {
+                sequence.fire_prone
+            } else {
+                sequence.fire_up
+            }
+        } else if is_moving {
+            if is_prone {
+                sequence.crawl
+            } else {
+                sequence.walk
+            }
+        } else if is_deployed {
+            sequence.deployed
+        } else if is_prone {
+            sequence.prone
+        } else {
+            sequence.ready
+        };
+
+        let dir8 = westwood_dir8_from_dir256(body_dir);
+        let step = ((tick as usize) / 2) % usize::from(span.count.max(1));
+        let candidate = usize::from(span.start)
+            .saturating_add(usize::from(dir8).saturating_mul(usize::from(span.facing_stride)))
+            .saturating_add(step);
+        let frame_idx = if candidate < *body_count {
+            candidate
+        } else {
+            usize::from(dir8) % (*body_count).max(1)
+        };
+
+        let body_reg = get_or_pack_lazy_shp(
+            &mut self.atlas,
+            shp,
+            packed_body,
+            frame_idx,
+            self.frame_counter,
+        )
+        .filter(|r| !r.is_empty())
+        .or_else(|| {
+            get_or_pack_lazy_shp(&mut self.atlas, shp, packed_body, 0, self.frame_counter)
+                .filter(|r| !r.is_empty())
+        })
+        .unwrap_or(self.sprites.infantry);
+
+        let shadow_reg = if *has_shadow_half {
+            get_or_pack_lazy_shp(
+                &mut self.atlas,
+                shp,
+                packed_shadow,
+                frame_idx + *body_count,
+                self.frame_counter,
+            )
+            .filter(|r| !r.is_empty())
+        } else {
+            None
+        };
+
+        (body_reg, shadow_reg, *is_remappable)
+    }
+
+    fn fetch_vehicle_shp_frame(
+        &mut self,
+        cache_key: &str,
+        body_dir: Dir256,
+    ) -> (AtlasRegion, Option<AtlasRegion>, bool) {
+        let Some(CachedTechnoArt::VehicleShp {
+            shp,
+            body_count,
+            has_shadow_half,
+            packed_body,
+            packed_shadow,
+            is_remappable,
+        }) = self.techno_cache.get_mut(cache_key)
+        else {
+            return (self.sprites.tank, None, true);
+        };
+
+        let dir32 = usize::from(body_dir.to_facing_32());
+        let frame_idx = if *body_count >= 32 {
+            dir32 % *body_count
+        } else if *body_count >= 8 {
+            usize::from(westwood_dir8_from_dir256(body_dir)) % *body_count
+        } else {
+            0
+        };
+
+        let body_reg = get_or_pack_lazy_shp(
+            &mut self.atlas,
+            shp,
+            packed_body,
+            frame_idx,
+            self.frame_counter,
+        )
+        .filter(|r| !r.is_empty())
+        .unwrap_or(self.sprites.tank);
+
+        let shadow_reg = if *has_shadow_half {
+            get_or_pack_lazy_shp(
+                &mut self.atlas,
+                shp,
+                packed_shadow,
+                frame_idx + *body_count,
+                self.frame_counter,
+            )
+            .filter(|r| !r.is_empty())
+        } else {
+            None
+        };
+
+        (body_reg, shadow_reg, *is_remappable)
+    }
+
     fn synthesize_radar(
         &mut self,
         world: &SimWorld,
@@ -546,8 +1645,10 @@ impl TacticalVisuals {
                 };
 
                 let ore = world.ore.get(cell);
+                let h = cell_variant_hash(cell);
                 let (left_rgb, right_rgb) = if world.grid.bridge_kind_at(cell) != BridgeKind::None {
-                    ([148, 138, 122], [134, 124, 108])
+                    tmp_radar_rgb(&self.terrain_bank.bridge, h)
+                        .unwrap_or(([148, 138, 122], [134, 124, 108]))
                 } else if ore.amount > 0 {
                     if ore.is_gem {
                         ([215, 110, 240], [180, 90, 220])
@@ -556,10 +1657,14 @@ impl TacticalVisuals {
                     }
                 } else {
                     match world.grid.terrain_at(cell) {
-                        TerrainKind::Water => ([22, 68, 124], [18, 56, 108]),
-                        TerrainKind::Road => ([94, 98, 106], [82, 86, 94]),
-                        TerrainKind::Cliff => ([76, 68, 58], [62, 54, 46]),
-                        _ => ([46, 86, 48], [38, 76, 42]),
+                        TerrainKind::Water => tmp_radar_rgb(&self.terrain_bank.water, h)
+                            .unwrap_or(([22, 68, 124], [18, 56, 108])),
+                        TerrainKind::Road => tmp_radar_rgb(&self.terrain_bank.road, h)
+                            .unwrap_or(([94, 98, 106], [82, 86, 94])),
+                        TerrainKind::Cliff => tmp_radar_rgb(&self.terrain_bank.cliff, h)
+                            .unwrap_or(([76, 68, 58], [62, 54, 46])),
+                        _ => tmp_radar_rgb(&self.terrain_bank.grass, h)
+                            .unwrap_or(([46, 86, 48], [38, 76, 42])),
                     }
                 };
                 self.radar_terrain_scratch.push(RadarTerrainCell {
@@ -589,6 +1694,695 @@ impl TacticalVisuals {
             power_state,
             world.tick,
         );
+    }
+}
+
+/// Computes the exact Westwood building top-cell screen anchor offset relative to `building_center_coord`.
+///
+/// Westwood building `.SHP` files (and all their `ActiveAnim`/`IdleAnim` overlays) align
+/// `(canvas_w / 2, canvas_h / 2)` onto the top-most cell `(origin.x, origin.y)` center.
+#[inline]
+pub const fn building_top_cell_anchor_px(fw: u8, fh: u8) -> [i16; 2] {
+    let w = fw as i16;
+    let h = fh as i16;
+    let dx = (h - w) * 15;
+    let dy = -((w + h - 2) * 15) / 2;
+    [dx, dy]
+}
+
+/// Maps `Dir256` (`0=+X/SE, 32=S, 64=SW, 96=W, 128=NW, 160=N, 192=NE, 224=E`) into Westwood's
+/// canonical 8-direction infantry `.SHP` order (`0=N, 1=NW, 2=W, 3=SW, 4=S, 5=SE, 6=E, 7=NE`).
+#[inline]
+pub const fn westwood_dir8_from_dir256(dir: Dir256) -> u8 {
+    (160u8.wrapping_sub(dir.raw()).wrapping_add(16)) >> 5
+}
+
+fn new_main_atlas() -> R8AtlasPacker {
+    R8AtlasPacker::new(2048, 12).unwrap_or_default()
+}
+
+fn theater_char_and_ext(theater: &str) -> (char, &'static str) {
+    match theater.to_ascii_uppercase().as_str() {
+        "SNOW" => ('s', "sno"),
+        "URBAN" => ('u', "urb"),
+        "NEWURBAN" => ('n', "ubn"),
+        "DESERT" => ('d', "des"),
+        "LUNAR" => ('l', "lun"),
+        _ => ('t', "tem"),
+    }
+}
+
+fn build_theater_resources(
+    edition: EditionId,
+    theater: &str,
+    atlas: &mut R8AtlasPacker,
+    vfs: &MemoryVfs,
+) -> (
+    PaletteLightingLut,
+    u8,
+    u8,
+    u8,
+    u8,
+    PaletteData,
+    TerrainAssetBank,
+) {
+    let (_, th_ext) = theater_char_and_ext(theater);
+    let mut lut = PaletteLightingLut::with_default_factions(edition_ambient_tint(edition));
+
+    let unit_pal_candidates = [
+        format!("unit{th_ext}.pal"),
+        format!("pal/unit{th_ext}.pal"),
+        String::from("unittem.pal"),
+        String::from("pal/unittem.pal"),
+        String::from("modunittem.pal"),
+        String::from("palette.pal"),
+    ];
+    let unit_pal = load_palette_from_vfs(vfs, &unit_pal_candidates)
+        .unwrap_or_else(|| build_procedural_palette(edition));
+
+    let iso_pal_candidates = [
+        format!("iso{th_ext}.pal"),
+        format!("pal/iso{th_ext}.pal"),
+        String::from("isotem.pal"),
+        String::from("pal/isotem.pal"),
+        String::from("temperat.pal"),
+        String::from("pal/temperat.pal"),
+    ];
+    let iso_pal =
+        load_palette_from_vfs(vfs, &iso_pal_candidates).unwrap_or_else(|| unit_pal.clone());
+
+    let anim_pal_candidates = [String::from("anim.pal"), String::from("pal/anim.pal")];
+    let anim_pal =
+        load_palette_from_vfs(vfs, &anim_pal_candidates).unwrap_or_else(|| unit_pal.clone());
+
+    let cameo_pal_candidates = [
+        String::from("cameo.pal"),
+        String::from("pal/cameo.pal"),
+        String::from("cameo/cameo.pal"),
+    ];
+    let cameo_palette =
+        load_palette_from_vfs(vfs, &cameo_pal_candidates).unwrap_or_else(|| unit_pal.clone());
+
+    let unit_pal_id = lut.add_palette(unit_pal.clone());
+    let iso_pal_id = lut.add_unremapped_palette(iso_pal);
+    let anim_pal_id = lut.add_unremapped_palette(anim_pal);
+    let unit_unremapped_pal_id = lut.add_unremapped_palette(unit_pal);
+
+    let terrain_bank = load_terrain_asset_bank(atlas, vfs, th_ext);
+    (
+        lut,
+        unit_pal_id,
+        iso_pal_id,
+        anim_pal_id,
+        unit_unremapped_pal_id,
+        cameo_palette,
+        terrain_bank,
+    )
+}
+
+fn load_palette_from_vfs(vfs: &MemoryVfs, candidates: &[String]) -> Option<PaletteData> {
+    for path in candidates {
+        if let Some(bytes) = vfs.resolve(path) {
+            if let Ok(pal) = PaletteData::from_westwood_6bit(bytes) {
+                return Some(pal);
+            }
+        }
+    }
+    None
+}
+
+fn load_terrain_asset_bank(
+    atlas: &mut R8AtlasPacker,
+    vfs: &MemoryVfs,
+    th_ext: &str,
+) -> TerrainAssetBank {
+    let mut bank = TerrainAssetBank::default();
+    let exts: Vec<&str> = if th_ext == "tem" {
+        vec!["tem", "tmp"]
+    } else {
+        vec![th_ext, "tem", "tmp"]
+    };
+
+    // Grass / clear terrain templates
+    let mut grass_stems = vec![
+        String::from("clear01"),
+        String::from("clear01a"),
+        String::from("clear01b"),
+        String::from("clear01c"),
+        String::from("clear01d"),
+    ];
+    for i in 1..=16u8 {
+        grass_stems.push(format!("clat{i:02}"));
+        grass_stems.push(format!("clat{i:02}a"));
+    }
+    load_tmp_category(atlas, vfs, &grass_stems, &exts, 48, &mut bank.grass);
+
+    // Water templates
+    let mut water_stems = Vec::new();
+    for i in 1..=4u8 {
+        water_stems.push(format!("water{i:02}"));
+        water_stems.push(format!("water{i:02}a"));
+    }
+    load_tmp_category(atlas, vfs, &water_stems, &exts, 24, &mut bank.water);
+
+    // Road / paved templates
+    let mut road_stems = Vec::new();
+    for i in 1..=8u8 {
+        road_stems.push(format!("road{i:02}"));
+    }
+    for i in 1..=4u8 {
+        road_stems.push(format!("paved{i:02}"));
+        road_stems.push(format!("pave{i:02}"));
+        road_stems.push(format!("asph{i:02}"));
+    }
+    load_tmp_category(atlas, vfs, &road_stems, &exts, 24, &mut bank.road);
+
+    // Bridge templates
+    let mut bridge_stems = Vec::new();
+    for i in 1..=4u8 {
+        bridge_stems.push(format!("bridge{i:02}"));
+        bridge_stems.push(format!("woodb{i:02}"));
+    }
+    load_tmp_category(atlas, vfs, &bridge_stems, &exts, 16, &mut bank.bridge);
+
+    // Cliff templates
+    let mut cliff_stems = Vec::new();
+    for i in 1..=8u8 {
+        cliff_stems.push(format!("cliff{i:02}"));
+    }
+    for i in 1..=4u8 {
+        cliff_stems.push(format!("cliff{i:02}a"));
+    }
+    load_tmp_category(atlas, vfs, &cliff_stems, &exts, 24, &mut bank.cliff);
+
+    // Real Westwood Gold Ore (`tib01.tem`..`tib04.tem`) & Gems (`gem01.tem`..`gem04.tem`) SHPs
+    let ore_stems = ["tib01", "tib02", "tib03", "tib04"];
+    bank.ore_frames = load_ore_shp_frames(atlas, vfs, &ore_stems, &exts);
+    let gem_stems = ["gem01", "gem02", "gem03", "gem04"];
+    bank.gem_frames = load_ore_shp_frames(atlas, vfs, &gem_stems, &exts);
+
+    // Real Crate & Projectile FX SHPs
+    for crate_stem in ["crate", "wcrate"] {
+        if let Some(bytes) = resolve_plain_shp_bytes(vfs, crate_stem) {
+            if let Ok(shp) = ShpFile::parse(bytes) {
+                if let Some(reg) = pack_shp_frame(atlas, &shp, 0, 0).filter(|r| !r.is_empty()) {
+                    bank.crate_region = Some(reg);
+                    break;
+                }
+            }
+        }
+    }
+    for proj_stem in ["120mm", "piffpiff", "s_bang34", "vtmuss"] {
+        if let Some(bytes) = resolve_plain_shp_bytes(vfs, proj_stem) {
+            if let Ok(shp) = ShpFile::parse(bytes) {
+                if let Some(reg) = pack_shp_frame(atlas, &shp, 0, 0).filter(|r| !r.is_empty()) {
+                    bank.projectile_region = Some(reg);
+                    break;
+                }
+            }
+        }
+    }
+
+    bank
+}
+
+fn load_tmp_category(
+    atlas: &mut R8AtlasPacker,
+    vfs: &MemoryVfs,
+    stems: &[String],
+    exts: &[&str],
+    max_tiles: usize,
+    out: &mut Vec<PackedTmpTile>,
+) {
+    for stem in stems {
+        if out.len() >= max_tiles {
+            break;
+        }
+        let mut found_bytes: Option<&[u8]> = None;
+        for &ext in exts {
+            let p1 = format!("{stem}.{ext}");
+            if let Some(b) = vfs.resolve(&p1) {
+                found_bytes = Some(b);
+                break;
+            }
+            let p2 = format!("tmp/{stem}.{ext}");
+            if let Some(b) = vfs.resolve(&p2) {
+                found_bytes = Some(b);
+                break;
+            }
+        }
+        let Some(bytes) = found_bytes else {
+            continue;
+        };
+        let Ok(tmp) = TmpFile::parse(bytes) else {
+            continue;
+        };
+        let tw = tmp.tile_width as usize;
+        let th = tmp.tile_height as usize;
+        if tw == 0 || th == 0 || tw > 512 || th > 512 {
+            continue;
+        }
+        for tile_opt in &tmp.tiles {
+            if out.len() >= max_tiles {
+                break;
+            }
+            let Some(tile) = tile_opt else {
+                continue;
+            };
+            if tile.diamond_pixels.len() != tw * th || !tile.diamond_pixels.iter().any(|&p| p != 0)
+            {
+                continue;
+            }
+            let Ok(diamond) = atlas.pack_raw(tw as u16, th as u16, 0, 0, &tile.diamond_pixels, 0)
+            else {
+                continue;
+            };
+            let extra = tile.extra_pixels.as_ref().and_then(|ep| {
+                let ew = tile.extra_width as usize;
+                let eh = tile.extra_height as usize;
+                if ew == 0
+                    || eh == 0
+                    || ew > 512
+                    || eh > 512
+                    || ep.len() != ew * eh
+                    || !ep.iter().any(|&p| p != 0)
+                {
+                    return None;
+                }
+                let input = R8SpriteInput {
+                    canvas_width: ew as u16,
+                    canvas_height: eh as u16,
+                    offset_x: 0,
+                    offset_y: 0,
+                    width: ew as u16,
+                    height: eh as u16,
+                    pixels: ep,
+                };
+                let reg = atlas.pack_trimmed(&input, 0).ok()?;
+                if reg.is_empty() {
+                    return None;
+                }
+                let dx =
+                    (tile.extra_x - tile.x).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                let dy =
+                    (tile.extra_y - tile.y).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                Some((
+                    reg,
+                    dx.saturating_add(reg.offset_x),
+                    dy.saturating_add(reg.offset_y),
+                ))
+            });
+            out.push(PackedTmpTile {
+                diamond,
+                extra,
+                radar_left: tile.radar_left,
+                radar_right: tile.radar_right,
+            });
+        }
+    }
+}
+
+fn load_ore_shp_frames(
+    atlas: &mut R8AtlasPacker,
+    vfs: &MemoryVfs,
+    stems: &[&str],
+    exts: &[&str],
+) -> Vec<AtlasRegion> {
+    for &stem in stems {
+        let mut bytes_opt: Option<&[u8]> = None;
+        for &ext in exts {
+            if let Some(b) = vfs
+                .resolve(&format!("{stem}.{ext}"))
+                .or_else(|| vfs.resolve(&format!("shp/{stem}.{ext}")))
+            {
+                bytes_opt = Some(b);
+                break;
+            }
+        }
+        if bytes_opt.is_none() {
+            bytes_opt = resolve_plain_shp_bytes(vfs, stem);
+        }
+        let Some(bytes) = bytes_opt else {
+            continue;
+        };
+        let Ok(shp) = ShpFile::parse(bytes) else {
+            continue;
+        };
+        let (body_count, _) = shp_body_and_shadow_info(&shp);
+        let cap = body_count.min(12);
+        let mut out = Vec::with_capacity(cap);
+        for fi in 0..cap {
+            if let Some(reg) = pack_shp_frame(atlas, &shp, fi, 0).filter(|r| !r.is_empty()) {
+                out.push(reg);
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    Vec::new()
+}
+
+fn resolve_building_shp_bytes<'a>(
+    vfs: &'a MemoryVfs,
+    stem: &str,
+    th_char: char,
+    th_ext: &str,
+) -> Option<&'a [u8]> {
+    let s = stem.to_ascii_lowercase();
+    let mut cands = Vec::with_capacity(14);
+    if s.len() >= 3 && s.is_ascii() {
+        let b0 = &s[..1];
+        let rest = &s[2..];
+        // Exact Westwood `NewTheater` priority order:
+        cands.push(format!("{b0}{th_char}{rest}.{th_ext}"));
+        cands.push(format!("{b0}{th_char}{rest}.shp"));
+        cands.push(format!("{b0}g{rest}.shp"));
+        cands.push(format!("{b0}g{rest}.{th_ext}"));
+        if th_char != 't' {
+            cands.push(format!("{b0}t{rest}.tem"));
+            cands.push(format!("{b0}t{rest}.shp"));
+        }
+        cands.push(format!("{b0}a{rest}.shp"));
+    }
+    cands.push(format!("{s}.shp"));
+    cands.push(format!("{s}.{th_ext}"));
+    if th_ext != "tem" {
+        cands.push(format!("{s}.tem"));
+    }
+    for cand in &cands {
+        if let Some(b) = vfs
+            .resolve(cand)
+            .or_else(|| vfs.resolve(&format!("shp/{cand}")))
+        {
+            return Some(b);
+        }
+    }
+    None
+}
+
+fn resolve_plain_shp_bytes<'a>(vfs: &'a MemoryVfs, stem: &str) -> Option<&'a [u8]> {
+    let s = stem.to_ascii_lowercase();
+    let with_ext = if s.ends_with(".shp") {
+        s
+    } else {
+        format!("{s}.shp")
+    };
+    vfs.resolve(&with_ext)
+        .or_else(|| vfs.resolve(&format!("shp/{with_ext}")))
+}
+
+fn resolve_vxl_bytes<'a>(vfs: &'a MemoryVfs, stem: &str) -> Option<&'a [u8]> {
+    let s = stem.to_ascii_lowercase();
+    let with_ext = if s.ends_with(".vxl") {
+        s
+    } else {
+        format!("{s}.vxl")
+    };
+    vfs.resolve(&with_ext)
+        .or_else(|| vfs.resolve(&format!("vxl/{with_ext}")))
+}
+
+fn resolve_hva_bytes<'a>(vfs: &'a MemoryVfs, stem: &str) -> Option<&'a [u8]> {
+    let s = stem.to_ascii_lowercase();
+    let with_ext = if s.ends_with(".hva") {
+        s
+    } else {
+        format!("{s}.hva")
+    };
+    vfs.resolve(&with_ext)
+        .or_else(|| vfs.resolve(&format!("vxl/{with_ext}")))
+        .or_else(|| vfs.resolve(&format!("hva/{with_ext}")))
+}
+
+fn shp_body_and_shadow_info(shp: &ShpFile) -> (usize, bool) {
+    let total = shp.frames.len();
+    if total >= 2 && (total & 1) == 0 && shp.frames[total / 2..].iter().any(|f| f.is_shadow) {
+        (total / 2, true)
+    } else {
+        (total, false)
+    }
+}
+
+fn pack_shp_frame(
+    atlas: &mut R8AtlasPacker,
+    shp: &ShpFile,
+    frame_idx: usize,
+    frame_counter: u64,
+) -> Option<AtlasRegion> {
+    let f = shp.frames.get(frame_idx)?;
+    if f.width == 0
+        || f.height == 0
+        || f.pixels.len() != usize::from(f.width) * usize::from(f.height)
+    {
+        return None;
+    }
+    let cw = if shp.canvas_width > 0 {
+        shp.canvas_width
+    } else {
+        f.width
+    };
+    let ch = if shp.canvas_height > 0 {
+        shp.canvas_height
+    } else {
+        f.height
+    };
+    let input = R8SpriteInput {
+        canvas_width: cw,
+        canvas_height: ch,
+        offset_x: (f.x as i16).saturating_sub((cw as i16) / 2),
+        offset_y: (f.y as i16).saturating_sub((ch as i16) / 2),
+        width: f.width,
+        height: f.height,
+        pixels: &f.pixels,
+    };
+    atlas.pack_trimmed(&input, frame_counter).ok()
+}
+
+fn get_or_pack_lazy_shp(
+    atlas: &mut R8AtlasPacker,
+    shp: &ShpFile,
+    cache: &mut BTreeMap<usize, AtlasRegion>,
+    frame_idx: usize,
+    frame_counter: u64,
+) -> Option<AtlasRegion> {
+    if let Some(&reg) = cache.get(&frame_idx) {
+        if atlas.is_region_valid(reg) {
+            if !reg.is_empty() {
+                atlas.touch_page(reg.layer, frame_counter);
+            }
+            return Some(reg);
+        }
+    }
+    let reg = pack_shp_frame(atlas, shp, frame_idx, frame_counter)?;
+    cache.insert(frame_idx, reg);
+    Some(reg)
+}
+
+fn bake_vxl_into_atlas(
+    atlas: &mut R8AtlasPacker,
+    primary_vxl: &VxlFile,
+    primary_hva: Option<&HvaFile>,
+    barrel_vxl: Option<&VxlFile>,
+    base_offset_x: f32,
+    frame_counter: u64,
+) -> Option<(PackedVoxelHull32, u8)> {
+    let mut volumes: Vec<(VoxelSpanVolume, HvaTransform3x4)> = Vec::new();
+    let mut normal_mode = VoxelNormalMode::RedAlert2_244;
+    let mut max_dim: u8 = 1;
+    let mut max_sz: u8 = 1;
+    let mut primary_sx: u8 = 1;
+    let mut primary_sz: u8 = 1;
+
+    let multi_limb = primary_vxl.limbs.len() > 1;
+    for (li, limb) in primary_vxl.limbs.iter().enumerate() {
+        if limb.voxels.is_empty() || limb.size[0] == 0 || limb.size[1] == 0 || limb.size[2] == 0 {
+            continue;
+        }
+        let mode = match limb.normal_mode {
+            NormalMode::TiberianSun => VoxelNormalMode::TiberianSun36,
+            NormalMode::RedAlert2 | NormalMode::Other(_) => VoxelNormalMode::RedAlert2_244,
+        };
+        normal_mode = mode;
+        max_dim = max_dim
+            .max(limb.size[0])
+            .max(limb.size[1])
+            .max(limb.size[2]);
+        max_sz = max_sz.max(limb.size[2]);
+        primary_sx = primary_sx.max(limb.size[0]);
+        primary_sz = primary_sz.max(limb.size[2]);
+
+        let cells: Vec<VoxelCell> = limb
+            .voxels
+            .iter()
+            .map(|v| VoxelCell {
+                x: v.x,
+                y: v.y,
+                z: v.z,
+                color: v.color,
+                normal: v.normal,
+            })
+            .collect();
+        let Ok(vol) = VoxelSpanVolume::from_voxels(limb.size, mode, &cells) else {
+            continue;
+        };
+
+        let (mut tx, mut ty, mut tz) = (base_offset_x, 0.0f32, 0.0f32);
+        if multi_limb {
+            let cx = 0.5 * (limb.min_bounds[0] + limb.max_bounds[0]);
+            let cy = 0.5 * (limb.min_bounds[1] + limb.max_bounds[1]);
+            let cz = 0.5 * (limb.min_bounds[2] + limb.max_bounds[2]);
+            if cx.is_finite() && cy.is_finite() && cz.is_finite() {
+                tx += (cx * VOXEL_BAKE_SCALE).clamp(-48.0, 48.0);
+                ty += (cy * VOXEL_BAKE_SCALE).clamp(-48.0, 48.0);
+                tz += (cz * VOXEL_BAKE_SCALE).clamp(-48.0, 48.0);
+            }
+            if let Some(hva) = primary_hva {
+                if let Some(mat) = hva.matrix(0, li) {
+                    if mat[3].is_finite() && mat[7].is_finite() && mat[11].is_finite() {
+                        tx += (mat[3] * VOXEL_BAKE_SCALE).clamp(-24.0, 24.0);
+                        ty += (mat[7] * VOXEL_BAKE_SCALE).clamp(-24.0, 24.0);
+                        tz += (mat[11] * VOXEL_BAKE_SCALE).clamp(-24.0, 24.0);
+                    }
+                }
+            }
+        }
+
+        let xform = HvaTransform3x4 {
+            matrix: [
+                VOXEL_BAKE_SCALE,
+                0.0,
+                0.0,
+                tx,
+                0.0,
+                VOXEL_BAKE_SCALE,
+                0.0,
+                ty,
+                0.0,
+                0.0,
+                VOXEL_BAKE_SCALE,
+                tz,
+            ],
+        };
+        volumes.push((vol, xform));
+    }
+
+    // Optionally fuse barrel `.VXL` onto the turret assembly forward along `+X`.
+    if let Some(barl) = barrel_vxl {
+        for limb in &barl.limbs {
+            if limb.voxels.is_empty() || limb.size[0] == 0 || limb.size[1] == 0 || limb.size[2] == 0
+            {
+                continue;
+            }
+            let mode = match limb.normal_mode {
+                NormalMode::TiberianSun => VoxelNormalMode::TiberianSun36,
+                NormalMode::RedAlert2 | NormalMode::Other(_) => VoxelNormalMode::RedAlert2_244,
+            };
+            max_dim = max_dim
+                .max(limb.size[0].saturating_add(primary_sx / 2))
+                .max(limb.size[1])
+                .max(limb.size[2]);
+            let cells: Vec<VoxelCell> = limb
+                .voxels
+                .iter()
+                .map(|v| VoxelCell {
+                    x: v.x,
+                    y: v.y,
+                    z: v.z,
+                    color: v.color,
+                    normal: v.normal,
+                })
+                .collect();
+            let Ok(vol) = VoxelSpanVolume::from_voxels(limb.size, mode, &cells) else {
+                continue;
+            };
+            let bounds_cx = 0.5 * (limb.min_bounds[0] + limb.max_bounds[0]);
+            let barl_dx = if bounds_cx.is_finite() && bounds_cx > 2.0 {
+                (bounds_cx * VOXEL_BAKE_SCALE).clamp(2.0, 48.0)
+            } else {
+                (f32::from(primary_sx) * 0.35) * VOXEL_BAKE_SCALE
+            };
+            let barl_dz = (f32::from(primary_sz) * 0.12) * VOXEL_BAKE_SCALE;
+            let xform = HvaTransform3x4 {
+                matrix: [
+                    VOXEL_BAKE_SCALE,
+                    0.0,
+                    0.0,
+                    base_offset_x + barl_dx,
+                    0.0,
+                    VOXEL_BAKE_SCALE,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    VOXEL_BAKE_SCALE,
+                    barl_dz,
+                ],
+            };
+            volumes.push((vol, xform));
+        }
+    }
+
+    if volumes.is_empty() {
+        return None;
+    }
+
+    let limb_refs: Vec<(&VoxelSpanVolume, HvaTransform3x4)> =
+        volumes.iter().map(|(v, xf)| (v, *xf)).collect();
+    let normals = build_westwood_normal_table(normal_mode);
+    let tile_px = ((f32::from(max_dim) * 1.15).ceil() as u16).clamp(64, 160);
+    let baked =
+        bake_voxel_limbs_32_directions(&limb_refs, &normals, VOXEL_SUN_DIR, tile_px).ok()?;
+    let packed = baked.pack_into_r8_atlas(atlas, frame_counter).ok()?;
+    Some((packed, max_sz))
+}
+
+fn push_unique_lower(list: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !list.iter().any(|s| s == &lower) {
+        list.push(lower);
+    }
+}
+
+#[inline]
+fn cell_variant_hash(cell: CellCoord) -> usize {
+    let x = cell.x as u32;
+    let y = cell.y as u32;
+    (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(2_246_822_519)) as usize
+}
+
+#[inline]
+fn pick_slice<T>(slice: &[T], hash: usize) -> Option<&T> {
+    if slice.is_empty() {
+        None
+    } else {
+        Some(&slice[hash % slice.len()])
+    }
+}
+
+fn tmp_radar_rgb(tiles: &[PackedTmpTile], hash: usize) -> Option<([u8; 3], [u8; 3])> {
+    let t = pick_slice(tiles, hash)?;
+    let has_left = t.radar_left.iter().any(|&c| c > 0);
+    let has_right = t.radar_right.iter().any(|&c| c > 0);
+    if has_left || has_right {
+        Some((
+            if has_left {
+                t.radar_left
+            } else {
+                t.radar_right
+            },
+            if has_right {
+                t.radar_right
+            } else {
+                t.radar_left
+            },
+        ))
+    } else {
+        None
     }
 }
 
@@ -646,23 +2440,8 @@ fn map_pixel_bounds(map_w: u16, map_h: u16) -> ([i32; 2], [i32; 2]) {
     ([min_x, min_y], [max_x, max_y])
 }
 
-fn load_or_build_palette(edition: EditionId, vfs: &MemoryVfs) -> PaletteData {
-    let candidates = [
-        "unittem.pal",
-        "pal/unittem.pal",
-        "isotem.pal",
-        "pal/isotem.pal",
-    ];
-    for path in candidates {
-        if let Some(bytes) = vfs.resolve(path) {
-            if let Ok(pal) = PaletteData::from_westwood_6bit(bytes) {
-                return pal;
-            }
-        }
-    }
-
-    // Build a clean curated 256-entry palette with Westwood 16..=31 house remap ramp
-    // and cohesive terrain/metallic/FX ranges.
+fn build_procedural_palette(edition: EditionId) -> PaletteData {
+    // Curated 256-entry palette with Westwood 16..=31 house remap ramp and cohesive terrain/metallic/FX ranges.
     let mut rgb = vec![0u8; 256 * 3];
     // 16..=31: descending house remap ramp (substituted per-house by PaletteLightingLut).
     for i in 16..=31usize {

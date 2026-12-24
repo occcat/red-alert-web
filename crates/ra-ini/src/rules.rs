@@ -452,7 +452,106 @@ pub struct CrateRules {
     pub is_mod_injected: bool,
 }
 
-/// Compiled `art*.ini` entry (`Image`, `Voxel`, `Cameo`, `Foundation`, `Sequence`, fire FLHs).
+/// Single frame span inside a Westwood `[Sequence]` definition (`Start,Count,FacingStride`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeqSpan {
+    pub start: u16,
+    pub count: u16,
+    pub facing_stride: u16,
+}
+
+/// Compiled Westwood 8-direction infantry `.SHP` animation sequence (`[GSequence]`, etc.).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InfantrySequence {
+    pub ready: SeqSpan,
+    pub guard: SeqSpan,
+    pub walk: SeqSpan,
+    pub prone: SeqSpan,
+    pub crawl: SeqSpan,
+    pub fire_up: SeqSpan,
+    pub fire_prone: SeqSpan,
+    pub down: SeqSpan,
+    pub up: SeqSpan,
+    pub deployed: SeqSpan,
+    pub deployed_fire: SeqSpan,
+    pub die1: SeqSpan,
+    pub die2: SeqSpan,
+}
+
+impl Default for InfantrySequence {
+    /// Standard Westwood 8-direction infantry `.SHP` layout fallback when a custom sequence is absent.
+    fn default() -> Self {
+        Self {
+            ready: SeqSpan {
+                start: 0,
+                count: 1,
+                facing_stride: 1,
+            },
+            guard: SeqSpan {
+                start: 0,
+                count: 1,
+                facing_stride: 1,
+            },
+            walk: SeqSpan {
+                start: 8,
+                count: 6,
+                facing_stride: 6,
+            },
+            prone: SeqSpan {
+                start: 86,
+                count: 1,
+                facing_stride: 6,
+            },
+            crawl: SeqSpan {
+                start: 86,
+                count: 6,
+                facing_stride: 6,
+            },
+            fire_up: SeqSpan {
+                start: 86,
+                count: 6,
+                facing_stride: 6,
+            },
+            fire_prone: SeqSpan {
+                start: 86,
+                count: 6,
+                facing_stride: 6,
+            },
+            down: SeqSpan {
+                start: 86,
+                count: 2,
+                facing_stride: 2,
+            },
+            up: SeqSpan {
+                start: 86,
+                count: 2,
+                facing_stride: 2,
+            },
+            deployed: SeqSpan {
+                start: 164,
+                count: 1,
+                facing_stride: 0,
+            },
+            deployed_fire: SeqSpan {
+                start: 165,
+                count: 6,
+                facing_stride: 6,
+            },
+            die1: SeqSpan {
+                start: 134,
+                count: 15,
+                facing_stride: 0,
+            },
+            die2: SeqSpan {
+                start: 149,
+                count: 15,
+                facing_stride: 0,
+            },
+        }
+    }
+}
+
+/// Compiled `art*.ini` entry (`Image`, `Voxel`, `Cameo`, `Foundation`, `Sequence`, animations, FLHs).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtEntry {
     pub id: String,
@@ -469,12 +568,33 @@ pub struct ArtEntry {
     pub primary_fire_flh: Option<(i32, i32, i32)>,
     pub secondary_fire_flh: Option<(i32, i32, i32)>,
     pub turret_offset: i32,
+    pub active_anims: Vec<String>,
+    pub turret_anim: Option<String>,
 }
 
-/// Registry of compiled `art.ini` / `artmd.ini` / `artmo.ini` visual bindings.
+/// Fully resolved art binding following Westwood's `techno.id -> techno.image -> art.image` chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedArt {
+    pub image: String,
+    pub voxel: bool,
+    pub cameo: Option<String>,
+    pub cameo_pcx: Option<String>,
+    pub alt_cameo: Option<String>,
+    pub foundation: (u8, u8),
+    pub sequence: Option<String>,
+    pub remapable: bool,
+    pub new_theater: bool,
+    pub shadow: bool,
+    pub turret_offset: i32,
+    pub active_anims: Vec<String>,
+    pub turret_anim: Option<String>,
+}
+
+/// Registry of compiled `art.ini` / `artmd.ini` / `artmo.ini` visual bindings and infantry sequences.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtRegistry {
     entries: BTreeMap<String, ArtEntry>,
+    pub sequences: BTreeMap<String, InfantrySequence>,
 }
 
 impl ArtRegistry {
@@ -483,6 +603,7 @@ impl ArtRegistry {
         let mut resolved = doc.clone();
         let _ = resolved.resolve_inheritance(&IniOptions::default());
         let mut entries = BTreeMap::new();
+        let mut sequences = BTreeMap::new();
         for sec in resolved.sections() {
             let key = sec.name.to_ascii_lowercase();
             let image = sec
@@ -494,6 +615,26 @@ impl ArtRegistry {
                 .get("Foundation")
                 .map(parse_foundation)
                 .unwrap_or((1, 1));
+            let mut active_anims = Vec::new();
+            for anim_key in [
+                "ActiveAnim",
+                "ActiveAnimTwo",
+                "ActiveAnimThree",
+                "ActiveAnimFour",
+                "IdleAnim",
+                "SuperAnim",
+            ] {
+                if let Some(val) = non_empty_opt(sec.get(anim_key)) {
+                    if !active_anims
+                        .iter()
+                        .any(|existing: &String| existing.eq_ignore_ascii_case(&val))
+                    {
+                        active_anims.push(val);
+                    }
+                }
+            }
+            let turret_anim =
+                non_empty_opt(sec.get("TurretAnim")).or_else(|| non_empty_opt(sec.get("Anim")));
             let entry = ArtEntry {
                 id: sec.name.clone(),
                 image,
@@ -509,16 +650,228 @@ impl ArtRegistry {
                 primary_fire_flh: sec.get("PrimaryFireFLH").and_then(parse_i32_triple),
                 secondary_fire_flh: sec.get("SecondaryFireFLH").and_then(parse_i32_triple),
                 turret_offset: sec.get_i32("TurretOffset").unwrap_or(0),
+                active_anims,
+                turret_anim,
             };
-            entries.insert(key, entry);
+            entries.insert(key.clone(), entry);
+
+            if let (Some(ready_raw), Some(walk_raw)) = (sec.get("Ready"), sec.get("Walk")) {
+                if let (Some(ready), Some(walk)) =
+                    (parse_seq_span(ready_raw), parse_seq_span(walk_raw))
+                {
+                    let def = InfantrySequence::default();
+                    let guard = sec.get("Guard").and_then(parse_seq_span).unwrap_or(ready);
+                    let crawl = sec.get("Crawl").and_then(parse_seq_span).unwrap_or(walk);
+                    let prone = sec
+                        .get("Prone")
+                        .and_then(parse_seq_span)
+                        .unwrap_or(SeqSpan {
+                            start: crawl.start,
+                            count: 1,
+                            facing_stride: crawl.facing_stride,
+                        });
+                    let fire_up = sec
+                        .get("FireUp")
+                        .and_then(parse_seq_span)
+                        .unwrap_or(def.fire_up);
+                    let fire_prone = sec
+                        .get("FireProne")
+                        .and_then(parse_seq_span)
+                        .unwrap_or(fire_up);
+                    let down = sec.get("Down").and_then(parse_seq_span).unwrap_or(def.down);
+                    let up = sec.get("Up").and_then(parse_seq_span).unwrap_or(def.up);
+                    let deployed = sec
+                        .get("Deployed")
+                        .and_then(parse_seq_span)
+                        .unwrap_or(ready);
+                    let deployed_fire = sec
+                        .get("DeployedFire")
+                        .and_then(parse_seq_span)
+                        .unwrap_or(fire_up);
+                    let die1 = sec.get("Die1").and_then(parse_seq_span).unwrap_or(def.die1);
+                    let die2 = sec.get("Die2").and_then(parse_seq_span).unwrap_or(def.die2);
+                    sequences.insert(
+                        key,
+                        InfantrySequence {
+                            ready,
+                            guard,
+                            walk,
+                            prone,
+                            crawl,
+                            fire_up,
+                            fire_prone,
+                            down,
+                            up,
+                            deployed,
+                            deployed_fire,
+                            die1,
+                            die2,
+                        },
+                    );
+                }
+            }
         }
-        Self { entries }
+        Self { entries, sequences }
     }
 
     /// Looks up an art entry by case-insensitive section ID.
     #[inline]
     pub fn get(&self, id: &str) -> Option<&ArtEntry> {
         self.entries.get(&id.to_ascii_lowercase())
+    }
+
+    /// Looks up an infantry animation sequence by case-insensitive section name.
+    #[inline]
+    pub fn sequence(&self, name: &str) -> Option<&InfantrySequence> {
+        self.sequences.get(&name.to_ascii_lowercase())
+    }
+
+    /// Resolves authentic Westwood art indirection (`techno.image` first, then `techno.id`,
+    /// then chained `art_entry.image`) so e.g. RA2 `[MTNK]` (`Image=GTNK`) resolves `[GTNK]`
+    /// while `[APOC]` (`Image=MTNK`) resolves `[MTNK]` without cross-talk.
+    pub fn resolve_for_techno(&self, techno: &TechnoRules) -> ResolvedArt {
+        let primary = self.get(&techno.image).or_else(|| self.get(&techno.id));
+        let Some(p) = primary else {
+            return ResolvedArt {
+                image: techno.image.clone(),
+                voxel: false,
+                cameo: None,
+                cameo_pcx: None,
+                alt_cameo: None,
+                foundation: (1, 1),
+                sequence: None,
+                remapable: true,
+                new_theater: false,
+                shadow: true,
+                turret_offset: 0,
+                active_anims: Vec::new(),
+                turret_anim: None,
+            };
+        };
+
+        let chained = if !p.image.eq_ignore_ascii_case(&p.id) {
+            self.get(&p.image)
+        } else {
+            None
+        };
+        let final_image = chained
+            .map(|c| c.image.clone())
+            .unwrap_or_else(|| p.image.clone());
+        let foundation = if p.foundation != (1, 1) {
+            p.foundation
+        } else {
+            chained.map_or((1, 1), |c| c.foundation)
+        };
+        let active_anims = if !p.active_anims.is_empty() {
+            p.active_anims.clone()
+        } else {
+            chained.map_or_else(Vec::new, |c| c.active_anims.clone())
+        };
+
+        ResolvedArt {
+            image: final_image,
+            voxel: p.voxel || chained.is_some_and(|c| c.voxel),
+            cameo: p
+                .cameo
+                .clone()
+                .or_else(|| chained.and_then(|c| c.cameo.clone())),
+            cameo_pcx: p
+                .cameo_pcx
+                .clone()
+                .or_else(|| chained.and_then(|c| c.cameo_pcx.clone())),
+            alt_cameo: p
+                .alt_cameo
+                .clone()
+                .or_else(|| chained.and_then(|c| c.alt_cameo.clone())),
+            foundation,
+            sequence: p
+                .sequence
+                .clone()
+                .or_else(|| chained.and_then(|c| c.sequence.clone())),
+            remapable: p.remapable,
+            new_theater: p.new_theater || chained.is_some_and(|c| c.new_theater),
+            shadow: p.shadow,
+            turret_offset: if p.turret_offset != 0 {
+                p.turret_offset
+            } else {
+                chained.map_or(0, |c| c.turret_offset)
+            },
+            active_anims,
+            turret_anim: p
+                .turret_anim
+                .clone()
+                .or_else(|| chained.and_then(|c| c.turret_anim.clone())),
+        }
+    }
+
+    /// Resolves an art entry by raw ID when no [`TechnoRules`] entry is available.
+    pub fn resolve_by_id(&self, id: &str) -> ResolvedArt {
+        let Some(p) = self.get(id) else {
+            return ResolvedArt {
+                image: id.to_owned(),
+                voxel: false,
+                cameo: None,
+                cameo_pcx: None,
+                alt_cameo: None,
+                foundation: (1, 1),
+                sequence: None,
+                remapable: true,
+                new_theater: false,
+                shadow: true,
+                turret_offset: 0,
+                active_anims: Vec::new(),
+                turret_anim: None,
+            };
+        };
+        let chained = if !p.image.eq_ignore_ascii_case(&p.id) {
+            self.get(&p.image)
+        } else {
+            None
+        };
+        ResolvedArt {
+            image: chained
+                .map(|c| c.image.clone())
+                .unwrap_or_else(|| p.image.clone()),
+            voxel: p.voxel || chained.is_some_and(|c| c.voxel),
+            cameo: p
+                .cameo
+                .clone()
+                .or_else(|| chained.and_then(|c| c.cameo.clone())),
+            cameo_pcx: p
+                .cameo_pcx
+                .clone()
+                .or_else(|| chained.and_then(|c| c.cameo_pcx.clone())),
+            alt_cameo: p
+                .alt_cameo
+                .clone()
+                .or_else(|| chained.and_then(|c| c.alt_cameo.clone())),
+            foundation: if p.foundation != (1, 1) {
+                p.foundation
+            } else {
+                chained.map_or((1, 1), |c| c.foundation)
+            },
+            sequence: p
+                .sequence
+                .clone()
+                .or_else(|| chained.and_then(|c| c.sequence.clone())),
+            remapable: p.remapable,
+            new_theater: p.new_theater || chained.is_some_and(|c| c.new_theater),
+            shadow: p.shadow,
+            turret_offset: if p.turret_offset != 0 {
+                p.turret_offset
+            } else {
+                chained.map_or(0, |c| c.turret_offset)
+            },
+            active_anims: if !p.active_anims.is_empty() {
+                p.active_anims.clone()
+            } else {
+                chained.map_or_else(Vec::new, |c| c.active_anims.clone())
+            },
+            turret_anim: p
+                .turret_anim
+                .clone()
+                .or_else(|| chained.and_then(|c| c.turret_anim.clone())),
+        }
     }
 
     /// Inserts or replaces an art entry (e.g., from a runtime Lua mod unit).
@@ -1027,8 +1380,10 @@ impl RulesRegistry {
                     .map(str::to_owned)
                     .unwrap_or_else(|| t.name.clone());
                 let side_ids = resolve_sides_for_owners(self, &t.owners);
-                let art_entry = art.and_then(|a| a.get(&t.image).or_else(|| a.get(&t.id)));
-                let cameo = art_entry.and_then(|a| a.cameo.clone().or_else(|| a.cameo_pcx.clone()));
+                let cameo = art.and_then(|a| {
+                    let resolved = a.resolve_for_techno(t);
+                    resolved.cameo.or(resolved.cameo_pcx)
+                });
 
                 entries.push(CodexEntry {
                     id: t.id.clone(),
@@ -1870,6 +2225,22 @@ fn parse_i32_triple(raw: &str) -> Option<(i32, i32, i32)> {
     Some((a, b, c))
 }
 
+fn parse_seq_span(raw: &str) -> Option<SeqSpan> {
+    let mut it = raw.split(',').map(str::trim);
+    let start = parse_ini_i32(it.next()?)?.clamp(0, i32::from(u16::MAX)) as u16;
+    let count = parse_ini_i32(it.next()?)?.clamp(0, i32::from(u16::MAX)) as u16;
+    let facing_stride = it
+        .next()
+        .and_then(parse_ini_i32)
+        .unwrap_or(0)
+        .clamp(0, i32::from(u16::MAX)) as u16;
+    Some(SeqSpan {
+        start,
+        count,
+        facing_stride,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2216,5 +2587,94 @@ mod tests {
         for (raw, expected) in cases {
             assert_eq!(SuperWeaponType::from_ini_str(raw), expected);
         }
+    }
+
+    #[test]
+    fn resolves_westwood_image_indirection_active_anims_and_infantry_sequences() {
+        let rules_ini = "\
+            [VehicleTypes]\n0=MTNK\n1=APOC\n\
+            [InfantryTypes]\n0=E1\n\
+            [BuildingTypes]\n0=GACNST\n1=CACNST\n\
+            [MTNK]\nName=Grizzly Tank\nImage=GTNK\nCost=700\n\
+            [APOC]\nName=Apocalypse Tank\nImage=MTNK\nCost=1750\n\
+            [E1]\nName=GI\nImage=GI\nCost=200\n\
+            [GACNST]\nName=Allied Construction Yard\nCost=2500\n\
+            [CACNST]\nName=China Construction Yard\nImage=NACNST\nCost=2500\n";
+        let art_ini = "\
+            [GTNK]\nVoxel=yes\nCameo=GTNKICON\n\
+            [MTNK]\nVoxel=yes\nCameo=MTNKICON\nTurretOffset=128\n\
+            [GI]\nSequence=GSequence\nCameo=GIICON\n\
+            [GSequence]\nReady=0,1,1\nGuard=0,1,1\nWalk=8,6,6\nCrawl=86,6,6\nProne=86,1,6\nFireUp=164,6,6\nFireProne=212,6,6\nDeployed=292,1,0\nDeployedFire=293,6,6\nDie1=134,15,0\nDie2=149,15,0\n\
+            [GACNST]\nFoundation=4x4\nNewTheater=yes\nActiveAnim=GACNST_A\nActiveAnimTwo=GACNST_B\nIdleAnim=GACNST_C\nCameo=CNSTICON\n\
+            [NACNST]\nFoundation=4x4\nNewTheater=yes\nActiveAnim=NACNST_A\nCameo=CNSTICON\n";
+
+        let rules = RulesRegistry::compile(EditionId::Ra2, &IniDocument::parse_str(rules_ini));
+        let art = ArtRegistry::compile(&IniDocument::parse_str(art_ini));
+
+        // Grizzly [MTNK] must resolve [GTNK], NOT Apocalypse [MTNK]!
+        let Some(grizzly) = rules.techno("MTNK") else {
+            panic!("missing MTNK");
+        };
+        let g_art = art.resolve_for_techno(grizzly);
+        assert_eq!(g_art.image, "GTNK");
+        assert!(g_art.voxel);
+        assert_eq!(g_art.cameo.as_deref(), Some("GTNKICON"));
+
+        // Apocalypse [APOC] resolves [MTNK] with TurretOffset=128!
+        let Some(apoc) = rules.techno("APOC") else {
+            panic!("missing APOC");
+        };
+        let a_art = art.resolve_for_techno(apoc);
+        assert_eq!(a_art.image, "MTNK");
+        assert!(a_art.voxel);
+        assert_eq!(a_art.cameo.as_deref(), Some("MTNKICON"));
+        assert_eq!(a_art.turret_offset, 128);
+
+        // GI [E1] resolves [GI] + [GSequence]!
+        let Some(gi) = rules.techno("E1") else {
+            panic!("missing E1");
+        };
+        let gi_art = art.resolve_for_techno(gi);
+        assert_eq!(gi_art.image, "GI");
+        assert_eq!(gi_art.sequence.as_deref(), Some("GSequence"));
+        let Some(seq) = art.sequence("GSequence") else {
+            panic!("missing GSequence");
+        };
+        assert_eq!(
+            seq.walk,
+            SeqSpan {
+                start: 8,
+                count: 6,
+                facing_stride: 6
+            }
+        );
+        assert_eq!(
+            seq.deployed_fire,
+            SeqSpan {
+                start: 293,
+                count: 6,
+                facing_stride: 6
+            }
+        );
+
+        // Building ActiveAnim* and CACNST -> NACNST indirection!
+        let Some(gacnst) = rules.techno("GACNST") else {
+            panic!("missing GACNST");
+        };
+        let gac_art = art.resolve_for_techno(gacnst);
+        assert_eq!(gac_art.foundation, (4, 4));
+        assert!(gac_art.new_theater);
+        assert_eq!(
+            gac_art.active_anims,
+            vec!["GACNST_A", "GACNST_B", "GACNST_C"]
+        );
+
+        let Some(cacnst) = rules.techno("CACNST") else {
+            panic!("missing CACNST");
+        };
+        let cac_art = art.resolve_for_techno(cacnst);
+        assert_eq!(cac_art.image, "NACNST");
+        assert_eq!(cac_art.foundation, (4, 4));
+        assert_eq!(cac_art.active_anims, vec!["NACNST_A"]);
     }
 }

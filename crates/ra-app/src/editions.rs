@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use ra_audio::{AudioMixer, BgmTrack, StereoClip, TARGET_SAMPLE_RATE};
 use ra_core::{EditionId, MemoryVfs};
-use ra_formats::{decode_aud, decode_wav_pcm, CsfFile};
+use ra_formats::{decode_aud, decode_wav_pcm, AudioIdx, CsfFile, DecodedPcm};
 use ra_ini::{ArtRegistry, IniDocument, IniOptions, MissionIr, RulesRegistry};
 use ra_render::AmbientLightingTint;
 use ra_sim::build_skirmish_preset_rules;
@@ -394,6 +394,8 @@ pub fn load_edition_data(
     }
 
     // Attempt to parse real Westwood `.csf` stringtables from VFS (supporting Ares multi-CSF).
+    // Preserve built-in Chinese display labels when an official English-only `.csf` overrides a
+    // key with pure ASCII text so bilingual Chinese+English codex search always works.
     let csf_candidates: &[&str] = match edition {
         EditionId::Mo => &[
             "stringtable11.csf",
@@ -404,10 +406,28 @@ pub fn load_edition_data(
         EditionId::Yr => &["ra2md.csf", "langmd/ra2md.csf", "ra2.csf"],
         EditionId::Roc | EditionId::Ra2 => &["ra2.csf", "language/ra2.csf"],
     };
+    let lower_default_keys: BTreeMap<String, String> = csf_labels
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+        .collect();
     for path in csf_candidates {
         if let Some(bytes) = vfs.resolve(path) {
             if let Ok(parsed) = CsfFile::parse(bytes) {
                 for (k, entry) in parsed.entries {
+                    let trimmed = entry.value.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let incoming_is_ascii = trimmed.is_ascii();
+                    let k_low = k.to_ascii_lowercase();
+                    if incoming_is_ascii {
+                        if let Some(zh) = lower_default_keys.get(&k_low) {
+                            if !zh.is_ascii() && !zh.contains(trimmed) {
+                                csf_labels.insert(k, format!("{zh} ({trimmed})"));
+                                continue;
+                            }
+                        }
+                    }
                     csf_labels.insert(k, entry.value);
                 }
             }
@@ -516,17 +536,50 @@ pub fn default_csf_labels(edition: EditionId) -> BTreeMap<String, String> {
 }
 
 fn ensure_iconic_builtin_units(rules: &mut RulesRegistry, edition: EditionId) {
-    let extra_ini = "\
-        [VehicleTypes]\n0=SREF\n\
-        [AircraftTypes]\n0=ZEP\n\
+    let edition_extra = match edition {
+        EditionId::Ra2 => "\
+            [InfantryTypes]\n0=E1\n\
+            [VehicleTypes]\n0=MTNK\n1=SREF\n\
+            [AircraftTypes]\n0=ZEP\n\
+            [E1]\nName=GI\nUIName=Name:E1\nOwner=Americans\nCost=200\nStrength=125\nArmor=none\nSpeed=5\nTechLevel=1\nPrimary=M60\nLocomotor=Walk\n\
+            [MTNK]\nName=Grizzly Tank\nUIName=Name:MTNK\nImage=GTNK\nOwner=Americans\nCost=700\nStrength=300\nArmor=heavy\nSpeed=7\nTechLevel=1\nPrimary=105mm\nLocomotor=Drive\n",
+        EditionId::Roc => "\
+            [InfantryTypes]\n0=PLA\n\
+            [VehicleTypes]\n0=APOC\n1=SREF\n\
+            [AircraftTypes]\n0=ZEP\n\
+            [PLA]\nName=PLA Infantry\nUIName=Name:PLA\nOwner=Confederation\nCost=150\nStrength=200\nArmor=flak\nSpeed=5\nTechLevel=1\nPrimary=M60\nLocomotor=Walk\n\
+            [APOC]\nName=Apocalypse Tank\nUIName=Name:APOC\nImage=MTNK\nOwner=Russians,Confederation\nCost=1750\nStrength=800\nArmor=heavy\nSpeed=4\nTechLevel=6\nPrimary=120mm\nLocomotor=Drive\n",
+        EditionId::Yr => "\
+            [InfantryTypes]\n0=YURI\n\
+            [VehicleTypes]\n0=MIND\n1=SREF\n\
+            [AircraftTypes]\n0=ZEP\n\
+            [YURI]\nName=Yuri Clone\nUIName=Name:YURI\nOwner=YuriCountry\nCost=800\nStrength=125\nArmor=none\nSpeed=5\nTechLevel=5\nPrimary=PsiWave\nMindControl=yes\nLocomotor=Walk\n\
+            [MIND]\nName=Mastermind\nUIName=Name:MIND\nOwner=YuriCountry\nCost=1750\nStrength=500\nArmor=heavy\nSpeed=5\nTechLevel=7\nPrimary=PsiWave\nMindControl=yes\nLocomotor=Drive\n",
+        EditionId::Mo => "\
+            [VehicleTypes]\n0=FOEHNTNK\n1=SREF\n\
+            [AircraftTypes]\n0=ZEP\n\
+            [FOEHNTNK]\nName=Foehn Tank\nUIName=Name:FOEHNTNK\nImage=MSAW\nOwner=Foehn,Guild1\nCost=1400\nStrength=450\nArmor=heavy\nSpeed=7\nTechLevel=1\nPrimary=120mm\nShield.Strength=300\nLocomotor=Drive\n",
+    };
+    let extra_ini = format!(
+        "{edition_extra}\
         [SREF]\nName=Prism Tank\nUIName=Name:SREF\nOwner=Americans\nCost=1200\nStrength=150\nArmor=light\nSpeed=4\nTechLevel=6\nPrimary=PrismCannon\nLocomotor=Drive\nPrerequisite=GAWEAP\n\
         [ZEP]\nName=Kirov Airship\nUIName=Name:ZEP\nOwner=Russians,Confederation\nCost=2000\nStrength=2000\nArmor=heavy\nSpeed=3\nTechLevel=7\nPrimary=BlimpBomb\nLocomotor=Fly\nPrerequisite=NAWEAP\n\
         [PrismCannon]\nDamage=120\nROF=80\nRange=8\nWarhead=AP\nProjectile=InvisibleHigh\n\
-        [BlimpBomb]\nDamage=250\nROF=45\nRange=2\nWarhead=AP\nProjectile=Cannon\n";
-    let doc = IniDocument::parse_str(extra_ini);
+        [BlimpBomb]\nDamage=250\nROF=45\nRange=2\nWarhead=AP\nProjectile=Cannon\n"
+    );
+    let doc = IniDocument::parse_str(&extra_ini);
     let mut extra = RulesRegistry::compile(edition, &doc);
     for (k, w) in extra.weapons {
         rules.weapons.entry(k).or_insert(w);
+    }
+    for id in extra.infantry_ids {
+        let norm = id.to_ascii_lowercase();
+        if let (Some(t), std::collections::btree_map::Entry::Vacant(e)) =
+            (extra.technos.remove(&norm), rules.technos.entry(norm))
+        {
+            e.insert(t);
+            rules.infantry_ids.push(id);
+        }
     }
     for id in extra.vehicle_ids {
         let norm = id.to_ascii_lowercase();
@@ -695,23 +748,87 @@ pub fn populate_audio_bank(mixer: &mut AudioMixer, edition: EditionId, vfs: &Mem
     mixer.register_clip(SFX_EVA_DEFEAT, synth_tone_clip(280.0, 140.0, 0.30, 0.45));
     mixer.register_clip(SFX_EVA_MOD_RELOAD, synth_chime_clip(880.0, 0.14, 0.40));
 
-    // Overlay real `.aud` / `.wav` SFX from VFS when available.
-    let vfs_sfx_map: &[(&str, u16)] = &[
-        ("audio/click.aud", SFX_UI_CLICK),
-        ("audio/cannon.aud", SFX_CANNON_FIRE),
-        ("audio/explode.aud", SFX_EXPLOSION),
-        ("audio/eva_online.wav", SFX_EVA_ONLINE),
+    // 1. Decode authentic clips directly from raw `audio.idx` + `audio.bag` (or `audiomd.*`) when mounted.
+    let bag_pairs: &[(&str, &str)] = match edition {
+        EditionId::Yr | EditionId::Mo => {
+            &[("audiomd.idx", "audiomd.bag"), ("audio.idx", "audio.bag")]
+        }
+        EditionId::Ra2 | EditionId::Roc => {
+            &[("audio.idx", "audio.bag"), ("audiomd.idx", "audiomd.bag")]
+        }
+    };
+    let bag_clip_map: &[(u16, &[&str])] = &[
+        (SFX_UI_CLICK, &["uplace", "gclick", "bclick", "uclick"]),
+        (
+            SFX_UNIT_SELECT,
+            &["igisea", "igiseb", "igisec", "vgrisea", "vgriseb"],
+        ),
+        (SFX_UNIT_MOVE, &["igimoa", "igimob", "vgrimoa", "vgrimob"]),
+        (
+            SFX_CANNON_FIRE,
+            &["vgrifira", "vgrifirb", "vtnkfira", "120mm", "bgun2"],
+        ),
+        (
+            SFX_LASER_FIRE,
+            &["vprifira", "vprifirb", "btesat1a", "glaser"],
+        ),
+        (
+            SFX_EXPLOSION,
+            &["gexp01a", "gexp02a", "gexp03a", "gexp14a", "xplos"],
+        ),
+        (SFX_SUPERWEAPON, &["snuklaua", "sweasira", "schrmova"]),
+        (SFX_EVA_ONLINE, &["ceva001", "ceva048", "seva001"]),
+        (SFX_EVA_UNIT_READY, &["ceva062", "seva062"]),
+        (SFX_EVA_CONSTRUCTION, &["ceva052", "seva052"]),
+        (SFX_EVA_REINFORCEMENTS, &["ceva058", "seva058"]),
+        (SFX_EVA_SW_READY, &["ceva059", "ceva060", "seva059"]),
+        (SFX_EVA_LOW_POWER, &["ceva053", "seva053"]),
+        (SFX_EVA_VICTORY, &["ceva002", "seva002"]),
+        (SFX_EVA_DEFEAT, &["ceva003", "seva003"]),
     ];
-    for &(path, id) in vfs_sfx_map {
-        if let Some(bytes) = vfs.resolve(path) {
-            let decoded = if path.ends_with(".aud") {
-                decode_aud(bytes).ok()
-            } else {
-                decode_wav_pcm(bytes).ok()
-            };
-            if let Some(pcm) = decoded {
-                mixer.register_clip(id, ra_audio::resample_pcm_to_44100_stereo(&pcm));
+    for &(idx_path, bag_path) in bag_pairs {
+        if let (Some(idx_bytes), Some(bag_bytes)) = (vfs.resolve(idx_path), vfs.resolve(bag_path)) {
+            if let Ok(idx) = AudioIdx::parse(idx_bytes) {
+                for &(sound_id, names) in bag_clip_map {
+                    for &clip_name in names {
+                        if let Some(entry) = idx.find(clip_name) {
+                            if let Ok(pcm) = AudioIdx::decode_bag_entry(entry, bag_bytes) {
+                                if !pcm.samples.is_empty() {
+                                    mixer.register_clip(
+                                        sound_id,
+                                        ra_audio::resample_pcm_to_44100_stereo(&pcm),
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
             }
+        }
+    }
+
+    // 2. Overlay explicit `.wav` / `.aud` clips mounted under `audio/` (from RA2PACK1 bundles or overlays).
+    let vfs_sfx_stems: &[(&str, u16)] = &[
+        ("audio/click", SFX_UI_CLICK),
+        ("audio/select", SFX_UNIT_SELECT),
+        ("audio/move", SFX_UNIT_MOVE),
+        ("audio/cannon", SFX_CANNON_FIRE),
+        ("audio/laser", SFX_LASER_FIRE),
+        ("audio/explode", SFX_EXPLOSION),
+        ("audio/superweapon", SFX_SUPERWEAPON),
+        ("audio/eva_online", SFX_EVA_ONLINE),
+        ("audio/eva_unit_ready", SFX_EVA_UNIT_READY),
+        ("audio/eva_construction", SFX_EVA_CONSTRUCTION),
+        ("audio/eva_reinforcements", SFX_EVA_REINFORCEMENTS),
+        ("audio/eva_sw_ready", SFX_EVA_SW_READY),
+        ("audio/eva_low_power", SFX_EVA_LOW_POWER),
+        ("audio/eva_victory", SFX_EVA_VICTORY),
+        ("audio/eva_defeat", SFX_EVA_DEFEAT),
+    ];
+    for &(stem, id) in vfs_sfx_stems {
+        if let Some(pcm) = load_vfs_audio_clip(vfs, stem) {
+            mixer.register_clip(id, ra_audio::resample_pcm_to_44100_stereo(&pcm));
         }
     }
 
@@ -727,6 +844,26 @@ pub fn populate_audio_bank(mixer: &mut AudioMixer, edition: EditionId, vfs: &Mem
         mixer.bgm_mut().set_volume(0.18);
         let _ = mixer.play_bgm_track(idx, true);
     }
+}
+
+fn load_vfs_audio_clip(vfs: &MemoryVfs, stem: &str) -> Option<DecodedPcm> {
+    let wav_path = format!("{stem}.wav");
+    if let Some(bytes) = vfs.resolve(&wav_path) {
+        if let Ok(pcm) = decode_wav_pcm(bytes) {
+            if !pcm.samples.is_empty() {
+                return Some(pcm);
+            }
+        }
+    }
+    let aud_path = format!("{stem}.aud");
+    if let Some(bytes) = vfs.resolve(&aud_path) {
+        if let Ok(pcm) = decode_aud(bytes) {
+            if !pcm.samples.is_empty() {
+                return Some(pcm);
+            }
+        }
+    }
+    None
 }
 
 fn synth_tone_clip(f0: f32, f1: f32, dur_sec: f32, amp: f32) -> StereoClip {

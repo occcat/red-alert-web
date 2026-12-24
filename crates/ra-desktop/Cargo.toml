@@ -15,6 +15,7 @@ ra-app.workspace = true
 ra-audio.workspace = true
 ra-cas.workspace = true
 ra-core.workspace = true
+ra-formats.workspace = true
 ra-net.workspace = true
 ra-render.workspace = true
 
