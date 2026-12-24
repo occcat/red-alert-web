@@ -35,8 +35,8 @@ pub use ecs::{
 pub use extensions::{
     ActiveSuperWeaponEffect, AttachEffectInstance, AttachEffectList, CaptureManager,
     EditionExtensions, EffectiveModifiers, EmpState, GarrisonBunkerState, GarrisonContainer,
-    GarrisonKind, MindControlEntry, ShieldComponent, SlaveManager, SlaveMinerEntry, SpawnManager,
-    SpawnerEntry, SuperWeaponSlot,
+    GarrisonKind, MindControlEntry, ShieldComponent, SlaveManager, SlaveMinerEntry,
+    SlaveStepResult, SpawnManager, SpawnerEntry, SuperWeaponSlot,
 };
 pub use locomotor::{
     step_unit_locomotor, step_vector_leptons, CellReservations, LocoId, LocomotorState,
@@ -390,9 +390,12 @@ mod tests {
         // 5. Crate pickup grants money & reveal
         let scout = world.spawn_unit("MTNK", h0, CellCoord::new(25, 25).to_lepton_center(0));
         let _crate_id = world.spawn_crate(CellCoord::new(25, 25), CrateEffectKind::Money(2000));
-        let before_crate = world.house(h0).unwrap().credits;
+        let earned_pre_crate = world.house(h0).unwrap().total_earned;
         world.step_tick(&[]);
-        assert_eq!(world.house(h0).unwrap().credits, before_crate + 2000);
+        assert_eq!(
+            world.house(h0).unwrap().total_earned,
+            earned_pre_crate + 2000
+        );
         assert!(world.house(h0).unwrap().shroud_explored.is_set(CellCoord::new(25, 25)));
         let _ = scout;
     }

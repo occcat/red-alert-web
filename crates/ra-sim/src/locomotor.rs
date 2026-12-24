@@ -87,8 +87,9 @@ impl LocoId {
 }
 
 /// Inline `Copy` state machine for all 11 Westwood locomotors + immobile buildings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LocomotorState {
+    #[default]
     None,
     Drive {
         turn_rate: u8,
@@ -161,12 +162,6 @@ pub enum LocomotorState {
         landing_x: i32,
         landing_y: i32,
     },
-}
-
-impl Default for LocomotorState {
-    fn default() -> Self {
-        Self::None
-    }
 }
 
 impl LocomotorState {

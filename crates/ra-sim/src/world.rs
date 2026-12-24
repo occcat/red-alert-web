@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use ra_core::{
     atan2_dir256, Blake3Hasher, CellCoord, CoordStruct, Dir256, EditionId, EntityBlackboard,
-    GenerationalId, MissionBlackboard, MissionOutcome, ModCrateDef, ModSuperWeaponDef, ModUnitDef,
+    GenerationalId, MissionBlackboard, ModCrateDef, ModSuperWeaponDef, ModUnitDef,
     ModWarheadDef, ModWeaponDef, SimAction, SimRng, SimWorldBridge, VisualRng, LEPTONS_PER_CELL,
     LEVEL_HEIGHT,
 };
@@ -34,7 +34,7 @@ use crate::ecs::{
     UNIT_FLAG_AIRBORNE, UNIT_FLAG_ALIVE, UNIT_FLAG_BUILDING, UNIT_FLAG_CHRONO_FROZEN,
     UNIT_FLAG_CLOAKED, UNIT_FLAG_CRUSHER, UNIT_FLAG_DEPLOYED, UNIT_FLAG_EMP_DISABLED,
     UNIT_FLAG_FORCE_SHIELD, UNIT_FLAG_GARRISONED, UNIT_FLAG_HARVESTER, UNIT_FLAG_IMMUNE_PSIONICS,
-    UNIT_FLAG_IRON_CURTAIN, UNIT_FLAG_MIND_CONTROLLED, UNIT_FLAG_ON_BRIDGE, UNIT_FLAG_OPEN_TOPPED,
+    UNIT_FLAG_IRON_CURTAIN, UNIT_FLAG_MIND_CONTROLLED, UNIT_FLAG_OPEN_TOPPED,
     UNIT_FLAG_REPAIRING, UNIT_FLAG_SENSORS, UNIT_FLAG_SUBMERGED,
 };
 use crate::extensions::{
@@ -2000,10 +2000,12 @@ impl SimWorld {
                         });
                     }
                 }
-                SuperWeaponType::PsychicDominator => {
-                    if eff.ticks_remaining == 0 {
-                        self.detonate_psychic_dominator(eff.house_id, eff.target, eff.radius_leptons);
-                    }
+                SuperWeaponType::PsychicDominator if eff.ticks_remaining == 0 => {
+                    self.detonate_psychic_dominator(
+                        eff.house_id,
+                        eff.target,
+                        eff.radius_leptons,
+                    );
                 }
                 _ => {}
             }

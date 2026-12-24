@@ -934,7 +934,7 @@ impl AiSkirmishDirector {
 /// Converts a building origin cell + `(w, h)` footprint to its world lepton center.
 #[inline]
 pub const fn building_center_coord(origin: CellCoord, w: u8, h: u8) -> CoordStruct {
-    let x = i32::from(origin.x) * LEPTONS_PER_CELL + i32::from(w) * (LEPTONS_PER_CELL / 2);
-    let y = i32::from(origin.y) * LEPTONS_PER_CELL + i32::from(h) * (LEPTONS_PER_CELL / 2);
+    let x = (origin.x as i32) * LEPTONS_PER_CELL + (w as i32) * (LEPTONS_PER_CELL / 2);
+    let y = (origin.y as i32) * LEPTONS_PER_CELL + (h as i32) * (LEPTONS_PER_CELL / 2);
     CoordStruct::new(x, y, 0)
 }

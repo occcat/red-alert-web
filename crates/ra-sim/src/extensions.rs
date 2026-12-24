@@ -64,12 +64,13 @@ impl CaptureManager {
         entry.safe_limit = safe_limit.max(1);
 
         let mut evicted = None;
-        if !allow_overload && entry.captured.len() >= usize::from(entry.safe_limit) {
-            if !entry.captured.is_empty() {
-                let old = entry.captured.remove(0);
-                self.victim_to_controller.remove(&old.to_u64());
-                evicted = Some(old);
-            }
+        if !allow_overload
+            && entry.captured.len() >= usize::from(entry.safe_limit)
+            && !entry.captured.is_empty()
+        {
+            let old = entry.captured.remove(0);
+            self.victim_to_controller.remove(&old.to_u64());
+            evicted = Some(old);
         }
         entry.captured.push(victim);
         self.victim_to_controller.insert(victim.to_u64(), ck);
@@ -157,6 +158,9 @@ pub struct SlaveMinerEntry {
     pub harvest_timer: u16,
 }
 
+/// Output of [`SlaveManager::step`]: `(slaves_to_spawn, credit_deposits)`.
+pub type SlaveStepResult = (Vec<(GenerationalId, String)>, Vec<(GenerationalId, i32)>);
+
 /// Manages Yuri's Revenge Slave Miner slave squads, periodic ore deposit, and emancipation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SlaveManager {
@@ -215,7 +219,7 @@ impl SlaveManager {
     }
 
     /// Advances all Slave Miners: returns `(need_spawn_list, credit_deposits)`.
-    pub fn step(&mut self) -> (Vec<(GenerationalId, String)>, Vec<(GenerationalId, i32)>) {
+    pub fn step(&mut self) -> SlaveStepResult {
         let mut spawns = Vec::new();
         let mut deposits = Vec::new();
         for entry in self.miners.values_mut() {
