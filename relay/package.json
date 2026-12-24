@@ -1,0 +1,14 @@
+{
+  "name": "red-alert-web-relay",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-dependency multi-protocol (WebSocket/HTTP/TCP/UDP) deterministic RTS lockstep relay for Red Alert Web",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test rooms.test.mjs"
+  }
+}
