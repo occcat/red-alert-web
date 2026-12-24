@@ -1,0 +1,24 @@
+[package]
+name = "ra-qa"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "3-arch bit-parity verifier, 149+ real campaign golden-trace runner, and WeCanRemote benchmark CLI"
+
+[dependencies]
+ra-app.workspace = true
+ra-audio.workspace = true
+ra-cas.workspace = true
+ra-core.workspace = true
+ra-formats.workspace = true
+ra-ini.workspace = true
+ra-lua.workspace = true
+ra-net.workspace = true
+ra-path.workspace = true
+ra-render.workspace = true
+ra-sim.workspace = true
+serde = { workspace = true, features = ["std"] }
+serde_json.workspace = true
+
+[lints]
+workspace = true

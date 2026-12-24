@@ -1,0 +1,13 @@
+[package]
+name = "ra-wasm-rng"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic zero-import getrandom custom backend shim for wasm32-unknown-unknown"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["custom"] }
+getrandom_04 = { package = "getrandom", version = "0.4" }
+
+[lints]
+workspace = true

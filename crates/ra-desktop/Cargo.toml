@@ -1,0 +1,39 @@
+[package]
+name = "ra-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "64-bit native Windows/macOS/Linux client (winit + wgpu DX12/Vulkan/Metal + cpal + OS-conditional notify)"
+
+[features]
+default = []
+gui = ["dep:wgpu", "dep:pollster", "dep:cpal", "dep:winit", "dep:notify"]
+
+[dependencies]
+bytemuck.workspace = true
+ra-app.workspace = true
+ra-audio.workspace = true
+ra-cas.workspace = true
+ra-core.workspace = true
+ra-net.workspace = true
+ra-render.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+cpal = { version = "0.18", optional = true }
+pollster = { version = "1", optional = true }
+wgpu = { version = "30", default-features = false, features = ["std", "dx12", "metal", "vulkan", "wgsl"], optional = true }
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["rwh_06"], optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+notify = { version = "9", default-features = false, features = ["macos_kqueue"], optional = true }
+
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+notify = { version = "9", default-features = false, optional = true }
+
+[lints]
+workspace = true

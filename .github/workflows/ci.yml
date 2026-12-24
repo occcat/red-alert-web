@@ -4,17 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       lint:
-        description: 存在 Cargo.toml 时运行 rustfmt 排版与 clippy 告警检查（约增加 10–30 秒）
+        description: 运行 rustfmt 排版与原生/wasm32 clippy 告警检查（约增加 10–30 秒）
         type: boolean
         default: true
         required: false
       desktop:
-        description: 存在 Cargo.toml 时在独立 Linux 作业中检查并测试 64 位桌面端（约 1–2 分钟）
+        description: 在独立 Linux 作业中检查并测试启用 GUI 依赖的 64 位桌面端（约 1–2 分钟）
         type: boolean
         default: true
         required: false
       build_wasm:
-        description: 快速检查通过且存在 Cargo.toml 时，编译纯 Rust wasm32-unknown-unknown 产物并校验契约（约 1–2 分钟）
+        description: 快速检查通过后，运行 tools/build_engine.py 编译纯 Rust Wasm（生产与 QA）并校验契约（约 1–2 分钟）
         type: boolean
         default: false
         required: false
@@ -28,7 +28,7 @@ permissions:
   contents: read
 
 env:
-  # 引入 rust-toolchain.toml 后与其中的 channel 保持一致，快速检查会自动核对。
+  # 与 rust-toolchain.toml 中的 channel 保持一致，快速检查会自动核对。
   RUST_TOOLCHAIN: '1.96.1'
 
 jobs:
@@ -40,10 +40,6 @@ jobs:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(inputs.os_matrix && '["ubuntu-24.04", "macos-15", "windows-2025"]' || '["ubuntu-24.04"]') }}
-    outputs:
-      has_cargo: ${{ steps.detect.outputs.has_cargo }}
-      has_desktop: ${{ steps.detect.outputs.has_desktop }}
-      has_wasm: ${{ steps.detect.outputs.has_wasm }}
     defaults:
       run:
         # Windows 默认使用 PowerShell，统一为 bash 以便三平台共用命令。
@@ -57,24 +53,17 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: 检测工作区构建阶段
-        id: detect
-        run: |
-          if [ -f Cargo.toml ]; then
-            echo "has_cargo=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_cargo=false" >> "$GITHUB_OUTPUT"
-          fi
-          if [ -d crates/ra-desktop ]; then
-            echo "has_desktop=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_desktop=false" >> "$GITHUB_OUTPUT"
-          fi
-          if [ -d crates/ra-wasm ]; then
-            echo "has_wasm=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_wasm=false" >> "$GITHUB_OUTPUT"
-          fi
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      # 只缓存第三方依赖，工作区自身的 crate 每次重新编译。
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: 核对 Rust 工具链版本与 rust-toolchain.toml 一致
+        run: grep -F "channel = \"$RUST_TOOLCHAIN\"" rust-toolchain.toml
 
       - name: 检查忽略规则与禁止入库资产扩展名
         run: |
@@ -195,50 +184,31 @@ jobs:
           print(f"Verified {len(md_files)} Markdown files and {len(required)} required governance paths.")
           PY
 
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
-        if: ${{ !cancelled() && steps.detect.outputs.has_cargo == 'true' }}
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          components: rustfmt, clippy
-          targets: wasm32-unknown-unknown
-
-      # 只缓存第三方依赖，工作区自身的 crate 每次重新编译。
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: ${{ !cancelled() && steps.detect.outputs.has_cargo == 'true' }}
-
-      - name: 核对 Rust 工具链版本一致
-        if: ${{ !cancelled() && steps.detect.outputs.has_cargo == 'true' }}
-        run: |
-          if [ -f rust-toolchain.toml ]; then
-            grep -F "channel = \"$RUST_TOOLCHAIN\"" rust-toolchain.toml
-          fi
+      - name: 检查 Python 构建与服务工具脚本
+        if: ${{ !cancelled() }}
+        run: python -m compileall -q tools
 
       - name: 检查 Rust 排版
-        if: ${{ !cancelled() && steps.detect.outputs.has_cargo == 'true' && inputs.lint }}
+        if: ${{ !cancelled() && inputs.lint }}
         run: cargo fmt --all -- --check
 
-      - name: 检查 Rust 工作区 clippy
-        if: ${{ !cancelled() && steps.detect.outputs.has_cargo == 'true' && inputs.lint }}
+      - name: 检查 Rust 原生工作区 clippy
+        if: ${{ !cancelled() && inputs.lint }}
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: 检查 Rust wasm32 目标 clippy（生产与 QA）
+        if: ${{ !cancelled() && inputs.lint }}
         run: |
-          if [ "${{ steps.detect.outputs.has_desktop }}" = "true" ]; then
-            cargo clippy --workspace --exclude ra-desktop --all-targets --locked -- -D warnings
-          else
-            cargo clippy --workspace --all-targets --locked -- -D warnings
-          fi
+          cargo clippy -p ra-wasm --target wasm32-unknown-unknown --locked -- -D warnings
+          cargo clippy -p ra-wasm --target wasm32-unknown-unknown --features qa --locked -- -D warnings
 
       - name: 运行 Rust 工作区单元测试
-        if: ${{ !cancelled() && steps.detect.outputs.has_cargo == 'true' }}
-        run: |
-          if [ "${{ steps.detect.outputs.has_desktop }}" = "true" ]; then
-            cargo test --workspace --exclude ra-desktop --locked
-          else
-            cargo test --workspace --locked
-          fi
+        if: ${{ !cancelled() }}
+        run: cargo test --workspace --locked
 
   desktop:
-    name: 64 位桌面端检查
-    needs: checks
-    if: ${{ inputs.desktop && needs.checks.outputs.has_cargo == 'true' && needs.checks.outputs.has_desktop == 'true' }}
+    name: 64 位桌面端检查（GUI 后端）
+    if: inputs.desktop
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -254,23 +224,26 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: 检查桌面端 clippy
+      - name: 检查桌面端 GUI clippy
         if: inputs.lint
-        run: cargo clippy -p ra-desktop --all-targets --locked -- -D warnings
-      - name: 运行桌面端单元测试
+        run: cargo clippy -p ra-desktop --features gui --all-targets --locked -- -D warnings
+      - name: 运行桌面端 GUI 单元测试
         if: ${{ !cancelled() }}
-        run: cargo test -p ra-desktop --locked
+        run: cargo test -p ra-desktop --features gui --locked
 
   wasm:
-    name: 纯 Rust Wasm 产物检查
+    name: 纯 Rust Wasm 产物构建与契约校验
     needs: checks
-    if: ${{ inputs.build_wasm && needs.checks.outputs.has_cargo == 'true' && needs.checks.outputs.has_wasm == 'true' }}
+    if: inputs.build_wasm
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -279,8 +252,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: 核对 Cargo.lock 与 wasm32 依赖
         run: cargo fetch --locked --target wasm32-unknown-unknown
-      - name: 检查 wasm32 目标 clippy
-        if: inputs.lint
-        run: cargo clippy -p ra-wasm --target wasm32-unknown-unknown --locked -- -D warnings
-      - name: 构建纯 Rust Wasm Release 产物
-        run: cargo build -p ra-wasm --target wasm32-unknown-unknown --release --locked
+      - name: 构建纯 Rust Wasm（生产与 QA）并检查桌面端
+        run: python tools/build_engine.py --release --qa --desktop-check
+      - name: 校验 Wasm 产物与工作区干净
+        run: |
+          test -s dist/ra_web.wasm
+          test -s target/qa/ra_qa.wasm
+          test -s target/qa/qa.cjs
+          git diff --exit-code

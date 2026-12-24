@@ -1,0 +1,32 @@
+[package]
+name = "ra-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "100% pure-Rust wasm32-unknown-unknown cdylib boundary (zero Emscripten / zero wasm-bindgen)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+qa = []
+
+[dependencies]
+ra-app.workspace = true
+ra-audio.workspace = true
+ra-cas.workspace = true
+ra-core.workspace = true
+ra-formats.workspace = true
+ra-ini.workspace = true
+ra-lua.workspace = true
+ra-net.workspace = true
+ra-path.workspace = true
+ra-render.workspace = true
+ra-sim.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+ra-wasm-rng.workspace = true
+
+[lints]
+workspace = true

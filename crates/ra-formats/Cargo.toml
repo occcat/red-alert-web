@@ -1,0 +1,19 @@
+[package]
+name = "ra-formats"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "100% pure-Rust Westwood RA2/RoC/YR/MO binary asset decoders (MIX/PAL/SHP/TMP/VXL/HVA/CSF/AUD/MAP)"
+
+[dependencies]
+base64.workspace = true
+bytemuck.workspace = true
+crc32fast.workspace = true
+flate2.workspace = true
+ra-core.workspace = true
+ruzstd.workspace = true
+serde = { workspace = true, features = ["std"] }
+serde_json.workspace = true
+
+[lints]
+workspace = true

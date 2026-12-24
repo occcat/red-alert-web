@@ -1,0 +1,82 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ra-wasm-rng",
+    "crates/ra-core",
+    "crates/ra-formats",
+    "crates/ra-cas",
+    "crates/ra-ini",
+    "crates/ra-path",
+    "crates/ra-sim",
+    "crates/ra-lua",
+    "crates/ra-render",
+    "crates/ra-audio",
+    "crates/ra-net",
+    "crates/ra-app",
+    "crates/ra-desktop",
+    "crates/ra-wasm",
+    "crates/ra-qa",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/occcat/red-alert-web"
+
+[workspace.dependencies]
+arc-swap = "1.9"
+base64 = "0.22"
+bytemuck = { version = "1.25", default-features = false, features = ["derive", "min_const_generics"] }
+crc32fast = "1.5"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["fast"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+hex = "0.4"
+piccolo = { version = "0.3.3", default-features = false }
+ruzstd = { version = "0.9", default-features = false, features = ["std", "hash"] }
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+serde_json = "1.0"
+sha2 = "0.10"
+
+ra-wasm-rng = { path = "crates/ra-wasm-rng" }
+ra-core = { path = "crates/ra-core" }
+ra-formats = { path = "crates/ra-formats" }
+ra-cas = { path = "crates/ra-cas" }
+ra-ini = { path = "crates/ra-ini" }
+ra-path = { path = "crates/ra-path" }
+ra-sim = { path = "crates/ra-sim" }
+ra-lua = { path = "crates/ra-lua" }
+ra-render = { path = "crates/ra-render" }
+ra-audio = { path = "crates/ra-audio" }
+ra-net = { path = "crates/ra-net" }
+ra-app = { path = "crates/ra-app" }
+ra-desktop = { path = "crates/ra-desktop" }
+ra-wasm = { path = "crates/ra-wasm" }
+ra-qa = { path = "crates/ra-qa" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+unused_must_use = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+mem_forget = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+[profile.wasm-size]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

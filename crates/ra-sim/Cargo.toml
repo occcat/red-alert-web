@@ -1,0 +1,15 @@
+[package]
+name = "ra-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "64-byte aligned deterministic SoA ECS, 11 inline locomotors, Ares/Phobos native semantics, and 6-factory economy"
+
+[dependencies]
+bytemuck.workspace = true
+ra-core.workspace = true
+ra-ini.workspace = true
+ra-path.workspace = true
+
+[lints]
+workspace = true

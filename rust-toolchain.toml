@@ -1,0 +1,5 @@
+# 固定编译、格式化与 lint 工具链，保证本机、远程游戏电脑与手动 CI 结果一致。
+[toolchain]
+channel = "1.96.1"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]

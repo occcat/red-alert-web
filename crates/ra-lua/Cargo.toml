@@ -1,0 +1,20 @@
+[package]
+name = "ra-lua"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Sandboxed piccolo Lua 5.4 host, chunked INI-to-Lua campaign transpiler, tick-boundary hot reload, and pure-Lua Mod DSL"
+
+[dependencies]
+piccolo.workspace = true
+ra-cas.workspace = true
+ra-core.workspace = true
+ra-ini.workspace = true
+serde = { workspace = true, features = ["std"] }
+serde_json.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+ra-wasm-rng.workspace = true
+
+[lints]
+workspace = true
