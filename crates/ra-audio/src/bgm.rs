@@ -133,7 +133,8 @@ impl BgmController {
     /// Sets BGM volume clamped to `[0.0, 1.0]`.
     pub fn set_volume(&mut self, volume: f32) {
         self.volume = volume.clamp(0.0, 1.0);
-        self.pending_commands.push(BgmCommand::SetVolume(self.volume));
+        self.pending_commands
+            .push(BgmCommand::SetVolume(self.volume));
     }
 
     #[inline]

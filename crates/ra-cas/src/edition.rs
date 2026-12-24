@@ -79,10 +79,11 @@ impl EditionManifest {
 
     /// Inserts or replaces an asset binding after Layer-1 path sanitization.
     pub fn insert_entry(&mut self, mut entry: EditionAssetEntry) -> CasResult<()> {
-        let clean = sanitize_vfs_path(&entry.logical_path).map_err(|e| CasError::PathViolation {
-            path: entry.logical_path.clone(),
-            reason: e.to_string(),
-        })?;
+        let clean =
+            sanitize_vfs_path(&entry.logical_path).map_err(|e| CasError::PathViolation {
+                path: entry.logical_path.clone(),
+                reason: e.to_string(),
+            })?;
         entry.logical_path = clean.clone();
         self.entries.insert(clean, entry);
         Ok(())
