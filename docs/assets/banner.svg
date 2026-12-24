@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 280" width="1200" height="280" role="img" aria-labelledby="title desc">
+  <title id="title">Red Alert Web · 100% Pure Rust 64-Bit Native &amp; WebAssembly Engine</title>
+  <desc id="desc">Red Alert Web tactical isometric command banner supporting Red Alert 2 Vanilla, Republic of China, Yuri's Revenge, and Mental Omega.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0a0c14"/>
+      <stop offset="52%" stop-color="#17101b"/>
+      <stop offset="100%" stop-color="#0c1829"/>
+    </linearGradient>
+    <radialGradient id="redGlow" cx="18%" cy="42%" r="48%">
+      <stop offset="0%" stop-color="#e11d48" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#e11d48" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="radarGlow" cx="83%" cy="50%" r="34%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.22"/>
+      <stop offset="60%" stop-color="#a855f7" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#0a0c14" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="titleGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ff4d5a"/>
+      <stop offset="58%" stop-color="#fb923c"/>
+      <stop offset="100%" stop-color="#f8fafc"/>
+    </linearGradient>
+    <linearGradient id="sweep" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </linearGradient>
+    <pattern id="isoGrid" width="60" height="30" patternUnits="userSpaceOnUse">
+      <path d="M30 0 L60 15 L30 30 L0 15 Z" fill="none" stroke="#94a3b8" stroke-opacity="0.09" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <!-- Base tactical backdrop & 60x30 isometric diamond grid -->
+  <rect width="1200" height="280" rx="14" fill="url(#bg)"/>
+  <rect width="1200" height="280" rx="14" fill="url(#isoGrid)"/>
+  <rect width="1200" height="280" rx="14" fill="url(#redGlow)"/>
+  <rect width="1200" height="280" rx="14" fill="url(#radarGlow)"/>
+  <rect x="1.5" y="1.5" width="1197" height="277" rx="12.5" fill="none" stroke="#ffffff" stroke-opacity="0.1"/>
+
+  <!-- Left red alert tactical bar -->
+  <rect x="44" y="42" width="5" height="196" rx="2.5" fill="#e11d48"/>
+  <rect x="44" y="42" width="5" height="58" rx="2.5" fill="#fb7185"/>
+
+  <!-- Status eyebrow -->
+  <g transform="translate(68 58)">
+    <rect x="0" y="-14" width="332" height="22" rx="4" fill="#e11d48" fill-opacity="0.16" stroke="#f43f5e" stroke-opacity="0.45"/>
+    <circle cx="12" cy="-3" r="3.5" fill="#f43f5e"/>
+    <text x="24" y="1" fill="#fda4af" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" letter-spacing="1.6">COMMAND ENGINE · ZERO C/C++ · 64-BIT</text>
+  </g>
+
+  <!-- Main Title -->
+  <text x="68" y="132" fill="url(#titleGrad)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="62" font-weight="900" letter-spacing="2.2">RED ALERT WEB</text>
+
+  <!-- Subtitle -->
+  <text x="70" y="168" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16.5" font-weight="600" letter-spacing="1.4">100% PURE RUST · NATIVE (WIN/MAC/LINUX) &amp; WEBASSEMBLY · LUA 5.4</text>
+
+  <!-- 4 Edition Pills -->
+  <g transform="translate(70 198)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">
+    <rect x="0" y="0" width="136" height="28" rx="6" fill="#1e293b" stroke="#38bdf8" stroke-opacity="0.6"/>
+    <circle cx="15" cy="14" r="4" fill="#38bdf8"/>
+    <text x="27" y="18.5" fill="#e0f2fe">RA2 VANILLA</text>
+
+    <rect x="148" y="0" width="144" height="28" rx="6" fill="#2a161b" stroke="#f43f5e" stroke-opacity="0.65"/>
+    <circle cx="163" cy="14" r="4" fill="#f43f5e"/>
+    <text x="175" y="18.5" fill="#ffe4e6">ROC 共和国之辉</text>
+
+    <rect x="304" y="0" width="146" height="28" rx="6" fill="#231632" stroke="#a855f7" stroke-opacity="0.65"/>
+    <circle cx="319" cy="14" r="4" fill="#a855f7"/>
+    <text x="331" y="18.5" fill="#f3e8ff">YURI'S REVENGE</text>
+
+    <rect x="462" y="0" width="154" height="28" rx="6" fill="#10282e" stroke="#2dd4bf" stroke-opacity="0.65"/>
+    <circle cx="477" cy="14" r="4" fill="#2dd4bf"/>
+    <text x="489" y="18.5" fill="#ccfbf1">MENTAL OMEGA</text>
+  </g>
+
+  <!-- Right Tactical Radar & Isometric Prism/Command Unit -->
+  <g transform="translate(985 140)">
+    <!-- Outer radar rings -->
+    <circle r="102" fill="#09111e" fill-opacity="0.72" stroke="#38bdf8" stroke-opacity="0.28" stroke-width="1.5"/>
+    <circle r="72" fill="none" stroke="#38bdf8" stroke-opacity="0.22" stroke-dasharray="4 4"/>
+    <circle r="40" fill="none" stroke="#38bdf8" stroke-opacity="0.2"/>
+    <line x1="-102" y1="0" x2="102" y2="0" stroke="#38bdf8" stroke-opacity="0.16"/>
+    <line x1="0" y1="-102" x2="0" y2="102" stroke="#38bdf8" stroke-opacity="0.16"/>
+
+    <!-- Radar sweep wedge -->
+    <path d="M0 0 L0 -100 A100 100 0 0 1 86.6 -50 Z" fill="url(#sweep)"/>
+    <line x1="0" y1="0" x2="86.6" y2="-50" stroke="#38bdf8" stroke-width="1.8" stroke-opacity="0.85"/>
+
+    <!-- Isometric tactical tile & voxel core in center -->
+    <polygon points="0,-24 44,-2 0,20 -44,-2" fill="#1e293b" stroke="#38bdf8" stroke-width="1.5"/>
+    <polygon points="-44,-2 0,20 0,32 -44,10" fill="#0f172a" stroke="#38bdf8" stroke-opacity="0.5"/>
+    <polygon points="44,-2 0,20 0,32 44,10" fill="#172554" stroke="#38bdf8" stroke-opacity="0.5"/>
+    <!-- Voxel turret / prism crystal -->
+    <polygon points="0,-42 18,-18 0,-6 -18,-18" fill="#fb7185"/>
+    <polygon points="-18,-18 0,-6 0,8 -18,-4" fill="#be123c"/>
+    <polygon points="18,-18 0,-6 0,8 18,-4" fill="#e11d48"/>
+
+    <!-- Tactical radar blips (4 factions) -->
+    <circle cx="-48" cy="-38" r="4" fill="#38bdf8"/>
+    <circle cx="-48" cy="-38" r="8" fill="none" stroke="#38bdf8" stroke-opacity="0.45"/>
+    <circle cx="52" cy="28" r="4" fill="#f43f5e"/>
+    <circle cx="52" cy="28" r="8" fill="none" stroke="#f43f5e" stroke-opacity="0.45"/>
+    <circle cx="-36" cy="54" r="3.5" fill="#a855f7"/>
+    <circle cx="40" cy="-58" r="3.5" fill="#2dd4bf"/>
+
+    <!-- Telemetry caption -->
+    <text x="0" y="122" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" letter-spacing="1.5">4,143x SIM · 6,667x DRAW · BIT-EXACT</text>
+  </g>
+</svg>

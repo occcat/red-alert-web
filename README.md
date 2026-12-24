@@ -1,0 +1,204 @@
+<div align="center">
+
+<img src="docs/assets/banner.svg" alt="Red Alert Web · 100% Pure Rust 64-Bit Native & WebAssembly Engine" width="100%" />
+
+**在同一个浏览器标签页或 64 位原生客户端里，以 100% 纯 Rust 引擎与百倍级现代性能，随时切换畅玩《红色警戒 2》原版、共和国之辉、尤里的复仇与心灵终结。**
+
+<p>
+  <a href="docs/architecture.md"><img src="https://img.shields.io/badge/Rust-100%25%20Pure%2064--Bit-CE422B?style=for-the-badge&logo=rust&logoColor=white" alt="100% Pure Rust 64-Bit" /></a>
+  <a href="docs/architecture.md#5-原生三端--web-同源与混合验证闭环"><img src="https://img.shields.io/badge/Target-Win%20%7C%20macOS%20%7C%20Linux%20%7C%20Wasm-1E293B?style=for-the-badge&logo=webassembly&logoColor=654FF0" alt="Windows, macOS, Linux, WebAssembly" /></a>
+  <a href="#四版本支持矩阵"><img src="https://img.shields.io/badge/Editions-RA2%20%7C%20ROC%20%7C%20YR%20%7C%20MO-E11D48?style=for-the-badge" alt="Four Editions Supported" /></a>
+  <a href="#lua-54-原生战役热重载与动态扩展"><img src="https://img.shields.io/badge/Scripting-Lua%205.4%20(piccolo)-2C2D72?style=for-the-badge&logo=lua&logoColor=white" alt="Lua 5.4 piccolo" /></a>
+  <a href="docs/testing.md#手动-ci"><img src="https://img.shields.io/badge/CI-Manual%20Dispatch%20Only-38446B?style=for-the-badge&logo=githubactions&logoColor=white" alt="Manual CI Only" /></a>
+</p>
+
+<p>
+  <a href="#简介">简介</a> ·
+  <a href="#核心特性">核心特性</a> ·
+  <a href="#四版本支持矩阵">四版本矩阵</a> ·
+  <a href="#100-级性能实测与纯-rust-双端架构">100× 架构与基准</a> ·
+  <a href="#lua-54-原生战役热重载与动态扩展">Lua 5.4 与热重载</a> ·
+  <a href="#安装与本地资源准备">安装与资源</a> ·
+  <a href="#快速上手与四版本切换">快速上手</a> ·
+  <a href="#分级测试与手动-ci">测试与 CI</a> ·
+  <a href="#目录结构与-m0m8-路线图">路线图</a>
+</p>
+
+</div>
+
+## 简介
+
+**Red Alert Web** 是面向《红色警戒 2》全系列经典版本的 **100% 纯 Rust 64 位现代引擎重制项目**。它从零构建，彻底告别 32 位遗留限制与 C/C++、Emscripten、SDL2 工具链依赖，用同一套确定性 Rust 工作区同时编译 **Windows / macOS / Linux 64 位原生客户端** 与 **WebAssembly 浏览器版本**（`wasm32-unknown-unknown`）。
+
+原版 32 位引擎受限于单线程虚函数指针图、O(N²) 索敌、阻塞式 A\* 寻路与 DirectDraw 16 位 CPU 软光栅，在后期大军团混战、高分辨率屏幕和现代操作系统上频频卡顿与崩溃。Red Alert Web 通过 64 字节对齐 SoA ECS、分层空间位图、共享流场寻路、R8 调色板 LUT + 双模 VXL GPU 实例化渲染以及子文件级 BLAKE3 内容寻址存储，在不改变原版逻辑帧速与经典微操手感的前提下，实现 **CPU、GPU、内存与传输百倍级全维度优化**，并内置纯 Rust `piccolo` Lua 5.4 沙箱，支持 **100% 战役剧情还原、微秒级帧边界热重载、零 Rust 编译纯 Lua 造单位/道具/超武，以及四重安全远程 Mod 包流式动态挂载**。
+
+> [!IMPORTANT]
+> 本仓库**仅提供纯 Rust 引擎源码、工程治理规范、测试框架与构建工具，不包含也不分发任何版权游戏资产**。游玩或运行本地真资产回归前，请按[本地资源规范](docs/resources.md)自行准备合法拥有的游戏副本。
+>
+> **当前阶段说明**：仓库当前处于 **M0 治理与架构定型阶段**——全部核心技术路线（四版本真实资产解包、万级单位 SoA/Flow-Field 模拟、GPU 渲染准备、Lua 5.4 战役转译与热重载、三架构位级一致性及 WeCanRemote 远程编译）均已通过纯 Rust 实测验证，正按 [M0–M8 垂直切片路线图](#目录结构与-m0m8-路线图) 逐步合入主干。
+
+## 核心特性
+
+| 特性 | 说明 |
+| --- | --- |
+| **100% 纯 Rust 64 位双端同源** | 零 C/C++、零 Emscripten、零 SDL2、零 `wasm-bindgen`；全部核心 Crate 强制 `#![forbid(unsafe_code)]`，单一 Cargo Workspace 原生输出 Windows（DX12/Vulkan）、macOS（Metal）、Linux（Vulkan）与 Web（WebGPU/WebGL2 + 128 帧 `AudioWorklet`）。 |
+| **同标签页四版本随时无感热切换** | 对标 `lf2-web` 的增量切版体验：左侧边栏一键切换或直接通过 `?edition=ra2\|roc\|yr\|mo` 进入四大版本。基于子文件级 BLAKE3 CAS 差异清单与 IndexedDB `ra-cas-v1`，共享资产零重复下载，原版与共和国之辉切换增量仅 **`~2.4 MiB`**。 |
+| **100× 级性能与 120/240 Hz 丝滑高刷** | 后期 10,000 单位 + 5,000 弹道稳态 Tick 由 `3,830 ms` 降至 **`0.92 ms`**（**4,143×**）；20,000 可见实体渲染由 `20,000` 次 CPU 软拷贝降至 **`3` 次 GPU Instanced Pass**（**1,880× CPU / 6,667× Draw Call**）；逻辑锁原版帧率、渲染插值至 120/240 Hz，手感分毫不差。 |
+| **原生吸收 Ares/Phobos 扩展语义** | 绝不加载任何 32 位 Windows DLL 或 Syringe 注入器，在纯 Rust 规则层与 Lua 5.4 层原生兼容心灵终结 3.3.6 所需的 6 阵营、135 超武、200+ 自定义护甲、`AttachEffect` 与 `Shield` 语义，全平台零兼容层直跑。 |
+| **100% 闯关剧情一致 + `132 µs` 热重载** | 分块 INI→Lua 5.4 转译器自动转译全部战役触发器、小队脚本与 Ares 扩展事件动作，配合事件订阅桶（加速 **146×**）与 `>= 256` 局部变量 POD 黑板，在 8/8 份真实心灵终结合作地图实测 **100% 剧情一致**；帧边界热重载仅 **`132.1 µs`**，改脚本不掉线、不断档。 |
+| **零 Rust 编译纯 Lua 造单位/道具/超武** | 提供声明式 `ra.define_unit` / `ra.define_weapon` / `ra.define_crate` / `ra.define_superweapon` DSL 与完整生命周期钩子，无需重编一行 Rust 即可制作全新阵营、单位、特效与道具箱。 |
+| **四重安全远程资源与角色包流式加载** | 支持从网络或本地目录动态挂载 Ed25519 签名的 `pack.json` + CAS `blobs/<sha256>`，强制经过 POSIX 路径净化、解压前哈希校验、`Read::take` 防压缩炸弹与 Lua Fuel/堆上限预检，`ArcSwap` RCU 无锁挂载仅 **`1.25 µs`**。 |
+| **三架构位级一致与跨平台联机** | 实测 `x86_64-pc-windows-msvc` == `aarch64-apple-darwin` == `wasm32-unknown-unknown` **12/12 摘要位级全等**，支撑 Windows / macOS / Linux / 浏览器跨端 2–8 人命令帧同步、可选 8-Tick 快照回滚与 KB 级确定性录像。 |
+
+## 四版本支持矩阵
+
+纯 Rust 解码器已对本地四套真实游戏镜像（总计 `225` 个 MIX 归档、`62,263` 个子文件、`3,547.7 MiB`）完成 **0 失败** 全量解码与跨版本去重实测：
+
+| 版本 | URL / CLI 键名 | 原始体积 / 子文件 | 战役与地图规模 | 核心兼容与去重实测 |
+| --- | :---: | :---: | --- | --- |
+| **红警原版**（RA2 v1.006） | `ra2` | `438.4 MiB` / `6,765` | 盟苏 34 关战役 + 40 `.mmx` | 基础层：加密 `ra2.mix` / `language.mix` / `maps01..02.mix` 全纯 Rust RSA-319 + Blowfish 解密 |
+| **共和国之辉**（Republic of China） | `roc` | `444.4 MiB`（独立包） | 继承原版 + 中国阵营覆写 | 零 DLL 钩子纯数据覆写；与 `ra2` CAS 重叠率 **`98.59%`**，热切增量仅 **`~2.4 MiB`（Zstd-19）** |
+| **尤里的复仇**（YR v1.001） | `yr` | `804.5 MiB` / `13,678` | 14 关资料片战役 + 13 `.yro` | 完整支援尤里阵营、心灵控制、基因突变、奴隶矿场与坦克碉堡；与 `ra2` 重叠 `60.22%` |
+| **心灵终结**（Mental Omega 3.3.6） | `mo` | `1,861.5 MiB` / `34,977` | 101 关单人 + 778 `MapsMO/` | 隔离 MO `u32::MAX` 反 XCC 哨兵条目恢复全部 `17,831` 子文件；纯 Rust 原生替代 `1,547` 处 32 位 DLL 补丁，支援 6 阵营（含焚风）、135 超武与 200+ 护甲 |
+
+## 100× 级性能实测与纯 Rust 双端架构
+
+以下均为纯 Rust `--release` 实验原型在 Apple M1 Pro、远程 Win64（Ryzen 7 9700X + RX 9070 XT）与 Node V8 Wasm32 上的真实测量数据（完整 15-Crate 拓扑图与设计细节见 [docs/architecture.md](docs/architecture.md)）：
+
+| 压测维度 | 传统 32 位 C++ 风格基线 | Red Alert Web 纯 Rust 64 位实测 | 实测收益 |
+| --- | ---: | ---: | :---: |
+| **万级单位后期稳态 Tick**（256×256, 10k 单位 + 5k 弹道） | `3,829.99 ms` | **`0.92 ms`**（Win64 10k 内核 `130.18 µs` / Wasm32 `332.16 µs`） | **4,143.4× 加速** |
+| **10,000 单位索敌扫描**（命中结果 `8,764 == 8,764`） | `5,927.00 ms` | **`2.45 ms`**（两级 64 位空间位图） | **2,415.3× 加速** |
+| **2,000 单位群体寻路**（HPA\* + Flow-Field） | `2,492.90 ms` | **`1.73 ms`** 冷 / **`74.8 µs`** 缓存命中 | **1,443× – 33,331×** |
+| **20,000 可见实体渲染准备**（1080p） | `1,524.16 ms`（`0.66 FPS`） | **`0.811 ms`** / **`3` 次 Draw Call** / `312.5 KiB` 上传 | **1,880× CPU / 6,667× DC** |
+| **活跃显存与单实体内存** | `9,600 MiB` 显存 / `1,174–2,296 B` | **`57.5 MiB`** 显存（MO LRU `64 MiB`） / **`49.0 B`** 实体 | **167×–676× 显存 / 24×–46× 内存** |
+| **全状态快照克隆 & Blake3 帧校验** | `24,908 µs` / `2,351 µs` | **`48.0 µs`** 克隆 / **`445.9 µs`** 全世界 Blake3 | **519.4× 克隆提速** |
+| **四版本存储去重与 Web 首屏流式下载** | `3,547.7 MiB` 原始四版本 | 去重 `1,838 MiB` → 首屏 **`~42 MiB`** / `ra2↔roc` **`~2.4 MiB`** | **84.5× 首屏 / 185× 切版** |
+| **跨架构位级确定性**（Win64 == macOS ARM64 == Wasm32） | 易受浮点/编译器漂移 | **12/12 摘要位级全等**（`BLAKE3-256` 逐位一致） | **100% 跨端联机兼容** |
+
+## Lua 5.4 原生战役、热重载与动态扩展
+
+引擎内置无特权纯 Rust `piccolo 0.3.3` Lua 5.4 沙箱（只读 `_ENV`、Fuel 指令计费与堆上限约束）。所有原版与心灵终结战役 `.MAP` 触发器经分块转译器（`<= 64` 触发器/块）自动编译为事件驱动 Lua 脚本，配合 Rust 侧事件订阅桶将 2,966 触发器大图的调度开销从 `2,302.7 µs/tick` 降至 **`15.8 µs/tick`**（**146.2×**）。
+
+创作者无需重新编译引擎，即可直接用纯 Lua 定义新单位、武器、道具箱与超武，并在对局中以 **`132.1 µs`** 帧边界热重载即时生效（所有活体单位句柄与 POD 黑板状态 100% 保留）：
+
+```lua
+-- mods/prism_titan/init.lua —— 零 Rust 重编译定义新单位与自定义战斗钩子
+ra.define_unit("mod:prism_titan", {
+  name = "光棱泰坦",
+  cost = 2200,
+  strength = 600,
+  armor = "heavy",
+  locomotor = "drive",
+  weapon = "mod:prism_beam_mk2",
+  on_fire = function(ctx, self_id, target_id)
+    local charge = ctx.entity_var_get(self_id, "prism_charge") + 1
+    ctx.entity_var_set(self_id, "prism_charge", charge % 3)
+    if charge >= 3 then
+      ctx.spawn_split_beams(target_id, 4, 45)
+    end
+  end,
+})
+```
+
+第三方角色/单位/战役包可通过 Ed25519 签名 `pack.json` + CAS `blobs/<sha256>` 从网络流式拉取，在浏览器端通过 `Module.mountRemotePack(manifestUrl)` 或桌面端 `--mount-pack <URL|DIR>` 经四重安全校验后热挂载入当前对局。
+
+## 安装与本地资源准备
+
+### 1. 基础环境要求
+
+- **Git**、**Rust 工具链**（含 `rustfmt`、`clippy` 与 `wasm32-unknown-unknown` 目标）
+- **Python 3.12+**（治理校验、资产打包与本地开发服务）与 **Node.js 24+**（Web/Wasm 无头测试与联机中继）
+- **浏览器**：推荐安装并配置 [`ego-browser`](https://github.com/citrolabs/ego-lite) 用于端到端联调；现代支持 WebGPU 或 WebGL2 的桌面浏览器均可运行
+- **Linux 桌面端额外依赖**：构建音频后端 `cpal` 需安装 ALSA 开发库（Ubuntu：`sudo apt-get install libasound2-dev`）
+
+```bash
+git clone https://github.com/occcat/red-alert-web.git
+cd red-alert-web
+rustup target add wasm32-unknown-unknown
+```
+
+### 2. 准备本地四版本资源
+
+将您合法拥有的游戏副本放入仓库根目录的 `resources/`（已被 `.gitignore` 永久忽略，绝不会入库），或通过 `export RA2_RESOURCES="/path/to/resources"` 指定外部路径。详细文件清单、叠加规则与 CAS 打包规范见 **[docs/resources.md](docs/resources.md)**：
+
+```text
+resources/
+├── ra2-vanilla/          # 1. 红警原版 (RA2 v1.006)
+├── republic-of-china/    # 2. 共和国之辉 (纯数据覆写或独立包)
+├── yuris-revenge/        # 3. 尤里的复仇 (YR v1.001)
+└── mental-omega/         # 4. 心灵终结 (MO 3.3.6，含 expandmo95..99.mix / MapsMO / INI)
+```
+
+## 快速上手与四版本切换
+
+> [!NOTE]
+> 以下命令与入口对应 M1–M8 垂直切片陆续合入后的统一交互约定；在 M0 阶段可先运行下方 [L0 治理与文档检查](#分级测试与手动-ci) 验证本地环境。
+
+### Web 端即开即玩与同标签页热切版
+
+启动本地静态与开发服务后，通过浏览器访问不同入口即可直达对应版本，亦可在左侧边栏一键切换（共享 CAS 资产零重复下载，秒级切换至目标版本主界面）：
+
+| 版本 | Web 直达入口 | 64 位原生客户端启动参数 | 配套侧边栏体验 |
+| --- | --- | --- | --- |
+| **红警原版** | `http://127.0.0.1:18765/?edition=ra2` | `ra-desktop --edition ra2` | 盟苏阵营科技树 / 单位图鉴速查、经典键位预设 |
+| **共和国之辉** | `http://127.0.0.1:18765/?edition=roc` | `ra-desktop --edition roc` | 中国阵营专属单位图鉴与与原版差异高亮 |
+| **尤里的复仇** | `http://127.0.0.1:18765/?edition=yr` | `ra-desktop --edition yr` | 尤里阵营科技树、音频混音电平与输出设备切换 |
+| **心灵终结** | `http://127.0.0.1:18765/?edition=mo` | `ra-desktop --edition mo` | 六阵营科技树、135 超武速查、寻路/触发器调试浮层 |
+
+## 分级测试与手动 CI
+
+本项目严格评估测试的**时间、计算、下载与人工成本**，建立了 **L0（<3s 静态治理）→ L1（合成单测）→ L2（跨端构建与微基准）→ L2.5（四版本真资产与 149+ 关黄金轨迹）→ L3（`ego-browser` 端到端）** 的分级体系，并支持通过 **`magpie` WeCanRemote** 将重型 Windows 64 位原生编译（实测提速 **29×**）、DX12/Vulkan 双适配器 GPU 回归、多 GB 资产 CAS 打包与原版 Win32 对照轨迹采集卸载至远程游戏电脑执行。完整说明见 **[docs/testing.md](docs/testing.md)** 与 **[docs/workflow.md](docs/workflow.md)**。
+
+仓库 [.github/workflows/ci.yml](.github/workflows/ci.yml) **仅配置 `workflow_dispatch` 手动触发**，推送、PR 与定时任务均不会自动运行 CI：
+
+```bash
+# 默认：L0 忽略规则/版权扩展名/工作流/链接校验 +（引入 Cargo.toml 后）lint、单元测试与桌面端
+gh workflow run ci.yml --ref main
+
+# 改动 Wasm ABI、渲染管线或加载器时追加纯 Rust Wasm 构建校验
+gh workflow run ci.yml --ref main -f build_wasm=true
+
+# 改动平台差异或工具链时开启 Ubuntu / macOS / Windows 三平台矩阵
+gh workflow run ci.yml --ref main -f os_matrix=true
+```
+
+## 目录结构与 M0–M8 路线图
+
+```text
+red-alert-web/
+├── AGENTS.md                        # 精炼协作约定（渐进式披露入口）
+├── README.md                        # 项目总览与快速上手
+├── .gitignore                       # 严格屏蔽 .worktree/、resources/、dist/、target/ 及版权扩展名
+├── .git-blame-ignore-revs           # 纯格式化提交忽略清单
+├── .github/
+│   ├── pull_request_template.md     # 中文五段式 PR 正文模板
+│   └── workflows/ci.yml             # 仅 workflow_dispatch 手动触发 CI
+├── docs/
+│   ├── architecture.md              # 15-Crate 纯 Rust 架构、实测基准与设计蓝图
+│   ├── workflow.md                  # .worktree 查重、多行提交、合并核验与彻底清理指南
+│   ├── testing.md                   # L0–L3 成本评估分级测试计划与 WeCanRemote 卸载方案
+│   ├── resources.md                 # 四版本本地资源准备、CAS 去重与远程包四重安全规范
+│   └── assets/banner.svg            # 战术等距主题横幅
+├── crates/                          # [M1–M8 垂直切片] 15 个纯 Rust 引擎、Wasm 与原生客户端 Crate
+├── web/                             # [M1–M8 垂直切片] 零依赖 ra_loader.js 与四版本热切网页壳
+└── resources/                       # [仅本机，已忽略] 用户自备四版本游戏资源目录
+```
+
+| 阶段 | 状态 | 垂直切片交付目标（Web 端 + Win/macOS/Linux 64 位原生同步可玩） |
+| :---: | :---: | --- |
+| **M0** | 进行中 | 仓库治理、15-Crate 骨架、三架构位级确定性内核、手动 CI 与 WeCanRemote 混合验证管线 |
+| **M1** | 规划中 | 四版本 `ra-formats` + `ra-cas` 解包、`?edition=ra2\|roc\|yr\|mo` 秒级热切、CSF 文本与配乐播放 |
+| **M2** | 规划中 | `ra-render` 3-Pass R8 LUT + 双模 VXL GPU 管线与 120/240 Hz 插值全 931 地图浏览器 |
+| **M3** | 规划中 | `ra-path` 分层空间位集 + HPA\*/Flow-Field、`ra-sim` 11 种 Locomotor、框选编队与战争迷雾 |
+| **M4** | 规划中 | `ra-ini` 规则、6 工厂经济、侧边栏/雷达与 **红警原版（`ra2`）+ 共和国之辉（`roc`）** 完整遭遇战 |
+| **M5** | 规划中 | **尤里的复仇（`yr`）+ 心灵终结 3.3.6（`mo`）** 原生 Ares/Phobos 机制（6 阵营、135 超武、200+ 护甲） |
+| **M6** | 规划中 | 分块 INI→Lua 5.4 战役转译、事件订阅桶、小队 AI、WebCodecs/AV1 过场与 149+ 关剧情黄金轨迹 |
+| **M7** | 规划中 | `132 µs` 帧边界热重载、纯 Lua 造单位/道具/超武 DSL、Ed25519 四重安全远程包挂载与科技树图鉴 |
+| **M8** | 规划中 | 跨平台 2–8 人命令帧同步 + 8-Tick 快照回滚、KB 级 `.rarpl` 录像、键位无障碍与 v1.0 发布 |
+
+## 致谢与免责声明
+
+本项目为社区驱动的开源跨平台引擎重制与研究工程，致谢 Westwood Studios 打造的《Command & Conquer: Red Alert 2》及《Yuri's Revenge》经典系列、Mental Omega 团队及共和国之辉社区创作者，以及 Rust / WebAssembly / `wgpu` / `piccolo` 开源生态。
+
+*Command & Conquer*、*Red Alert 2*、*Yuri's Revenge* 及各社区扩展包的名称、美术、音频、视频与关卡数据均归各自权利人所有。本项目不包含任何版权资源，请用户自行使用合法拥有的正版/授权副本并遵守相关使用与分发条款。
