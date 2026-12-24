@@ -1,0 +1,286 @@
+name: 手动检查
+
+on:
+  workflow_dispatch:
+    inputs:
+      lint:
+        description: 存在 Cargo.toml 时运行 rustfmt 排版与 clippy 告警检查（约增加 10–30 秒）
+        type: boolean
+        default: true
+        required: false
+      desktop:
+        description: 存在 Cargo.toml 时在独立 Linux 作业中检查并测试 64 位桌面端（约 1–2 分钟）
+        type: boolean
+        default: true
+        required: false
+      build_wasm:
+        description: 快速检查通过且存在 Cargo.toml 时，编译纯 Rust wasm32-unknown-unknown 产物并校验契约（约 1–2 分钟）
+        type: boolean
+        default: false
+        required: false
+      os_matrix:
+        description: 将快速检查扩展至 macOS 和 Windows 并行运行，仅在涉及平台差异或升级工具链时开启
+        type: boolean
+        default: false
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  # 引入 rust-toolchain.toml 后与其中的 channel 保持一致，快速检查会自动核对。
+  RUST_TOOLCHAIN: '1.96.1'
+
+jobs:
+  checks:
+    name: 快速检查（${{ matrix.os }}）
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.os_matrix && '["ubuntu-24.04", "macos-15", "windows-2025"]' || '["ubuntu-24.04"]') }}
+    outputs:
+      has_cargo: ${{ steps.detect.outputs.has_cargo }}
+      has_desktop: ${{ steps.detect.outputs.has_desktop }}
+      has_wasm: ${{ steps.detect.outputs.has_wasm }}
+    defaults:
+      run:
+        # Windows 默认使用 PowerShell，统一为 bash 以便三平台共用命令。
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: 检测工作区构建阶段
+        id: detect
+        run: |
+          if [ -f Cargo.toml ]; then
+            echo "has_cargo=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_cargo=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -d crates/ra-desktop ]; then
+            echo "has_desktop=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_desktop=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -d crates/ra-wasm ]; then
+            echo "has_wasm=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_wasm=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 检查忽略规则与禁止入库资产扩展名
+        run: |
+          git ls-files --cached --ignored --exclude-standard > "$RUNNER_TEMP/ignored.txt"
+          cat "$RUNNER_TEMP/ignored.txt"
+          test ! -s "$RUNNER_TEMP/ignored.txt"
+
+          for path in \
+            .worktree/probe \
+            resources/ \
+            resources/ra2-vanilla/ra2.mix \
+            dist/ \
+            target/ \
+            ra2.mix \
+            audio.bag \
+            audio.idx \
+            intro.bik \
+            gi.shp \
+            mtnk.vxl \
+            mtnk.hva \
+            temperat.tmp \
+            ra2.csf \
+            gamemd.exe \
+            Ares.dll \
+            archive.zip \
+            pack.rar \
+            mod.7z \
+            disc.iso \
+            .env; do
+            git check-ignore -q "$path"
+          done
+
+          if git ls-files | grep -iE '\.(mix|bag|idx|bik|vqa|shp|vxl|hva|tmp|pal|csf|aud|mpr|yrm|mmx|yro|sav|exe|dll|wasm|zip|rar|7z|iso)$'; then
+            echo "检测到禁止入库的版权资产、二进制或压缩镜像文件！" >&2
+            exit 1
+          fi
+
+      - name: 检查工作流仅允许手动触发与语法合规
+        if: ${{ !cancelled() }}
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          workflows = sorted(pathlib.Path(".github/workflows").glob("*.y*ml"))
+          assert workflows, "未找到任何 GitHub Actions 工作流文件"
+
+          for wf in workflows:
+              text = wf.read_text(encoding="utf-8")
+              on_match = re.search(r"^on:\s*\n((?:[ \t]+.*\n?)*)", text, re.M)
+              assert on_match, f"{wf}: 缺少 on: 触发器块"
+              triggers = re.findall(r"^  ([a-zA-Z0-9_-]+):", on_match.group(1), re.M)
+              if triggers != ["workflow_dispatch"]:
+                  print(f"{wf}: 仅允许 workflow_dispatch 手动触发，实际检测到 {triggers}", file=sys.stderr)
+                  sys.exit(1)
+              try:
+                  import yaml
+              except ImportError:
+                  pass
+              else:
+                  parsed = yaml.safe_load(text)
+                  assert isinstance(parsed, dict) and "jobs" in parsed, f"{wf}: YAML 结构无效"
+                  on_obj = parsed.get("on", parsed.get(True))
+                  assert list(on_obj.keys()) == ["workflow_dispatch"], f"{wf}: YAML 触发器不合规 {on_obj}"
+          print(f"Verified {len(workflows)} workflow file(s): workflow_dispatch only.")
+          PY
+
+      - name: 检查治理文档结构与 Markdown 相对链接
+        if: ${{ !cancelled() }}
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          required = [
+              ".gitignore",
+              ".git-blame-ignore-revs",
+              ".github/pull_request_template.md",
+              ".github/workflows/ci.yml",
+              "AGENTS.md",
+              "README.md",
+              "docs/workflow.md",
+              "docs/testing.md",
+              "docs/resources.md",
+              "docs/architecture.md",
+          ]
+          missing = [p for p in required if not pathlib.Path(p).is_file()]
+          if missing:
+              print("缺少必选治理或文档文件:\n" + "\n".join(missing), file=sys.stderr)
+              sys.exit(1)
+
+          link_re = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+          broken = []
+          md_files = sorted(list(pathlib.Path(".").glob("*.md")) + list(pathlib.Path("docs").glob("*.md")))
+          for md in md_files:
+              in_fence = False
+              for lineno, line in enumerate(md.read_text(encoding="utf-8").splitlines(), 1):
+                  if line.strip().startswith("```"):
+                      in_fence = not in_fence
+                      continue
+                  if in_fence:
+                      continue
+                  for raw in link_re.findall(line):
+                      if raw.startswith(("http://", "https://", "mailto:", "#")):
+                          continue
+                      rel = raw.split("#", 1)[0]
+                      if not rel:
+                          continue
+                      target = (md.parent / rel).resolve()
+                      if not target.exists():
+                          broken.append(f"{md}:{lineno} -> {raw}")
+
+          if broken:
+              print("检测到失效的 Markdown 相对链接:\n" + "\n".join(broken), file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified {len(md_files)} Markdown files and {len(required)} required governance paths.")
+          PY
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        if: ${{ !cancelled() && steps.detect.outputs.has_cargo == 'true' }}
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      # 只缓存第三方依赖，工作区自身的 crate 每次重新编译。
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ !cancelled() && steps.detect.outputs.has_cargo == 'true' }}
+
+      - name: 核对 Rust 工具链版本一致
+        if: ${{ !cancelled() && steps.detect.outputs.has_cargo == 'true' }}
+        run: |
+          if [ -f rust-toolchain.toml ]; then
+            grep -F "channel = \"$RUST_TOOLCHAIN\"" rust-toolchain.toml
+          fi
+
+      - name: 检查 Rust 排版
+        if: ${{ !cancelled() && steps.detect.outputs.has_cargo == 'true' && inputs.lint }}
+        run: cargo fmt --all -- --check
+
+      - name: 检查 Rust 工作区 clippy
+        if: ${{ !cancelled() && steps.detect.outputs.has_cargo == 'true' && inputs.lint }}
+        run: |
+          if [ "${{ steps.detect.outputs.has_desktop }}" = "true" ]; then
+            cargo clippy --workspace --exclude ra-desktop --all-targets --locked -- -D warnings
+          else
+            cargo clippy --workspace --all-targets --locked -- -D warnings
+          fi
+
+      - name: 运行 Rust 工作区单元测试
+        if: ${{ !cancelled() && steps.detect.outputs.has_cargo == 'true' }}
+        run: |
+          if [ "${{ steps.detect.outputs.has_desktop }}" = "true" ]; then
+            cargo test --workspace --exclude ra-desktop --locked
+          else
+            cargo test --workspace --locked
+          fi
+
+  desktop:
+    name: 64 位桌面端检查
+    needs: checks
+    if: ${{ inputs.desktop && needs.checks.outputs.has_cargo == 'true' && needs.checks.outputs.has_desktop == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 安装 ALSA 开发库
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: 检查桌面端 clippy
+        if: inputs.lint
+        run: cargo clippy -p ra-desktop --all-targets --locked -- -D warnings
+      - name: 运行桌面端单元测试
+        if: ${{ !cancelled() }}
+        run: cargo test -p ra-desktop --locked
+
+  wasm:
+    name: 纯 Rust Wasm 产物检查
+    needs: checks
+    if: ${{ inputs.build_wasm && needs.checks.outputs.has_cargo == 'true' && needs.checks.outputs.has_wasm == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: 核对 Cargo.lock 与 wasm32 依赖
+        run: cargo fetch --locked --target wasm32-unknown-unknown
+      - name: 检查 wasm32 目标 clippy
+        if: inputs.lint
+        run: cargo clippy -p ra-wasm --target wasm32-unknown-unknown --locked -- -D warnings
+      - name: 构建纯 Rust Wasm Release 产物
+        run: cargo build -p ra-wasm --target wasm32-unknown-unknown --release --locked
