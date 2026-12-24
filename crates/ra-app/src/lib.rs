@@ -778,4 +778,21 @@ mod tests {
         assert!(snap_camp.active_triggers >= 1);
         assert!(camp_app.world.house_unit_count(0) >= 2);
     }
+
+    #[test]
+    fn steady_state_sprite_cache_hits_with_zero_misses_across_frames() {
+        let mut app = GameApp::new(EditionId::Ra2, 640, 400);
+        let _ = app.render_frame_rgba8(0);
+        let misses_after_warmup = app.visuals.techno_cache_misses();
+        assert!(misses_after_warmup > 0, "expected initial warmup misses");
+
+        for _ in 0..10 {
+            let _ = app.render_frame_rgba8(32_768);
+        }
+        assert_eq!(
+            app.visuals.techno_cache_misses(),
+            misses_after_warmup,
+            "steady-state frames must incur zero sprite cache misses"
+        );
+    }
 }

@@ -157,6 +157,66 @@ enum CachedTechnoArt {
     ProceduralFallback,
 }
 
+/// Zero-allocation numeric key identifying a techno's sprite cache slot `(edition, category, type_id)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct TechnoCacheKey {
+    edition: u8,
+    category: u8,
+    type_id: u16,
+}
+
+impl TechnoCacheKey {
+    #[inline]
+    const fn new(edition: u8, category: TechnoCategory, type_id: u16) -> Self {
+        let cat = match category {
+            TechnoCategory::Infantry => 0,
+            TechnoCategory::Vehicle => 1,
+            TechnoCategory::Aircraft => 2,
+            TechnoCategory::Building => 3,
+        };
+        Self {
+            edition,
+            category: cat,
+            type_id,
+        }
+    }
+
+    #[inline]
+    const fn cat_index(self) -> usize {
+        (self.category as usize) & 3
+    }
+
+    #[inline]
+    const fn type_index(self) -> usize {
+        self.type_id as usize
+    }
+}
+
+/// Pre-indexed cache slot avoiding per-frame string formatting, `BTreeMap` lookups, and
+/// `RulesRegistry::techno` case-folding allocations in the steady-state render loop.
+#[derive(Clone, Debug)]
+struct CachedTechnoSlot {
+    edition: u8,
+    name_sig: u64,
+    art: CachedTechnoArt,
+    is_power_consumer: bool,
+    is_factory: bool,
+    is_primary_cap: bool,
+    fallback_region: AtlasRegion,
+    fallback_anchor: [i16; 2],
+}
+
+/// Non-allocating FNV-1a 64-bit hash of an ASCII-lowercased techno type identifier.
+#[inline]
+fn hash_ascii_lower_u64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in s.as_bytes() {
+        h ^= u64::from(b.to_ascii_lowercase());
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 /// Complete per-app rendering state producing GPU `SpriteInstance` batches, `RGBA8` framebuffers,
 /// and `128×128` isometric diamond radar minimaps.
 #[derive(Clone, Debug)]
@@ -192,7 +252,11 @@ pub struct TacticalVisuals {
     house_color_slots: BTreeMap<u8, u8>,
     sprites: SpriteCatalog,
     terrain_bank: TerrainAssetBank,
-    techno_cache: BTreeMap<String, CachedTechnoArt>,
+    /// Pre-indexed zero-allocation sprite art cache partitioned by `TechnoCategory` (`0..4`)
+    /// and indexed directly by `world.cold.type_id[idx]`.
+    techno_slots: [Vec<Option<CachedTechnoSlot>>; 4],
+    /// Telemetry counter incremented strictly on cache miss / lazy init (zero in steady state).
+    techno_cache_misses: u64,
     frame_counter: u64,
     last_radar_tick: Option<u32>,
     last_radar_origin: [i32; 2],
@@ -270,7 +334,8 @@ impl TacticalVisuals {
             house_color_slots: BTreeMap::new(),
             sprites,
             terrain_bank,
-            techno_cache: BTreeMap::new(),
+            techno_slots: core::array::from_fn(|_| Vec::new()),
+            techno_cache_misses: 0,
             frame_counter: 0,
             last_radar_tick: None,
             last_radar_origin: [i32::MIN, i32::MIN],
@@ -297,10 +362,18 @@ impl TacticalVisuals {
 
     /// Returns the number of cached technos currently backed by authentic `.SHP` or `.VXL` assets.
     pub fn authentic_techno_cache_count(&self) -> usize {
-        self.techno_cache
-            .values()
-            .filter(|v| !matches!(v, CachedTechnoArt::ProceduralFallback))
+        self.techno_slots
+            .iter()
+            .flat_map(|slots| slots.iter())
+            .filter_map(|slot| slot.as_ref())
+            .filter(|slot| !matches!(slot.art, CachedTechnoArt::ProceduralFallback))
             .count()
+    }
+
+    /// Returns total techno sprite cache misses since creation or last theme reset (steady-state = 0/frame).
+    #[inline]
+    pub const fn techno_cache_misses(&self) -> u64 {
+        self.techno_cache_misses
     }
 
     /// Updates active theater (`TEMPERATE`/`SNOW`/`URBAN`/`NEWURBAN`/`DESERT`/`LUNAR`) and reloads assets.
@@ -361,7 +434,9 @@ impl TacticalVisuals {
         self.hud_palette_id = hud_pal_id;
         self.cameo_palette = cameo_palette;
         self.terrain_bank = terrain_bank;
-        self.techno_cache.clear();
+        for slots in &mut self.techno_slots {
+            slots.clear();
+        }
         self.combat_fx.clear();
 
         self.map_w = map_w;
@@ -691,10 +766,12 @@ impl TacticalVisuals {
             }
 
             let category = world.units.category_at(idx);
+            let raw_type_id = world.cold.type_id.get(idx).copied().unwrap_or(0);
+            let cache_key = TechnoCacheKey::new(world.edition as u8, category, raw_type_id);
             let type_name = world.entity_type_name(id).unwrap_or("");
-            let cache_key = format!("{}|{}", type_name.to_ascii_lowercase(), category as u8);
+            let name_sig = hash_ascii_lower_u64(type_name);
             self.ensure_techno_cached(
-                &cache_key, type_name, category, world, vfs, art, th_char, th_ext,
+                cache_key, name_sig, type_name, category, idx, world, vfs, art, th_char, th_ext,
             );
 
             let mut flags = SpriteFlags::NONE;
@@ -757,16 +834,19 @@ impl TacticalVisuals {
             );
             let tur_dir = lerp_angle_256(prev_tur_dir, curr_tur_dir, i32::from(alpha_q16), 65_536);
 
-            // Emit authentic `.VXL`/`.SHP` sprites (or procedural fallback in zero-asset mode)
-            // without cloning heavy cached `ShpFile`/`PackedVoxelHull32` payloads per frame.
-            let is_infantry_shp = matches!(
-                self.techno_cache.get(&cache_key),
-                Some(CachedTechnoArt::InfantryShp { .. })
-            );
-            let is_vehicle_shp = matches!(
-                self.techno_cache.get(&cache_key),
-                Some(CachedTechnoArt::VehicleShp { .. })
-            );
+            // Emit authentic `.VXL`/`.SHP` sprites (or pre-resolved procedural fallback) via O(1)
+            // flat slice lookup with zero per-entity heap allocations in the steady-state loop.
+            let (is_infantry_shp, is_vehicle_shp, is_power_consumer, is_factory, is_primary_cap) =
+                match self.get_techno_slot(cache_key) {
+                    Some(slot) => (
+                        matches!(slot.art, CachedTechnoArt::InfantryShp { .. }),
+                        matches!(slot.art, CachedTechnoArt::VehicleShp { .. }),
+                        slot.is_power_consumer,
+                        slot.is_factory,
+                        slot.is_primary_cap,
+                    ),
+                    None => (false, false, false, false, false),
+                };
             let (sel_region, sel_anchor) = if is_infantry_shp {
                 let is_deployed = world.units.has_flag(idx, UNIT_FLAG_DEPLOYED);
                 let is_prone = world.units.has_flag(idx, UNIT_FLAG_PRONE);
@@ -777,7 +857,7 @@ impl TacticalVisuals {
                     || world.cold.has_move_order.get(idx).copied().unwrap_or(0) != 0;
 
                 let (body_reg, shadow_reg, is_remappable) = self.fetch_infantry_shp_frame(
-                    &cache_key,
+                    cache_key,
                     body_dir,
                     world.tick,
                     is_deployed,
@@ -832,7 +912,7 @@ impl TacticalVisuals {
                 (body_reg, [0, 0])
             } else if is_vehicle_shp {
                 let (body_reg, shadow_reg, is_remappable) =
-                    self.fetch_vehicle_shp_frame(&cache_key, body_dir);
+                    self.fetch_vehicle_shp_frame(cache_key, body_dir);
                 let pal = if is_remappable {
                     unit_pal_id
                 } else {
@@ -879,7 +959,10 @@ impl TacticalVisuals {
 
                 (body_reg, [0, 0])
             } else {
-                match self.techno_cache.get(&cache_key) {
+                let slot_opt = self.techno_slots[cache_key.cat_index()]
+                    .get(cache_key.type_index())
+                    .and_then(|s| s.as_ref());
+                match slot_opt.map(|s| &s.art) {
                     Some(CachedTechnoArt::Voxel {
                         hull,
                         turret,
@@ -1023,9 +1106,11 @@ impl TacticalVisuals {
                         (body_reg, anchor)
                     }
                     _ => {
-                        // Procedural zero-asset fallback.
-                        let (region, anchor) =
-                            pick_sprite_for_unit(&sprites, category, type_name, idx, world);
+                        // Pre-resolved procedural zero-asset fallback (zero per-frame string allocs).
+                        let (region, anchor) = match slot_opt {
+                            Some(slot) => (slot.fallback_region, slot.fallback_anchor),
+                            None => (sprites.tank, [-12, -13]),
+                        };
                         self.items_scratch.push(RenderableItem {
                             world_coord: ground_coord,
                             z_layer_bias: -16,
@@ -1060,8 +1145,7 @@ impl TacticalVisuals {
 
             let is_repairing = is_building && world.units.has_flag(idx, UNIT_FLAG_REPAIRING);
             let house_low_power = !is_enemy && house_vis.is_some_and(|h| h.low_power);
-            let is_power_consumer =
-                is_building && world.rules.techno(type_name).is_some_and(|t| t.power < 0);
+            let is_power_consumer = is_building && is_power_consumer;
 
             if is_selected || hp < max_hp || is_repairing || debug_overlay {
                 let raw_w = sel_region.width.max(14);
@@ -1100,15 +1184,7 @@ impl TacticalVisuals {
                 };
                 let pip_count = if is_selected {
                     if is_building {
-                        if world
-                            .rules
-                            .techno(type_name)
-                            .is_some_and(|t| t.factory.is_some() || t.construction_yard)
-                        {
-                            1
-                        } else {
-                            0
-                        }
+                        u8::from(is_primary_cap)
                     } else {
                         3
                     }
@@ -1155,41 +1231,35 @@ impl TacticalVisuals {
                 }
 
                 // Selected friendly factory rally line & beacon.
-                if is_selected && is_building && !is_enemy {
-                    let is_factory = world
-                        .rules
-                        .techno(type_name)
-                        .is_some_and(|t| t.factory.is_some());
-                    if is_factory {
-                        if let Some(rally_cell) = house_vis.and_then(|h| h.rally_point) {
-                            let rp = world_to_screen_px(rally_cell.to_lepton_center(0));
-                            let start = [sp.x - viewport.origin_x, sp.y - viewport.origin_y];
-                            let end = [rp.x - viewport.origin_x, rp.y - viewport.origin_y];
-                            self.lasers_scratch.push(LaserBeamCmd {
-                                start_px: start,
-                                end_px: end,
-                                inner_rgba: [120, 255, 160, 230],
-                                outer_rgba: [32, 180, 80, 140],
-                                thickness: 1,
-                                additive: false,
-                            });
-                            self.lasers_scratch.push(LaserBeamCmd {
-                                start_px: [end[0], end[1]],
-                                end_px: [end[0], end[1] - 12],
-                                inner_rgba: [255, 240, 96, 255],
-                                outer_rgba: [64, 220, 120, 180],
-                                thickness: 2,
-                                additive: false,
-                            });
-                            self.lasers_scratch.push(LaserBeamCmd {
-                                start_px: [end[0], end[1] - 12],
-                                end_px: [end[0] + 8, end[1] - 9],
-                                inner_rgba: [255, 240, 96, 255],
-                                outer_rgba: [64, 220, 120, 180],
-                                thickness: 2,
-                                additive: false,
-                            });
-                        }
+                if is_selected && is_building && !is_enemy && is_factory {
+                    if let Some(rally_cell) = house_vis.and_then(|h| h.rally_point) {
+                        let rp = world_to_screen_px(rally_cell.to_lepton_center(0));
+                        let start = [sp.x - viewport.origin_x, sp.y - viewport.origin_y];
+                        let end = [rp.x - viewport.origin_x, rp.y - viewport.origin_y];
+                        self.lasers_scratch.push(LaserBeamCmd {
+                            start_px: start,
+                            end_px: end,
+                            inner_rgba: [120, 255, 160, 230],
+                            outer_rgba: [32, 180, 80, 140],
+                            thickness: 1,
+                            additive: false,
+                        });
+                        self.lasers_scratch.push(LaserBeamCmd {
+                            start_px: [end[0], end[1]],
+                            end_px: [end[0], end[1] - 12],
+                            inner_rgba: [255, 240, 96, 255],
+                            outer_rgba: [64, 220, 120, 180],
+                            thickness: 2,
+                            additive: false,
+                        });
+                        self.lasers_scratch.push(LaserBeamCmd {
+                            start_px: [end[0], end[1] - 12],
+                            end_px: [end[0] + 8, end[1] - 9],
+                            inner_rgba: [255, 240, 96, 255],
+                            outer_rgba: [64, 220, 120, 180],
+                            thickness: 2,
+                            additive: false,
+                        });
                     }
                 }
             }
@@ -1469,39 +1539,57 @@ impl TacticalVisuals {
         }
     }
 
+    #[inline]
+    fn get_techno_slot(&self, key: TechnoCacheKey) -> Option<&CachedTechnoSlot> {
+        self.techno_slots[key.cat_index()]
+            .get(key.type_index())
+            .and_then(|s| s.as_ref())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn ensure_techno_cached(
         &mut self,
-        cache_key: &str,
+        cache_key: TechnoCacheKey,
+        name_sig: u64,
         type_name: &str,
         category: TechnoCategory,
+        entity_idx: usize,
         world: &SimWorld,
         vfs: &MemoryVfs,
         art: &ArtRegistry,
         th_char: char,
         th_ext: &str,
     ) {
-        if let Some(existing) = self.techno_cache.get(cache_key) {
-            let valid = match existing {
-                CachedTechnoArt::Voxel { hull, .. } => {
-                    self.atlas.is_region_valid(hull.body_regions[0])
+        if let Some(existing) = self.get_techno_slot(cache_key) {
+            if existing.edition == cache_key.edition && existing.name_sig == name_sig {
+                let valid = match &existing.art {
+                    CachedTechnoArt::Voxel { hull, .. } => {
+                        self.atlas.is_region_valid(hull.body_regions[0])
+                    }
+                    CachedTechnoArt::BuildingShp { healthy, .. } => {
+                        self.atlas.is_region_valid(*healthy)
+                    }
+                    CachedTechnoArt::InfantryShp { .. }
+                    | CachedTechnoArt::VehicleShp { .. }
+                    | CachedTechnoArt::ProceduralFallback => true,
+                };
+                if valid {
+                    return;
                 }
-                CachedTechnoArt::BuildingShp { healthy, .. } => {
-                    self.atlas.is_region_valid(*healthy)
-                }
-                CachedTechnoArt::InfantryShp { .. }
-                | CachedTechnoArt::VehicleShp { .. }
-                | CachedTechnoArt::ProceduralFallback => true,
-            };
-            if valid {
-                return;
             }
         }
 
-        let resolved: ResolvedArt = match world.rules.techno(type_name) {
+        self.techno_cache_misses = self.techno_cache_misses.saturating_add(1);
+        let techno_opt = world.rules.techno(type_name);
+        let is_power_consumer = techno_opt.is_some_and(|t| t.power < 0);
+        let is_factory = techno_opt.is_some_and(|t| t.factory.is_some());
+        let is_primary_cap = techno_opt.is_some_and(|t| t.factory.is_some() || t.construction_yard);
+        let resolved: ResolvedArt = match techno_opt {
             Some(tr) => art.resolve_for_techno(tr),
             None => art.resolve_by_id(type_name),
         };
+        let (fallback_region, fallback_anchor) =
+            pick_sprite_for_unit(&self.sprites, category, type_name, entity_idx, world);
 
         let entry = match category {
             TechnoCategory::Building => {
@@ -1513,7 +1601,21 @@ impl TacticalVisuals {
             }
         };
 
-        self.techno_cache.insert(cache_key.to_owned(), entry);
+        let slots = &mut self.techno_slots[cache_key.cat_index()];
+        let tid = cache_key.type_index();
+        if tid >= slots.len() {
+            slots.resize_with(tid + 1, || None);
+        }
+        slots[tid] = Some(CachedTechnoSlot {
+            edition: cache_key.edition,
+            name_sig,
+            art: entry,
+            is_power_consumer,
+            is_factory,
+            is_primary_cap,
+            fallback_region,
+            fallback_anchor,
+        });
     }
 
     fn load_building_art(
@@ -1806,7 +1908,7 @@ impl TacticalVisuals {
     #[allow(clippy::too_many_arguments)]
     fn fetch_infantry_shp_frame(
         &mut self,
-        cache_key: &str,
+        cache_key: TechnoCacheKey,
         body_dir: Dir256,
         tick: u32,
         is_deployed: bool,
@@ -1814,15 +1916,21 @@ impl TacticalVisuals {
         is_firing: bool,
         is_moving: bool,
     ) -> (AtlasRegion, Option<AtlasRegion>, bool) {
-        let Some(CachedTechnoArt::InfantryShp {
-            shp,
-            body_count,
-            has_shadow_half,
-            sequence,
-            packed_body,
-            packed_shadow,
-            is_remappable,
-        }) = self.techno_cache.get_mut(cache_key)
+        let cat_idx = cache_key.cat_index();
+        let type_idx = cache_key.type_index();
+        let Some(Some(CachedTechnoSlot {
+            art:
+                CachedTechnoArt::InfantryShp {
+                    shp,
+                    body_count,
+                    has_shadow_half,
+                    sequence,
+                    packed_body,
+                    packed_shadow,
+                    is_remappable,
+                },
+            ..
+        })) = self.techno_slots[cat_idx].get_mut(type_idx)
         else {
             return (self.sprites.infantry, None, true);
         };
@@ -1892,17 +2000,23 @@ impl TacticalVisuals {
 
     fn fetch_vehicle_shp_frame(
         &mut self,
-        cache_key: &str,
+        cache_key: TechnoCacheKey,
         body_dir: Dir256,
     ) -> (AtlasRegion, Option<AtlasRegion>, bool) {
-        let Some(CachedTechnoArt::VehicleShp {
-            shp,
-            body_count,
-            has_shadow_half,
-            packed_body,
-            packed_shadow,
-            is_remappable,
-        }) = self.techno_cache.get_mut(cache_key)
+        let cat_idx = cache_key.cat_index();
+        let type_idx = cache_key.type_index();
+        let Some(Some(CachedTechnoSlot {
+            art:
+                CachedTechnoArt::VehicleShp {
+                    shp,
+                    body_count,
+                    has_shadow_half,
+                    packed_body,
+                    packed_shadow,
+                    is_remappable,
+                },
+            ..
+        })) = self.techno_slots[cat_idx].get_mut(type_idx)
         else {
             return (self.sprites.tank, None, true);
         };
