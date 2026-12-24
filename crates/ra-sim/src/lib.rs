@@ -871,4 +871,90 @@ mod tests {
         assert_eq!(restored.world_blake3(), hash_after_25);
         assert_eq!(restored.folded_blake3_64(), world_a.folded_blake3_64());
     }
+
+    #[test]
+    fn fifteen_unit_mixed_squad_attack_moves_across_two_cell_bridge_onto_enemy_cy() {
+        let mut grid = PassabilityGrid::new(64, 64);
+        // 3-cell wide horizontal river at y = 30..=32
+        for y in 30..=32i16 {
+            for x in 0..64i16 {
+                grid.set_terrain(CellCoord::new(x, y), TerrainKind::Water, 0);
+            }
+        }
+        // 2-cell wide Ramp+Deck bridge at x = 24..=25 (ramps y=29, 33; decks y=30..=32)
+        for x in 24..=25i16 {
+            grid.set_terrain(CellCoord::new(x, 29), TerrainKind::Road, 0);
+            grid.set_terrain(CellCoord::new(x, 33), TerrainKind::Road, 0);
+            grid.set_bridge(CellCoord::new(x, 29), BridgeKind::Ramp);
+            grid.set_bridge(CellCoord::new(x, 33), BridgeKind::Ramp);
+            for y in 30..=32i16 {
+                grid.set_bridge(CellCoord::new(x, y), BridgeKind::Deck);
+            }
+        }
+
+        let rules = build_skirmish_preset_rules(EditionId::Ra2);
+        let mut world = SimWorld::with_grid(EditionId::Ra2, Arc::new(rules), Arc::new(grid), 777);
+        let player = world.add_house("Americans", 10_000, false);
+        let enemy = world.add_house("Russians", 10_000, false);
+
+        // Enemy 4x4 Construction Yard at (28..=31, 38..=41) -> interior (29, 39) is impassable!
+        let enemy_cy = world
+            .place_building_direct("NACNST", enemy, CellCoord::new(28, 38), 4, 4)
+            .expect("enemy 4x4 CY should place cleanly");
+        let cy_hp_before = world.entity_hp(enemy_cy).unwrap().0;
+
+        // Spawn 15-unit mixed squad (8 GI infantry + 7 Grizzly tanks) north of the river.
+        let mut squad = Vec::with_capacity(15);
+        for k in 0..8i16 {
+            let c = CellCoord::new(21 + (k % 4) * 2, 23 + (k / 4) * 2);
+            squad.push(world.spawn_unit("E1", player, c.to_lepton_center(0)));
+        }
+        for k in 0..7i16 {
+            let c = CellCoord::new(20 + (k % 4) * 2, 19 + (k / 4) * 2);
+            squad.push(world.spawn_unit("MTNK", player, c.to_lepton_center(0)));
+        }
+        assert_eq!(squad.len(), 15);
+
+        // Issue AttackMove directly onto the impassable interior cell of the 4x4 enemy CY!
+        world.step_tick(&[SimCommand::AttackMove {
+            units: squad.clone(),
+            dest: CellCoord::new(29, 39).to_lepton_center(0),
+        }]);
+
+        // Tick 1 check: NO unit should silently drop its move order!
+        for &u in &squad {
+            let idx = world.units.resolve_index(u).unwrap();
+            assert_eq!(
+                world.cold.has_move_order[idx], 1,
+                "unit {u:?} dropped move order on tick 1"
+            );
+        }
+
+        // Advance simulation so the full 15-unit squad queues through the 2-cell bridge and engages!
+        for _ in 0..450 {
+            world.step_tick(&[]);
+        }
+
+        let crossed_count = squad
+            .iter()
+            .filter(|&&u| {
+                world
+                    .entity_position(u)
+                    .is_some_and(|pos| pos.to_cell().y >= 33)
+            })
+            .count();
+        assert_eq!(
+            crossed_count, 15,
+            "all 15 units (8 infantry + 7 tanks) must cross the 2-cell bridge onto south bank"
+        );
+
+        let cy_engaged = match world.entity_hp(enemy_cy) {
+            None => true,
+            Some((hp, _)) => hp < cy_hp_before,
+        };
+        assert!(
+            cy_engaged,
+            "squad must engage and damage/destroy the enemy 4x4 Construction Yard"
+        );
+    }
 }

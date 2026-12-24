@@ -48,6 +48,80 @@ const fn unpack_state(state: u32) -> (usize, bool) {
     (idx, on_bridge)
 }
 
+/// Checks whether `(idx, on_bridge)` is a valid navigable destination/seed state.
+///
+/// Elevated states (`on_bridge = true`) are only valid on intact `BridgeKind::Deck` cells
+/// because `PassabilityGrid::can_step` transitions onto `Ramp` cells on the ground layer (`false`).
+#[inline]
+fn is_seedable_state(
+    grid: &PassabilityGrid,
+    idx: usize,
+    cell: CellCoord,
+    zone: MovementZone,
+    on_bridge: bool,
+) -> bool {
+    if !on_bridge {
+        grid.is_passable_idx(idx, zone, false)
+    } else {
+        zone != MovementZone::Air
+            && grid.bridge_kind_at(cell) == BridgeKind::Deck
+            && grid.is_bridge_intact(cell)
+            && grid.is_passable_idx(idx, zone, true)
+    }
+}
+
+/// Resolves exact goal state if passable, otherwise checks the opposite elevation layer at `r = 0`
+/// and then deterministically scans Chebyshev rings `r = 1..=8` around `dest_cell`, enqueueing
+/// all passable ground and intact-bridge-deck states in the closest non-empty ring.
+fn collect_goal_seed_states(
+    grid: &PassabilityGrid,
+    dest_cell: CellCoord,
+    dest_on_bridge: bool,
+    zone: MovementZone,
+    out: &mut Vec<u32>,
+) {
+    out.clear();
+    let goal_bridge = if zone == MovementZone::Air {
+        false
+    } else {
+        dest_on_bridge
+    };
+
+    if let Some(goal_idx) = grid.cell_index(dest_cell) {
+        if is_seedable_state(grid, goal_idx, dest_cell, zone, goal_bridge) {
+            out.push(pack_state(goal_idx, goal_bridge));
+            return;
+        }
+        if is_seedable_state(grid, goal_idx, dest_cell, zone, !goal_bridge) {
+            out.push(pack_state(goal_idx, !goal_bridge));
+            return;
+        }
+    }
+
+    for r in 1i16..=8 {
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if dx.abs().max(dy.abs()) != r {
+                    continue;
+                }
+                let c = CellCoord::new(dest_cell.x + dx, dest_cell.y + dy);
+                let Some(idx) = grid.cell_index(c) else {
+                    continue;
+                };
+                if is_seedable_state(grid, idx, c, zone, false) {
+                    out.push(pack_state(idx, false));
+                }
+                if is_seedable_state(grid, idx, c, zone, true) {
+                    out.push(pack_state(idx, true));
+                }
+            }
+        }
+        if !out.is_empty() {
+            break;
+        }
+    }
+}
+
 /// Pure-integer octile distance heuristic (`10` cardinal, `14` diagonal).
 #[inline(always)]
 pub const fn octile_heuristic(a: CellCoord, b: CellCoord) -> u32 {
@@ -132,6 +206,9 @@ impl BoundedAStar {
 
     /// Finds a deterministic short-range dual-layer path from `(start, start_on_bridge)`
     /// to `(goal, goal_on_bridge)` using `10/14` integer octile A*.
+    ///
+    /// When the requested goal cell is statically impassable (e.g., building footprint, water,
+    /// cliff), automatically targets the closest passable Chebyshev perimeter ring (`r = 1..=8`).
     #[allow(clippy::too_many_arguments)]
     pub fn find_path(
         &mut self,
@@ -144,8 +221,38 @@ impl BoundedAStar {
         avoid_occupied: bool,
         max_expansions: u32,
     ) -> AStarPath {
-        let (Some(start_idx), Some(goal_idx)) = (grid.cell_index(start), grid.cell_index(goal))
-        else {
+        self.find_path_with_occupancy(
+            grid,
+            start,
+            start_on_bridge,
+            goal,
+            goal_on_bridge,
+            zone,
+            avoid_occupied,
+            max_expansions,
+            |c, b| grid.is_vehicle_or_building_occupied(c, b),
+        )
+    }
+
+    /// Variant of [`Self::find_path`] accepting a custom dynamic occupancy predicate so callers
+    /// keeping rollback-fast external cell reservations avoid mutating `PassabilityGrid`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_path_with_occupancy<F>(
+        &mut self,
+        grid: &PassabilityGrid,
+        start: CellCoord,
+        start_on_bridge: bool,
+        goal: CellCoord,
+        goal_on_bridge: bool,
+        zone: MovementZone,
+        avoid_occupied: bool,
+        max_expansions: u32,
+        is_occupied: F,
+    ) -> AStarPath
+    where
+        F: Fn(CellCoord, bool) -> bool,
+    {
+        let Some(start_idx) = grid.cell_index(start) else {
             return AStarPath {
                 steps: Vec::new(),
                 reached_goal: false,
@@ -153,9 +260,18 @@ impl BoundedAStar {
             };
         };
 
+        let mut goal_seeds = Vec::new();
+        collect_goal_seed_states(grid, goal, goal_on_bridge, zone, &mut goal_seeds);
+        if goal_seeds.is_empty() {
+            return AStarPath {
+                steps: Vec::new(),
+                reached_goal: false,
+                expansions: 0,
+            };
+        }
+
         let start_state = pack_state(start_idx, start_on_bridge);
-        let goal_state = pack_state(goal_idx, goal_on_bridge);
-        if start_state == goal_state {
+        if goal_seeds.contains(&start_state) {
             return AStarPath {
                 steps: Vec::new(),
                 reached_goal: true,
@@ -163,6 +279,7 @@ impl BoundedAStar {
             };
         }
 
+        let multi_seed = goal_seeds.len() > 1;
         let stamp = self.next_stamp();
         self.open.clear();
 
@@ -185,7 +302,12 @@ impl BoundedAStar {
             }
             self.closed_stamp[cur_u] = stamp;
 
-            if cur_state == goal_state {
+            let (cur_idx, cur_bridge) = unpack_state(cur_state);
+            let cur_cell = PassabilityGrid::cell_from_index(cur_idx);
+
+            if goal_seeds.contains(&cur_state)
+                && (!avoid_occupied || !multi_seed || !is_occupied(cur_cell, cur_bridge))
+            {
                 best_state = cur_state;
                 reached_goal = true;
                 break;
@@ -196,8 +318,6 @@ impl BoundedAStar {
                 break;
             }
 
-            let (cur_idx, cur_bridge) = unpack_state(cur_state);
-            let cur_cell = PassabilityGrid::cell_from_index(cur_idx);
             let cur_g = self.g_score[cur_u];
 
             for &(dx, dy, base_step, _) in &DIRS8 {
@@ -215,14 +335,13 @@ impl BoundedAStar {
                 }
 
                 let terrain_mult = (grid.move_cost_at(next_cell, next_bridge) as u32).clamp(1, 4);
-                let occupied_penalty = if avoid_occupied
-                    && next_state != goal_state
-                    && grid.is_vehicle_or_building_occupied(next_cell, next_bridge)
-                {
-                    40
-                } else {
-                    0
-                };
+                let is_single_goal = !multi_seed && goal_seeds[0] == next_state;
+                let occupied_penalty =
+                    if avoid_occupied && !is_single_goal && is_occupied(next_cell, next_bridge) {
+                        80
+                    } else {
+                        0
+                    };
                 let tentative_g = cur_g
                     .saturating_add((base_step as u32) * terrain_mult)
                     .saturating_add(occupied_penalty);
@@ -237,7 +356,7 @@ impl BoundedAStar {
                     self.g_score[next_u] = tentative_g;
                     self.came_from[next_u] = cur_state;
                     let h = octile_heuristic(next_cell, goal);
-                    if h < best_h {
+                    if h < best_h && (!avoid_occupied || !is_occupied(next_cell, next_bridge)) {
                         best_h = h;
                         best_state = next_state;
                     }
@@ -728,17 +847,12 @@ impl FlowFieldCache {
         let mut tail = 0usize;
 
         let zone = key.move_zone;
-        let goal_bridge = if zone == MovementZone::Air {
-            false
-        } else {
-            key.dest_on_bridge
-        };
-
-        if let Some(goal_idx) = grid.cell_index(key.dest_cell) {
-            if grid.is_passable_idx(goal_idx, zone, goal_bridge) {
-                let goal_state = pack_state(goal_idx, goal_bridge);
-                dist[goal_state as usize] = 0;
-                queue[tail] = goal_state;
+        let mut seeds = Vec::new();
+        collect_goal_seed_states(grid, key.dest_cell, key.dest_on_bridge, zone, &mut seeds);
+        for seed_state in seeds {
+            if dist[seed_state as usize] == u16::MAX {
+                dist[seed_state as usize] = 0;
+                queue[tail] = seed_state;
                 tail += 1;
             }
         }
@@ -924,21 +1038,87 @@ impl PathfindingEngine {
                 avoid_occupied,
                 BoundedAStar::DEFAULT_MAX_EXPANSIONS,
             );
-            let first = path.steps.first()?;
-            let dx = first.cell.x - start.x;
-            let dy = first.cell.y - start.y;
-            let facing = dir_from_delta(dx, dy);
-            return Some(SteeringStep {
-                next_cell: first.cell,
-                next_on_bridge: first.on_bridge,
-                facing,
-            });
+            if path.reached_goal {
+                let first = path.steps.first()?;
+                let dx = first.cell.x - start.x;
+                let dy = first.cell.y - start.y;
+                let facing = dir_from_delta(dx, dy);
+                return Some(SteeringStep {
+                    next_cell: first.cell,
+                    next_on_bridge: first.on_bridge,
+                    facing,
+                });
+            }
+            if path.expansions < BoundedAStar::DEFAULT_MAX_EXPANSIONS {
+                let first = path.steps.first()?;
+                let dx = first.cell.x - start.x;
+                let dy = first.cell.y - start.y;
+                let facing = dir_from_delta(dx, dy);
+                return Some(SteeringStep {
+                    next_cell: first.cell,
+                    next_on_bridge: first.on_bridge,
+                    facing,
+                });
+            }
+            // Budget exhausted on a long river/wall detour -> fall through to full FlowField!
         }
 
         let ff = self
             .flow_cache
             .get_or_build(grid, dest, zone, dest_on_bridge);
         ff.sample_step(start, start_on_bridge, grid)
+    }
+
+    /// Returns `true` if `(cell, on_bridge)` is already a `FLOW_REACHED` destination or
+    /// closest-perimeter cell for `(dest, dest_on_bridge, zone)`.
+    pub fn is_at_flow_goal(
+        &mut self,
+        grid: &PassabilityGrid,
+        cell: CellCoord,
+        on_bridge: bool,
+        dest: CellCoord,
+        dest_on_bridge: bool,
+        zone: MovementZone,
+    ) -> bool {
+        let ff = self
+            .flow_cache
+            .get_or_build(grid, dest, zone, dest_on_bridge);
+        ff.sample_dir(cell, on_bridge) == FLOW_REACHED
+    }
+
+    /// Traces up to `max_steps` cells along the cached flow field to compute a local detour target
+    /// across chokepoints and bridge approaches without letting bounded A* wander into dead-ends.
+    #[allow(clippy::too_many_arguments)]
+    pub fn trace_flow_waypoint(
+        &mut self,
+        grid: &PassabilityGrid,
+        start: CellCoord,
+        start_on_bridge: bool,
+        dest: CellCoord,
+        dest_on_bridge: bool,
+        zone: MovementZone,
+        max_steps: usize,
+    ) -> Option<PathNode> {
+        let ff = self
+            .flow_cache
+            .get_or_build(grid, dest, zone, dest_on_bridge);
+        let start_dir = ff.sample_dir(start, start_on_bridge);
+        if start_dir == FLOW_UNREACHABLE {
+            return None;
+        }
+        let mut cur = start;
+        let mut cur_bridge = start_on_bridge;
+        for _ in 0..max_steps.max(1) {
+            let Some(step) = ff.sample_step(cur, cur_bridge, grid) else {
+                break;
+            };
+            cur = step.next_cell;
+            cur_bridge = step.next_on_bridge;
+        }
+        Some(PathNode {
+            cell: cur,
+            on_bridge: cur_bridge,
+        })
     }
 
     /// Returns the elevation layer enum for a cell on `on_bridge`.
@@ -1145,5 +1325,101 @@ mod tests {
             false,
         );
         assert_eq!(engine.flow_cache.len(), 2);
+    }
+
+    #[test]
+    fn flow_field_and_astar_converge_to_impassable_building_water_cliff_and_bridge_deck() {
+        let mut grid = build_bridge_battlefield();
+        // Place a 4x4 enemy Construction Yard south of the river at (42..=45, 42..=45).
+        assert!(grid.place_building(CellCoord::new(42, 42), 4, 4, GenerationalId::new(10, 1)));
+        // Place a cliff landmark north of the river.
+        grid.set_terrain(CellCoord::new(10, 10), TerrainKind::Cliff, 2);
+
+        let mut engine = PathfindingEngine::new(8);
+        let cy_interior = CellCoord::new(43, 43);
+        assert!(!grid.is_passable(cy_interior, MovementZone::Ground, false));
+
+        // 1. FlowField to impassable 4x4 CY interior routes across bridge onto outer perimeter!
+        let ff = engine
+            .flow_cache
+            .get_or_build(&grid, cy_interior, MovementZone::Ground, false);
+        let mut cur = CellCoord::new(18, 22);
+        let mut on_bridge = false;
+        let mut crossed_bridge = false;
+        for _ in 0..250 {
+            if ff.sample_dir(cur, on_bridge) == FLOW_REACHED {
+                break;
+            }
+            let Some(step) = ff.sample_step(cur, on_bridge, &grid) else {
+                panic!("unit stranded at {cur:?} on_bridge={on_bridge}");
+            };
+            cur = step.next_cell;
+            on_bridge = step.next_on_bridge;
+            if on_bridge {
+                crossed_bridge = true;
+            }
+        }
+        assert!(crossed_bridge);
+        assert_eq!(ff.sample_dir(cur, on_bridge), FLOW_REACHED);
+        assert!(chebyshev_distance(cur, cy_interior) <= 2);
+
+        // 2. FlowField to mid-river water tile converges to shoreline instead of FLOW_UNREACHABLE.
+        let water_goal = CellCoord::new(30, 31);
+        let ff_water =
+            engine
+                .flow_cache
+                .get_or_build(&grid, water_goal, MovementZone::Ground, false);
+        assert_ne!(
+            ff_water.sample_dir(CellCoord::new(30, 25), false),
+            FLOW_UNREACHABLE
+        );
+
+        // 3. FlowField to cliff tile converges to adjacent clear ring.
+        let cliff_goal = CellCoord::new(10, 10);
+        let ff_cliff =
+            engine
+                .flow_cache
+                .get_or_build(&grid, cliff_goal, MovementZone::Ground, false);
+        assert_ne!(
+            ff_cliff.sample_dir(CellCoord::new(15, 15), false),
+            FLOW_UNREACHABLE
+        );
+
+        // 4. Clicking an intact bridge deck with `dest_on_bridge = false` routes onto deck layer.
+        let deck_goal = CellCoord::new(20, 31);
+        let astar_deck = engine.astar.find_path(
+            &grid,
+            CellCoord::new(20, 27),
+            false,
+            deck_goal,
+            false,
+            MovementZone::Ground,
+            false,
+            256,
+        );
+        assert!(astar_deck.reached_goal);
+        assert_eq!(
+            astar_deck.steps.last(),
+            Some(&PathNode {
+                cell: deck_goal,
+                on_bridge: true,
+            })
+        );
+
+        // 5. BoundedAStar to impassable 4x4 building interior stops cleanly at r=2 perimeter.
+        let astar_cy = engine.astar.find_path(
+            &grid,
+            CellCoord::new(38, 43),
+            false,
+            cy_interior,
+            false,
+            MovementZone::Ground,
+            false,
+            256,
+        );
+        assert!(astar_cy.reached_goal);
+        let last = astar_cy.steps.last().copied().unwrap();
+        assert!(!last.on_bridge);
+        assert_eq!(chebyshev_distance(last.cell, cy_interior), 2);
     }
 }
