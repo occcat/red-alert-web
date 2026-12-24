@@ -5,10 +5,21 @@
 #![forbid(unsafe_code)]
 
 pub mod aligned;
+pub mod combat;
+pub mod economy;
 pub mod ecs;
 pub mod locomotor;
 
 pub use aligned::{AlignedCol, BlockI32, BlockU16, BlockU32, BlockU64, BlockU8, CacheLineScalar};
+pub use combat::{
+    award_kill_xp, build_spatial_entries, compute_warhead_damage, ImpactEvent, ProjectileKind,
+    ProjectileSoA, ProjectileSpawn,
+};
+pub use economy::{
+    building_center_coord, can_place_building_at, AiSkirmishDirector, CrateEffectKind, CrateItem,
+    HarvesterPhase, HarvesterState, HouseEconomy, OreCell, OreGrid, ProductionOrder,
+    ProductionQueue, ProductionQueueKind, ProductionTickEvent, VisibilityBitboard,
+};
 pub use ecs::{
     pack_flags_loco, unpack_category, unpack_flags, unpack_loco_id, with_loco_id, MissionState,
     UnitColdSoA, UnitHotSoA, VeterancyRank, VisualInterpSoA, UNIT_FLAG_AIRBORNE, UNIT_FLAG_ALIVE,
