@@ -1,0 +1,2 @@
+# 只含机械格式化改动（例如批量 cargo fmt）的提交哈希应记录在此，供 git blame 跳过。
+# 启用方式见 docs/workflow.md：git config blame.ignoreRevsFile .git-blame-ignore-revs
