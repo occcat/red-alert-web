@@ -780,56 +780,58 @@ impl SimWorld {
         // Killer rewards: veterancy XP, Bounty credits, and Mental Omega Reverse Engineering!
         if let Some(kidx) = self.units.resolve_index(killer) {
             let killer_house = self.units.house_id[kidx];
-            let victim_cost = rules_opt.as_ref().map_or(200, |r| r.cost.max(50));
-            let killer_type = self
-                .type_names
-                .get(self.cold.type_id[kidx] as usize)
-                .cloned()
-                .unwrap_or_default();
-            let killer_rules = self.rules.techno(&killer_type).cloned();
-            let killer_cost = killer_rules.as_ref().map_or(300, |r| r.cost.max(100));
+            if self.is_hostile(killer_house, house_id) {
+                let victim_cost = rules_opt.as_ref().map_or(200, |r| r.cost.max(50));
+                let killer_type = self
+                    .type_names
+                    .get(self.cold.type_id[kidx] as usize)
+                    .cloned()
+                    .unwrap_or_default();
+                let killer_rules = self.rules.techno(&killer_type).cloned();
+                let killer_cost = killer_rules.as_ref().map_or(300, |r| r.cost.max(100));
 
-            if let Some(new_rank) = award_kill_xp(
-                kidx,
-                victim_cost,
-                killer_cost,
-                self.rules.general.veteran_ratio_permille,
-                &mut self.units,
-                &mut self.cold,
-            ) {
-                self.events.push(SimEvent::UnitPromoted {
-                    entity: killer,
-                    rank: new_rank,
-                });
-            }
-
-            if let Some(kh) = self.houses.get_mut(usize::from(killer_house)) {
-                kh.units_killed = kh.units_killed.saturating_add(1);
-                // Bounty check (killer has `bounty` or victim grants `bounty_value`).
-                let bounty_amt = if killer_rules.as_ref().is_some_and(|r| r.bounty) {
-                    (victim_cost / 4).max(25)
-                } else if let Some(ref vr) = rules_opt {
-                    vr.bounty_value.max(0)
-                } else {
-                    0
-                };
-                if bounty_amt > 0 {
-                    kh.add_credits(bounty_amt);
-                    self.events.push(SimEvent::BountyAwarded {
-                        house: killer_house,
-                        credits: bounty_amt,
+                if let Some(new_rank) = award_kill_xp(
+                    kidx,
+                    victim_cost,
+                    killer_cost,
+                    self.rules.general.veteran_ratio_permille,
+                    &mut self.units,
+                    &mut self.cold,
+                ) {
+                    self.events.push(SimEvent::UnitPromoted {
+                        entity: killer,
+                        rank: new_rank,
                     });
                 }
 
-                // Mental Omega / Ares Reverse Engineering unlock when destroying eligible enemy tech.
-                if let Some(ref vr) = rules_opt {
-                    if vr.can_be_reversed && killer_house != house_id {
-                        let unlocked = norm_id.clone();
-                        if kh.reverse_engineered.insert(unlocked.clone()) {
-                            self.events.push(SimEvent::ReverseEngineered {
-                                house: killer_house,
-                                unlocked_type: unlocked,
-                            });
+                if let Some(kh) = self.houses.get_mut(usize::from(killer_house)) {
+                    kh.units_killed = kh.units_killed.saturating_add(1);
+                    // Bounty check (killer has `bounty` or victim grants `bounty_value`).
+                    let bounty_amt = if killer_rules.as_ref().is_some_and(|r| r.bounty) {
+                        (victim_cost / 4).max(25)
+                    } else if let Some(ref vr) = rules_opt {
+                        vr.bounty_value.max(0)
+                    } else {
+                        0
+                    };
+                    if bounty_amt > 0 {
+                        kh.add_credits(bounty_amt);
+                        self.events.push(SimEvent::BountyAwarded {
+                            house: killer_house,
+                            credits: bounty_amt,
+                        });
+                    }
+
+                    // Mental Omega / Ares Reverse Engineering unlock when destroying eligible enemy tech.
+                    if let Some(ref vr) = rules_opt {
+                        if vr.can_be_reversed {
+                            let unlocked = norm_id.clone();
+                            if kh.reverse_engineered.insert(unlocked.clone()) {
+                                self.events.push(SimEvent::ReverseEngineered {
+                                    house: killer_house,
+                                    unlocked_type: unlocked,
+                                });
+                            }
                         }
                     }
                 }
@@ -1985,6 +1987,66 @@ impl SimWorld {
             });
             let _ = self.destroy_entity(rocket_id, GenerationalId::INVALID);
         }
+
+        // Resolve hostile-only vehicle crushing (`UNIT_FLAG_CRUSHER` vs hostile crushable infantry).
+        self.step_crushing();
+    }
+
+    fn step_crushing(&mut self) {
+        let n = self.units.len();
+        let mut crushed: Vec<(GenerationalId, GenerationalId)> = Vec::new();
+        for i in 0..n {
+            if !self.units.is_alive(i)
+                || !self.units.has_flag(i, UNIT_FLAG_CRUSHER)
+                || self.units.has_flag(
+                    i,
+                    UNIT_FLAG_BUILDING
+                        | UNIT_FLAG_AIRBORNE
+                        | UNIT_FLAG_GARRISONED
+                        | UNIT_FLAG_EMP_DISABLED
+                        | UNIT_FLAG_CHRONO_FROZEN,
+                )
+                || self.cold.has_move_order[i] == 0
+            {
+                continue;
+            }
+            let crusher_house = self.units.house_id[i];
+            let crusher_coord = self.units.coord_at(i);
+            let crusher_on_bridge = self.units.has_flag(i, UNIT_FLAG_ON_BRIDGE);
+            let crusher_id = self.units.id_at(i);
+
+            for j in 0..n {
+                if i == j
+                    || !self.units.is_alive(j)
+                    || self.units.category_at(j) != TechnoCategory::Infantry
+                    || !self.is_hostile(crusher_house, self.units.house_id[j])
+                    || self.units.has_flag(
+                        j,
+                        UNIT_FLAG_AIRBORNE
+                            | UNIT_FLAG_GARRISONED
+                            | UNIT_FLAG_IRON_CURTAIN
+                            | UNIT_FLAG_FORCE_SHIELD,
+                    )
+                    || self.units.has_flag(j, UNIT_FLAG_ON_BRIDGE) != crusher_on_bridge
+                {
+                    continue;
+                }
+                if crusher_coord.distance_2d(self.units.coord_at(j)) > 96 {
+                    continue;
+                }
+                let is_crushable = self
+                    .type_names
+                    .get(self.cold.type_id[j] as usize)
+                    .and_then(|tname| self.rules.techno(tname))
+                    .is_none_or(|tr| tr.crushable);
+                if is_crushable {
+                    crushed.push((self.units.id_at(j), crusher_id));
+                }
+            }
+        }
+        for (victim_id, crusher_id) in crushed {
+            let _ = self.destroy_entity(victim_id, crusher_id);
+        }
     }
 
     fn refresh_visibility(&mut self) {
@@ -2508,6 +2570,30 @@ impl SimWorld {
             let Some(vidx) = self.units.resolve_index(vid) else {
                 continue;
             };
+            let victim_house = self.units.house_id[vidx];
+            let is_ally = !self.is_hostile(impact.owner_house, victim_house);
+
+            if impact.damage > 0 {
+                // Firing unit never damages itself with its own weapon splash.
+                if impact.source_id.is_valid() && vid == impact.source_id {
+                    continue;
+                }
+                if is_ally {
+                    if warhead.as_ref().is_some_and(|w| !w.affects_allies) {
+                        continue;
+                    }
+                    // Standard unit/turret weapons aimed at enemies must not deal lethal
+                    // friendly-fire collateral splash or EMP/debuffs to adjacent allied units.
+                    if impact.source_id.is_valid() && vid != impact.target_id {
+                        continue;
+                    }
+                } else if warhead.as_ref().is_some_and(|w| !w.affects_enemies) {
+                    continue;
+                }
+            } else if impact.damage < 0 && !is_ally {
+                continue;
+            }
+
             let v_flags = self.units.flags_loco[vidx];
             let v_armor = ra_ini::ArmorTypeId(self.units.armor_type[vidx]);
             let v_vet = VeterancyRank::from_u8(self.cold.veterancy[vidx]);
@@ -2545,7 +2631,13 @@ impl SimWorld {
             }
 
             if eff_dmg != 0 {
-                self.apply_direct_damage(vid, eff_dmg, warhead.as_ref(), impact.source_id);
+                self.apply_direct_damage_with_house(
+                    vid,
+                    eff_dmg,
+                    warhead.as_ref(),
+                    impact.source_id,
+                    Some(impact.owner_house),
+                );
             }
         }
     }
@@ -2556,6 +2648,17 @@ impl SimWorld {
         raw_damage: i32,
         warhead: Option<&ra_ini::WarheadRules>,
         killer: GenerationalId,
+    ) {
+        self.apply_direct_damage_with_house(victim, raw_damage, warhead, killer, None);
+    }
+
+    fn apply_direct_damage_with_house(
+        &mut self,
+        victim: GenerationalId,
+        raw_damage: i32,
+        warhead: Option<&ra_ini::WarheadRules>,
+        killer: GenerationalId,
+        explicit_attacker_house: Option<u8>,
     ) {
         let Some(vidx) = self.units.resolve_index(victim) else {
             return;
@@ -2573,22 +2676,54 @@ impl SimWorld {
         }
 
         // Ares / Phobos Shield absorption runs before hull HP deduction!
+        let mut absorbed = 0i32;
         let mut hull_damage = raw_damage;
         let low_power = self
             .houses
             .get(usize::from(self.units.house_id[vidx]))
             .is_some_and(|h| h.low_power);
         if let Some(shield) = self.extensions.shields.get_mut(&victim.to_u64()) {
-            let (_absorbed, overflow) =
+            let (abs, overflow) =
                 shield.absorb_damage(raw_damage, warhead, &self.rules.armors, low_power);
+            absorbed = abs;
             hull_damage = overflow;
         }
 
-        if hull_damage <= 0 {
+        let total_applied = absorbed.saturating_add(hull_damage);
+        if total_applied <= 0 {
             return;
         }
-        self.units.hp[vidx] = self.units.hp[vidx].saturating_sub(hull_damage);
-        if self.units.hp[vidx] <= 0 {
+
+        let house = self.units.house_id[vidx];
+        let coord = self.units.coord_at(vidx);
+        let type_id = self
+            .type_names
+            .get(self.cold.type_id[vidx] as usize)
+            .cloned()
+            .unwrap_or_default();
+        let attacker_house = explicit_attacker_house
+            .or_else(|| {
+                self.units
+                    .resolve_index(killer)
+                    .map(|k| self.units.house_id[k])
+            })
+            .unwrap_or(u8::MAX);
+
+        if hull_damage > 0 {
+            self.units.hp[vidx] = self.units.hp[vidx].saturating_sub(hull_damage);
+        }
+
+        self.events.push(SimEvent::UnitDamaged {
+            entity: victim,
+            type_id,
+            house,
+            attacker_house,
+            damage: total_applied,
+            hp_remaining: self.units.hp[vidx].max(0),
+            coord,
+        });
+
+        if hull_damage > 0 && self.units.hp[vidx] <= 0 {
             let _ = self.destroy_entity(victim, killer);
         }
     }

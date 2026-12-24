@@ -238,6 +238,15 @@ pub enum SimEvent {
         house: u8,
         coord: CoordStruct,
     },
+    UnitDamaged {
+        entity: GenerationalId,
+        type_id: String,
+        house: u8,
+        attacker_house: u8,
+        damage: i32,
+        hp_remaining: i32,
+        coord: CoordStruct,
+    },
     UnitDestroyed {
         entity: GenerationalId,
         type_id: String,

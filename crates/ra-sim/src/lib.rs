@@ -1111,4 +1111,169 @@ mod tests {
             world.house(ai).unwrap().credits
         );
     }
+
+    #[test]
+    fn crusher_never_crushes_friendly_or_allied_infantry_but_crushes_hostiles() {
+        let rules = build_skirmish_preset_rules(EditionId::Ra2);
+        let mut world = SimWorld::new(EditionId::Ra2, rules, 32, 32, 1313);
+        let h0 = world.add_house("Russians", 5_000, false);
+        let h1 = world.add_house("Americans", 5_000, false);
+        let h2 = world.add_house("Confederation", 5_000, false);
+        world.set_allied(h0, h1, true);
+
+        // APOC (`Crusher=yes`) drives directly across same-house GI, allied GI, and hostile PLA.
+        let apoc = world.spawn_unit("APOC", h0, CellCoord::new(6, 10).to_lepton_center(0));
+        let friendly_inf = world.spawn_unit("E2", h0, CellCoord::new(8, 10).to_lepton_center(0));
+        let allied_inf = world.spawn_unit("E1", h1, CellCoord::new(10, 10).to_lepton_center(0));
+        let hostile_inf = world.spawn_unit("PLA", h2, CellCoord::new(12, 10).to_lepton_center(0));
+        // Disarm hostile infantry and crusher so we isolate pure crushing mechanics.
+        for &u in &[apoc, friendly_inf, allied_inf, hostile_inf] {
+            let idx = world.units.resolve_index(u).unwrap();
+            world.units.range_leptons[idx] = 0;
+        }
+
+        world.step_tick(&[SimCommand::Move {
+            units: vec![apoc],
+            dest: CellCoord::new(15, 10).to_lepton_center(0),
+            on_bridge: false,
+            group_id: 0,
+        }]);
+        for _ in 0..160 {
+            world.step_tick(&[]);
+        }
+
+        assert!(
+            world.entity_exists(friendly_inf),
+            "UNIT_FLAG_CRUSHER must NEVER crush same-house infantry"
+        );
+        assert!(
+            world.entity_exists(allied_inf),
+            "UNIT_FLAG_CRUSHER must NEVER crush allied (!is_hostile) infantry"
+        );
+        assert!(
+            !world.entity_exists(hostile_inf),
+            "UNIT_FLAG_CRUSHER should crush hostile infantry on contact"
+        );
+        assert!(world.events.events().iter().any(|e| matches!(
+            e,
+            SimEvent::UnitDestroyed { entity, house, .. } if *entity == hostile_inf && *house == h2
+        )));
+    }
+
+    #[test]
+    fn friendly_splash_safety_bridge_survival_and_damage_loss_events() {
+        let grid = build_bridge_grid();
+        let rules = build_skirmish_preset_rules(EditionId::Ra2);
+        let mut world = SimWorld::with_grid(EditionId::Ra2, Arc::new(rules), Arc::new(grid), 2027);
+        let player = world.add_house("Americans", 10_000, false);
+        let enemy = world.add_house("Russians", 10_000, false);
+
+        // 1. Friendly AP splash (`CellSpread=1.5`) fired at an adjacent enemy must NOT hurt allies!
+        let friendly_tank =
+            world.spawn_unit("MTNK", player, CellCoord::new(8, 8).to_lepton_center(0));
+        let friendly_gi = world.spawn_unit("E1", player, CellCoord::new(10, 8).to_lepton_center(0));
+        let enemy_dummy =
+            world.spawn_unit("NACNST", enemy, CellCoord::new(11, 8).to_lepton_center(0));
+        // Enemy structure has no weapon, so any damage on friendly_gi could ONLY be friendly splash.
+        let gi_hp0 = world.entity_hp(friendly_gi).unwrap().0;
+        let tank_hp0 = world.entity_hp(friendly_tank).unwrap().0;
+        let dummy_hp0 = world.entity_hp(enemy_dummy).unwrap().0;
+
+        for _ in 0..90 {
+            world.step_tick(&[]);
+        }
+        assert_eq!(
+            world.entity_hp(friendly_gi).unwrap().0,
+            gi_hp0,
+            "friendly GI adjacent to enemy target must not suffer lethal friendly-fire splash"
+        );
+        assert_eq!(
+            world.entity_hp(friendly_tank).unwrap().0,
+            tank_hp0,
+            "firing friendly tank must not splash itself"
+        );
+        assert!(
+            world
+                .entity_hp(enemy_dummy)
+                .is_none_or(|(hp, _)| hp < dummy_hp0),
+            "friendly weapons must still damage the hostile target"
+        );
+        assert!(
+            world.events.events().iter().any(|e| matches!(
+                e,
+                SimEvent::UnitDamaged {
+                    entity,
+                    house,
+                    attacker_house,
+                    damage,
+                    ..
+                } if *entity == enemy_dummy && *house == enemy && *attacker_house == player && *damage > 0
+            )),
+            "SimEvent::UnitDamaged must record victim house, attacker house, damage, and coords"
+        );
+
+        // 2. Ground units crossing bridge ramps/decks survive intact with 0 damage.
+        let bridge_gi = world.spawn_unit("E1", player, CellCoord::new(16, 17).to_lepton_center(0));
+        let bridge_tank =
+            world.spawn_unit("MTNK", player, CellCoord::new(17, 17).to_lepton_center(0));
+        let b_gi_hp0 = world.entity_hp(bridge_gi).unwrap().0;
+        let b_tank_hp0 = world.entity_hp(bridge_tank).unwrap().0;
+        world.step_tick(&[SimCommand::Move {
+            units: vec![bridge_gi, bridge_tank],
+            dest: CellCoord::new(16, 26).to_lepton_center(0),
+            on_bridge: false,
+            group_id: 1,
+        }]);
+        for _ in 0..160 {
+            world.step_tick(&[]);
+        }
+        assert_eq!(world.entity_hp(bridge_gi).map(|(h, _)| h), Some(b_gi_hp0));
+        assert_eq!(
+            world.entity_hp(bridge_tank).map(|(h, _)| h),
+            Some(b_tank_hp0)
+        );
+        assert!(world.entity_position(bridge_gi).unwrap().to_cell().y >= 24);
+        assert!(world.entity_position(bridge_tank).unwrap().to_cell().y >= 24);
+
+        // 3. Hostile fire on an off-screen friendly unit records both UnitDamaged and UnitDestroyed.
+        world.events.clear();
+        let scout = world.spawn_unit("E1", player, CellCoord::new(36, 36).to_lepton_center(0));
+        let sniper = world.spawn_unit("HTNK", enemy, CellCoord::new(38, 36).to_lepton_center(0));
+        let scout_idx = world.units.resolve_index(scout).unwrap();
+        world.units.range_leptons[scout_idx] = 0;
+        for _ in 0..240 {
+            world.step_tick(&[]);
+        }
+        assert!(!world.entity_exists(scout));
+        let has_damaged = world.events.events().iter().any(|e| {
+            matches!(
+                e,
+                SimEvent::UnitDamaged {
+                    entity,
+                    house,
+                    attacker_house,
+                    ..
+                } if *entity == scout && *house == player && *attacker_house == enemy
+            )
+        });
+        let has_destroyed = world.events.events().iter().any(|e| {
+            matches!(
+                e,
+                SimEvent::UnitDestroyed {
+                    entity,
+                    house,
+                    killer,
+                    ..
+                } if *entity == scout && *house == player && *killer == sniper
+            )
+        });
+        assert!(
+            has_damaged,
+            "expected SimEvent::UnitDamaged for player scout"
+        );
+        assert!(
+            has_destroyed,
+            "expected SimEvent::UnitDestroyed for player scout"
+        );
+    }
 }
