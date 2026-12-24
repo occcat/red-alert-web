@@ -1,0 +1,1314 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>红色警戒 Web · 四版本纯 Rust/Wasm 战术指挥中心</title>
+  <style>
+    :root {
+      --bg-0: #090d14;
+      --bg-1: #0f1623;
+      --bg-2: #162033;
+      --bg-3: #1e2b42;
+      --border: #273752;
+      --border-hi: #3c547d;
+      --text: #e6eefb;
+      --muted: #8ea2c2;
+      --accent: #3b82f6;
+      --accent-soft: rgba(59, 130, 246, 0.18);
+      --gold: #f5b942;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: radial-gradient(circle at 20% 0%, #132036 0%, var(--bg-0) 58%);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 13px;
+      line-height: 1.45;
+      overflow: hidden;
+    }
+    button, input, select, textarea {
+      font: inherit;
+      color: inherit;
+    }
+    .shell {
+      display: grid;
+      grid-template-columns: 312px minmax(520px, 1fr) 316px;
+      height: 100vh;
+      gap: 8px;
+      padding: 8px;
+    }
+    .panel {
+      background: linear-gradient(180deg, rgba(19, 28, 44, 0.96), rgba(11, 17, 27, 0.98));
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.38);
+    }
+    .scroll-col {
+      overflow-y: auto;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .scroll-col::-webkit-scrollbar, .codex-list::-webkit-scrollbar, .cameo-grid::-webkit-scrollbar {
+      width: 6px;
+    }
+    .scroll-col::-webkit-scrollbar-thumb, .codex-list::-webkit-scrollbar-thumb, .cameo-grid::-webkit-scrollbar-thumb {
+      background: #2b3c58;
+      border-radius: 3px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      background: linear-gradient(90deg, var(--accent-soft), transparent);
+      border-radius: 10px 10px 0 0;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 15px;
+      letter-spacing: 0.4px;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid var(--border-hi);
+      background: var(--bg-2);
+      color: var(--text);
+      white-space: nowrap;
+    }
+    .badge.accent {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: #fff;
+    }
+    .badge.ok { border-color: rgba(34, 197, 94, 0.5); color: #86efac; background: rgba(34, 197, 94, 0.12); }
+    .badge.warn { border-color: rgba(245, 158, 11, 0.5); color: #fde68a; background: rgba(245, 158, 11, 0.14); }
+    .badge.danger { border-color: rgba(239, 68, 68, 0.6); color: #fca5a5; background: rgba(239, 68, 68, 0.16); }
+
+    .card {
+      background: rgba(15, 22, 35, 0.85);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .card-title {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      font-weight: 700;
+      color: #c8daf7;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+    }
+    .edition-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+    }
+    .edition-btn {
+      text-align: left;
+      padding: 7px 8px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--bg-2);
+      cursor: pointer;
+      transition: border-color 0.15s, transform 0.1s, background 0.15s;
+    }
+    .edition-btn:hover { border-color: var(--border-hi); background: var(--bg-3); }
+    .edition-btn.active {
+      border-color: var(--ed-color, var(--accent));
+      background: linear-gradient(135deg, rgba(255,255,255,0.06), rgba(59,130,246,0.16));
+      box-shadow: inset 0 0 0 1px var(--ed-color, var(--accent));
+    }
+    .edition-btn .ed-name { font-weight: 700; font-size: 12.5px; display: block; }
+    .edition-btn .ed-ver { font-size: 10.5px; color: var(--muted); font-family: var(--mono); }
+
+    .row { display: flex; gap: 6px; align-items: center; }
+    .row.wrap { flex-wrap: wrap; }
+    .grow { flex: 1; min-width: 0; }
+
+    .btn {
+      padding: 5px 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border-hi);
+      background: var(--bg-2);
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 600;
+      transition: background 0.12s, border-color 0.12s;
+      white-space: nowrap;
+    }
+    .btn:hover { background: var(--bg-3); border-color: var(--accent); }
+    .btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .btn.primary:hover { filter: brightness(1.1); }
+    .btn.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .btn.danger {
+      border-color: rgba(239, 68, 68, 0.6);
+      background: rgba(239, 68, 68, 0.16);
+      color: #fecaca;
+    }
+    .btn.sm { padding: 4px 7px; font-size: 11.5px; }
+
+    .input, select, textarea {
+      width: 100%;
+      background: #0a101a;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 8px;
+      color: var(--text);
+      font-size: 12px;
+    }
+    .input:focus, select:focus, textarea:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+    textarea.lua-editor {
+      font-family: var(--mono);
+      font-size: 11px;
+      line-height: 1.4;
+      min-height: 126px;
+      resize: vertical;
+      color: #c7f0ff;
+    }
+    .hint { font-size: 11px; color: var(--muted); }
+    .mono { font-family: var(--mono); }
+
+    /* Center Stage */
+    .center-stage {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      overflow: hidden;
+    }
+    .telemetry-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(11, 17, 27, 0.92);
+      border-radius: 10px 10px 0 0;
+    }
+    .metric {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: var(--bg-2);
+      border: 1px solid var(--border);
+      font-size: 12px;
+    }
+    .metric .val { font-family: var(--mono); font-weight: 700; }
+    .metric.credits .val { color: var(--gold); }
+    .power-bar {
+      width: 58px;
+      height: 8px;
+      border-radius: 4px;
+      background: #101725;
+      border: 1px solid var(--border);
+      overflow: hidden;
+    }
+    .power-fill {
+      height: 100%;
+      width: 100%;
+      background: var(--ok);
+      transition: width 0.2s, background 0.2s;
+    }
+    .power-fill.low { background: var(--danger); }
+
+    .battle-body {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 238px;
+      flex: 1;
+      min-height: 0;
+    }
+    .viewport-wrap {
+      position: relative;
+      background: #06090f;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      min-height: 0;
+    }
+    #battleCanvas {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      image-rendering: pixelated;
+      cursor: crosshair;
+      display: block;
+    }
+    .hud-objective {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      max-width: 68%;
+      padding: 6px 10px;
+      border-radius: 7px;
+      background: rgba(9, 13, 20, 0.82);
+      border: 1px solid rgba(92, 132, 198, 0.4);
+      backdrop-filter: blur(4px);
+      pointer-events: none;
+    }
+    .hud-objective .obj-title { font-weight: 700; font-size: 12.5px; color: #dbeafe; }
+    .hud-objective .obj-sub { font-size: 11px; color: var(--muted); }
+
+    .hud-subtitle {
+      position: absolute;
+      bottom: 12px;
+      left: 50%;
+      transform: translateX(-50%);
+      max-width: 82%;
+      padding: 7px 14px;
+      border-radius: 8px;
+      background: rgba(8, 12, 19, 0.9);
+      border: 1px solid var(--accent);
+      color: #f8fafc;
+      font-size: 12.5px;
+      text-align: center;
+      box-shadow: 0 6px 20px rgba(0,0,0,0.5);
+      pointer-events: none;
+      display: none;
+    }
+    .hud-subtitle.visible { display: block; }
+
+    .hud-eva-feed {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      width: 220px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      pointer-events: none;
+    }
+    .eva-line {
+      font-size: 10.5px;
+      padding: 3px 6px;
+      border-radius: 4px;
+      background: rgba(9, 13, 20, 0.78);
+      border-left: 2px solid var(--accent);
+      color: #cbd5e1;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .cutscene-overlay {
+      position: absolute;
+      inset: 0;
+      background: rgba(3, 6, 11, 0.94);
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      z-index: 20;
+    }
+    .cutscene-overlay.open { display: flex; }
+    .cutscene-overlay video {
+      max-width: 90%;
+      max-height: 76%;
+      border: 1px solid var(--accent);
+      border-radius: 8px;
+      background: #000;
+    }
+
+    /* Classic Right-of-Canvas EVA Tactical Sidebar */
+    .eva-sidebar {
+      border-left: 1px solid var(--border);
+      background: linear-gradient(180deg, #101828, #0b111c);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      padding: 8px;
+      gap: 8px;
+    }
+    .radar-frame {
+      background: #05080f;
+      border: 1px solid var(--border-hi);
+      border-radius: 8px;
+      padding: 6px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+    }
+    #radarCanvas {
+      width: 152px;
+      height: 152px;
+      image-rendering: pixelated;
+      border-radius: 4px;
+      border: 1px solid #22324d;
+      cursor: pointer;
+    }
+    .queue-tabs {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 4px;
+    }
+    .queue-tab {
+      padding: 4px 4px;
+      font-size: 11px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: var(--bg-2);
+      cursor: pointer;
+      text-align: center;
+      font-weight: 600;
+    }
+    .queue-tab.active {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: #fff;
+    }
+    .queue-tab.ready {
+      border-color: var(--ok);
+      box-shadow: 0 0 8px rgba(34, 197, 94, 0.45);
+    }
+    .queue-status {
+      padding: 6px 7px;
+      border-radius: 6px;
+      background: var(--bg-1);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .progress-track {
+      width: 100%;
+      height: 6px;
+      background: #090e17;
+      border-radius: 3px;
+      overflow: hidden;
+    }
+    .progress-bar {
+      height: 100%;
+      background: var(--accent);
+      width: 0%;
+      transition: width 0.1s linear;
+    }
+    .cameo-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 5px;
+      overflow-y: auto;
+      flex: 1;
+      min-height: 0;
+      align-content: start;
+    }
+    .cameo-btn {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      text-align: left;
+      padding: 6px;
+      min-height: 56px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: linear-gradient(180deg, #1b273d, #11192a);
+      cursor: pointer;
+    }
+    .cameo-btn:hover { border-color: var(--accent); background: #20314e; }
+    .cameo-btn.mod { border-color: #06b6d4; }
+    .cameo-btn .c-name { font-size: 11px; font-weight: 700; color: #f1f5f9; }
+    .cameo-btn .c-meta { display: flex; justify-content: space-between; font-size: 10.5px; color: var(--gold); font-family: var(--mono); }
+
+    .sw-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      border-top: 1px solid var(--border);
+      padding-top: 6px;
+    }
+    .sw-btn {
+      width: 100%;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      padding: 5px 7px;
+      border-radius: 6px;
+      border: 1px solid var(--border-hi);
+      background: #171f33;
+      cursor: pointer;
+      text-align: left;
+    }
+    .sw-btn.ready {
+      border-color: #f43f5e;
+      background: rgba(244, 63, 94, 0.18);
+    }
+
+    /* Right Rail: Live Searchable Tech-Tree Codex */
+    .codex-header {
+      padding: 10px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .filter-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+    .pill {
+      padding: 2px 7px;
+      font-size: 11px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg-2);
+      cursor: pointer;
+    }
+    .pill.active {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: #fff;
+    }
+    .codex-list {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .codex-item {
+      padding: 8px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: rgba(16, 24, 39, 0.9);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .codex-item.mod { border-color: rgba(6, 182, 212, 0.7); }
+    .codex-item .ci-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+    .codex-item .ci-name { font-weight: 700; font-size: 12.5px; color: #f8fafc; }
+    .codex-item .ci-id { font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+    .codex-stats {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 3px;
+      font-size: 10.5px;
+      color: #cbd5e1;
+      font-family: var(--mono);
+    }
+
+    @media (max-width: 1280px) {
+      .shell {
+        grid-template-columns: 280px minmax(0, 1fr);
+        grid-template-rows: 1fr 280px;
+        overflow-y: auto;
+      }
+      .codex-panel { grid-column: 1 / -1; }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <!-- LEFT RAIL -->
+    <aside class="panel">
+      <div class="brand">
+        <h1><span>★</span> 红色警戒 Web</h1>
+        <span class="badge accent" id="engineVersionBadge">v0.1</span>
+      </div>
+      <div class="scroll-col">
+        <!-- 4-Edition Instant Hot Switcher -->
+        <section class="card">
+          <div class="card-title">
+            <span>四版本秒级热切换</span>
+            <span class="hint mono" id="switchTiming">?edition=ra2</span>
+          </div>
+          <div class="edition-grid" id="editionGrid">
+            <button class="edition-btn active" data-edition="ra2" style="--ed-color:#3b82f6">
+              <span class="ed-name">红警原版</span>
+              <span class="ed-ver">v1.006 · Allied/Soviet</span>
+            </button>
+            <button class="edition-btn" data-edition="roc" style="--ed-color:#ef4444">
+              <span class="ed-name">共和国之辉</span>
+              <span class="ed-ver">RoC · China PLA</span>
+            </button>
+            <button class="edition-btn" data-edition="yr" style="--ed-color:#a855f7">
+              <span class="ed-name">尤里的复仇</span>
+              <span class="ed-ver">v1.001 · 3 Factions</span>
+            </button>
+            <button class="edition-btn" data-edition="mo" style="--ed-color:#06b6d4">
+              <span class="ed-name">心灵终结</span>
+              <span class="ed-ver">v3.3.6 · Ares/Foehn</span>
+            </button>
+          </div>
+        </section>
+
+        <!-- Skirmish & Campaign Quick Launch -->
+        <section class="card">
+          <div class="card-title">
+            <span>战役闯关 &amp; 遭遇战</span>
+            <span class="badge" id="modeBadge">遭遇战</span>
+          </div>
+          <div class="row">
+            <select id="factionSelect" class="grow" aria-label="选择阵营"></select>
+            <button class="btn primary" id="btnStartSkirmish">遭遇战</button>
+          </div>
+          <div class="row">
+            <select id="missionSelect" class="grow" aria-label="选择战役关卡"></select>
+            <button class="btn" id="btnStartCampaign">闯关战役</button>
+          </div>
+          <div class="row wrap">
+            <button class="btn sm" id="btnSelectAll">全选部队</button>
+            <button class="btn sm" id="btnAttackEnemy">全军进攻</button>
+            <button class="btn sm" id="btnHomeBase">回基地 H</button>
+            <button class="btn sm" id="btnDeploy">部署 D</button>
+          </div>
+        </section>
+
+        <!-- Practice & Debug Tools -->
+        <section class="card">
+          <div class="card-title">
+            <span>演习 &amp; 调试工具</span>
+            <span class="hint mono" id="tickRateLabel">30 Hz</span>
+          </div>
+          <div class="row wrap">
+            <button class="btn sm active" id="btnToggleShroud">全图视野</button>
+            <button class="btn sm" id="btnAddCredits">+10000 资金</button>
+            <button class="btn sm" id="btnInstantBuild">秒建/充能</button>
+            <button class="btn sm" id="btnDebugOverlay">调试层 F10</button>
+            <button class="btn sm" id="btnPause">暂停 F1</button>
+            <button class="btn sm" id="btnStepTick">单步帧 F2</button>
+          </div>
+          <div class="row">
+            <span class="hint">帧率档位</span>
+            <button class="btn sm" data-speed="15">15Hz</button>
+            <button class="btn sm active" data-speed="30">30Hz</button>
+            <button class="btn sm" data-speed="60">60Hz</button>
+          </div>
+        </section>
+
+        <!-- Lua 5.4 Live Hot-Reload Workbench -->
+        <section class="card">
+          <div class="card-title">
+            <span>Lua 5.4 在线热重载工坊</span>
+            <span class="badge ok" id="luaGenBadge">Gen #0</span>
+          </div>
+          <div class="row">
+            <select id="luaTemplateSelect" class="grow" aria-label="选择 Lua 模组模板">
+              <option value="prism_titan.lua">prism_titan.lua（焚风棱镜泰坦 + 超武）</option>
+              <option value="china_units.lua">china_units.lua（共和国之辉解放军 + 天启）</option>
+            </select>
+          </div>
+          <textarea id="luaEditor" class="lua-editor" spellcheck="false" aria-label="Lua 5.4 代码编辑器"></textarea>
+          <div class="row">
+            <button class="btn primary grow" id="btnEvalLua">⚡ 热重载生效 (&lt;1 ms)</button>
+            <button class="btn" id="btnSpawnLuaUnit">召唤单位</button>
+          </div>
+          <div class="hint mono" id="luaStatusMsg">就绪：点击热重载即时注入单位、武器、护甲与超武</div>
+        </section>
+
+        <!-- Remote CAS Mod Pack Mount -->
+        <section class="card">
+          <div class="card-title">
+            <span>远程角色/Mod 包挂载</span>
+            <span class="hint mono" id="packCountBadge">0 包</span>
+          </div>
+          <div class="row">
+            <input id="remotePackUrl" class="input grow" placeholder="输入 pack.json URL（支持 IndexedDB CAS）" />
+            <button class="btn sm" id="btnMountPack">挂载</button>
+          </div>
+          <div class="hint" id="packStatusMsg">支持四层安全校验（路径/Ed25519/SHA-256/Piccolo Lua 预检）</div>
+        </section>
+
+        <!-- Keybind Presets & Audio / FMV -->
+        <section class="card">
+          <div class="card-title">
+            <span>操作键位 &amp; 音频设备</span>
+            <span class="hint mono" id="audioModeBadge">Audio: idle</span>
+          </div>
+          <div class="row">
+            <select id="keybindSelect" class="grow" aria-label="键位预设">
+              <option value="westwood">经典 Westwood（A进攻/D部署/S停止/H回基地）</option>
+              <option value="grid">现代网格 QWER（Q进攻/E部署/R停止/Space基地）</option>
+              <option value="laptop">笔记本触控（X进攻/Z部署/C停止/V全选）</option>
+            </select>
+          </div>
+          <div class="row">
+            <button class="btn sm" id="btnMute">静音</button>
+            <input id="volumeSlider" type="range" min="0" max="100" value="80" class="grow" aria-label="主音量" />
+            <button class="btn sm" id="btnTestEva">EVA 播报</button>
+          </div>
+          <div class="row">
+            <select id="audioSinkSelect" class="grow" aria-label="音频输出设备">
+              <option value="">默认音频输出设备 (setSinkId)</option>
+            </select>
+            <button class="btn sm" id="btnRefreshSinks">刷新</button>
+          </div>
+        </section>
+
+        <!-- Online Multiplayer Room Panel -->
+        <section class="card">
+          <div class="card-title">
+            <span>联机对战室 (Lockstep/8t)</span>
+            <span class="badge" id="onlineRttBadge">离线</span>
+          </div>
+          <input id="relayUrlInput" class="input" value="http://127.0.0.1:18866" placeholder="中继地址 ws/http" />
+          <div class="row">
+            <input id="playerNameInput" class="input grow" value="指挥官" placeholder="昵称" />
+            <input id="roomCodeInput" class="input" style="width:92px" placeholder="房间码" />
+          </div>
+          <div class="row wrap">
+            <button class="btn sm primary" id="btnCreateRoom">创建房间</button>
+            <button class="btn sm" id="btnJoinRoom">加入</button>
+            <button class="btn sm" id="btnResumeRoom">重连</button>
+            <button class="btn sm" id="btnExportReplay">.rarpl 录像</button>
+          </div>
+          <div class="hint" id="onlineStatusMsg">未连接联机中继（支持版本/规则/Mod 清单强一致校验）</div>
+        </section>
+      </div>
+    </aside>
+
+    <!-- CENTER STAGE -->
+    <main class="panel center-stage">
+      <header class="telemetry-bar">
+        <span class="badge accent" id="activeEditionBadge">红警原版 v1.006</span>
+        <span class="metric"><span>渲染</span><span class="val" id="renderBackendVal">Wasm</span></span>
+        <span class="metric"><span>FPS</span><span class="val" id="fpsVal">60</span></span>
+        <span class="metric"><span>Tick</span><span class="val" id="tickVal">0</span></span>
+        <span class="metric credits"><span>资金 $</span><span class="val" id="creditsVal">15000</span></span>
+        <span class="metric">
+          <span>电力</span>
+          <div class="power-bar"><div class="power-fill" id="powerFill"></div></div>
+          <span class="val" id="powerVal">200/100</span>
+        </span>
+        <span class="metric"><span>友军/敌军</span><span class="val" id="unitCountVal">0/0</span></span>
+        <span class="metric"><span>触发器</span><span class="val" id="triggerVal">0</span></span>
+        <span class="metric grow" title="确定性世界状态 BLAKE3 哈希">
+          <span>BLAKE3</span><span class="val" id="hashVal">000000000000</span>
+        </span>
+      </header>
+
+      <div class="battle-body">
+        <div class="viewport-wrap">
+          <canvas id="battleCanvas" width="960" height="540"></canvas>
+          <div class="hud-objective">
+            <div class="obj-title" id="missionTitle">红警原版 · 遭遇战</div>
+            <div class="obj-sub" id="missionSub">左键框选部队，右键移动/攻击，中键拖动视角，点击雷达快速跳转。</div>
+          </div>
+          <div class="hud-eva-feed" id="evaFeed"></div>
+          <div class="hud-subtitle" id="subtitleBanner"></div>
+          <div class="cutscene-overlay" id="cutsceneOverlay">
+            <video id="cutsceneVideo" controls playsinline></video>
+            <button class="btn primary" id="btnCloseCutscene">跳过过场动画 (Esc)</button>
+          </div>
+        </div>
+
+        <!-- Classic Westwood Right Tactical Sidebar -->
+        <aside class="eva-sidebar">
+          <div class="radar-frame">
+            <canvas id="radarCanvas" width="128" height="128"></canvas>
+            <div class="hint mono" id="radarStatus">雷达在线 · 点击跳转视角</div>
+          </div>
+
+          <div class="queue-tabs" id="queueTabs">
+            <button class="queue-tab active" data-q="0">主建筑</button>
+            <button class="queue-tab" data-q="1">防御</button>
+            <button class="queue-tab" data-q="2">步兵</button>
+            <button class="queue-tab" data-q="3">战车</button>
+            <button class="queue-tab" data-q="4">空军</button>
+            <button class="queue-tab" data-q="5">海军</button>
+          </div>
+
+          <div class="queue-status">
+            <div class="row">
+              <span class="grow hint" id="queueActiveLabel">队列空闲</span>
+              <span class="mono hint" id="queuePctLabel">0%</span>
+            </div>
+            <div class="progress-track"><div class="progress-bar" id="queueProgressBar"></div></div>
+            <div class="row">
+              <button class="btn sm primary grow" id="btnPlaceReady" style="display:none">部署就绪建筑</button>
+              <button class="btn sm" id="btnHoldQueue">暂停</button>
+              <button class="btn sm danger" id="btnCancelQueue">取消</button>
+            </div>
+          </div>
+
+          <div class="cameo-grid" id="cameoGrid"></div>
+
+          <div class="sw-list" id="swList"></div>
+        </aside>
+      </div>
+    </main>
+
+    <!-- RIGHT RAIL: LIVE SEARCHABLE TECH-TREE CODEX -->
+    <aside class="panel codex-panel">
+      <div class="codex-header">
+        <div class="card-title">
+          <span>阵营科技树与全系图鉴</span>
+          <span class="badge" id="codexCountBadge">0 项</span>
+        </div>
+        <input id="codexSearch" class="input" placeholder="搜索单位/建筑/武器/超武... (⌘K / Ctrl+K)" />
+        <div class="filter-pills" id="codexFilters">
+          <button class="pill active" data-cat="all">全部</button>
+          <button class="pill" data-cat="building">建筑</button>
+          <button class="pill" data-cat="infantry">步兵</button>
+          <button class="pill" data-cat="vehicle">战车</button>
+          <button class="pill" data-cat="aircraft">空军</button>
+          <button class="pill" data-cat="superweapon">超武</button>
+          <button class="pill" data-cat="mod">Lua Mod</button>
+        </div>
+      </div>
+      <div class="codex-list" id="codexList"></div>
+    </aside>
+  </div>
+
+  <script src="ra_loader.js"></script>
+  <script src="online.js"></script>
+  <script>
+    'use strict';
+    (function () {
+      const LUA_TEMPLATES = {
+        'prism_titan.lua': `-- Foehn Revolt Vanguard (心灵终结焚风前锋) 纯 Lua 5.4 热重载示例
+ra.define_warhead({
+  id = "FOEHN_PRISM_REFRACT",
+  cell_spread_leptons = 256,
+  emp_ticks = 15,
+  verses = { none = 1000, flak = 900, light = 1000, medium = 1000, heavy = 1100 }
+})
+
+ra.define_weapon({
+  id = "FOEHN_PRISM_LANCE",
+  damage = 135,
+  range_leptons = 2560,
+  rof_ticks = 60,
+  warhead = "FOEHN_PRISM_REFRACT",
+  projectile = "InvisibleHigh",
+  burst = 1
+})
+
+ra.define_unit({
+  id = "FOEHN_PRISM_TITAN",
+  display_name = "焚风棱镜泰坦 (Prism Titan)",
+  cost = 1800,
+  strength = 600,
+  speed = 6,
+  armor = "heavy",
+  locomotor = "Hover",
+  primary_weapon = "FOEHN_PRISM_LANCE",
+  art_image = "PTITAN",
+  shield_strength = 300,
+  hooks = {
+    on_spawn = function(ctx, entity)
+      entity.vars[0] = 300
+      entity.vars[1] = 300
+    end
+  }
+})
+
+ra.define_superweapon({
+  id = "FOEHN_TEMPEST_SURGE",
+  display_name = "风暴电涌 (Tempest Surge)",
+  sw_type = "CustomLua",
+  recharge_ticks = 900,
+  cameo_image = "TEMPSURGEICON"
+})`,
+        'china_units.lua': `-- 共和国之辉 (Republic of China) 纯 Lua 5.4 热重载示例
+ra.define_warhead({
+  id = "ROC_AP_OVERLOAD",
+  cell_spread_leptons = 192,
+  verses = { none = 450, flak = 500, light = 900, medium = 1000, heavy = 1150 }
+})
+
+ra.define_weapon({
+  id = "ROC_PLA_RIFLE",
+  damage = 28,
+  range_leptons = 1536,
+  rof_ticks = 20,
+  warhead = "SA",
+  projectile = "InvisibleLow",
+  burst = 1
+})
+
+ra.define_weapon({
+  id = "ROC_APOC_TWIN_120MM",
+  damage = 100,
+  range_leptons = 2048,
+  rof_ticks = 55,
+  warhead = "ROC_AP_OVERLOAD",
+  projectile = "Cannon",
+  burst = 2
+})
+
+ra.define_infantry({
+  id = "ROC_PLA_GUARD",
+  display_name = "中国解放军 (沙袋部署)",
+  cost = 150,
+  strength = 200,
+  speed = 5,
+  armor = "flak",
+  primary_weapon = "ROC_PLA_RIFLE",
+  art_image = "E1"
+})
+
+ra.define_unit({
+  id = "ROC_APOC_OVERLORD",
+  display_name = "共和国天启重坦 (三连过载)",
+  cost = 1750,
+  strength = 850,
+  speed = 5,
+  armor = "heavy",
+  locomotor = "Drive",
+  primary_weapon = "ROC_APOC_TWIN_120MM",
+  art_image = "APOC"
+})`
+      };
+
+      const $ = (id) => document.getElementById(id);
+      let activeQueueIdx = 0;
+      let codexFilter = 'all';
+      let latestCodex = null;
+      let latestState = null;
+      let lastEditionRendered = '';
+
+      function escapeHtml(str) {
+        return String(str == null ? '' : str)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+      }
+
+      function applyEditionAccent(info) {
+        if (!info || !info.accent_hex) return;
+        document.documentElement.style.setProperty('--accent', info.accent_hex);
+      }
+
+      function populateEditionSelectors(state) {
+        const info = state.edition_info;
+        if (!info || lastEditionRendered === state.edition) return;
+        lastEditionRendered = state.edition;
+        applyEditionAccent(info);
+
+        const facSel = $('factionSelect');
+        facSel.innerHTML = (info.factions || [])
+          .map((f, idx) => `<option value="${idx}">${escapeHtml(f.display_name)} · ${escapeHtml(f.side_name)}</option>`)
+          .join('');
+        if (typeof state.active_faction_idx === 'number') {
+          facSel.value = String(state.active_faction_idx);
+        }
+
+        const misSel = $('missionSelect');
+        misSel.innerHTML = (info.missions || [])
+          .map((m) => `<option value="${m.index}">${escapeHtml(m.title)}</option>`)
+          .join('');
+
+        document.querySelectorAll('.edition-btn').forEach((btn) => {
+          btn.classList.toggle('active', btn.dataset.edition === state.edition);
+        });
+      }
+
+      function renderSidebar(state) {
+        const queues = state.queues || [];
+        document.querySelectorAll('.queue-tab').forEach((tab) => {
+          const idx = Number(tab.dataset.q);
+          const q = queues[idx];
+          tab.classList.toggle('active', idx === activeQueueIdx);
+          tab.classList.toggle('ready', Boolean(q && q.ready));
+        });
+
+        const curQ = queues[activeQueueIdx];
+        if (curQ && curQ.active_id) {
+          $('queueActiveLabel').textContent = `${curQ.active_id} ×${curQ.count}${curQ.on_hold ? ' [暂停]' : ''}${curQ.ready ? ' [就绪]' : ''}`;
+          $('queuePctLabel').textContent = `${curQ.progress_pct}%`;
+          $('queueProgressBar').style.width = `${curQ.progress_pct}%`;
+          $('btnPlaceReady').style.display = curQ.ready && activeQueueIdx <= 1 ? 'inline-block' : 'none';
+        } else {
+          $('queueActiveLabel').textContent = `${(curQ && curQ.category) || '建造'}队列空闲`;
+          $('queuePctLabel').textContent = '0%';
+          $('queueProgressBar').style.width = '0%';
+          $('btnPlaceReady').style.display = 'none';
+        }
+
+        const items = (state.build_items || []).filter((it) => it.queue_index === activeQueueIdx);
+        $('cameoGrid').innerHTML = items
+          .map(
+            (it, idx) => `
+              <button class="cameo-btn ${it.is_mod ? 'mod' : ''}" data-q="${activeQueueIdx}" data-idx="${idx}">
+                <span class="c-name">${escapeHtml(it.display_name)}</span>
+                <span class="c-meta"><span>$${it.cost}</span><span>${it.is_mod ? 'MOD' : escapeHtml(it.id)}</span></span>
+              </button>
+            `
+          )
+          .join('') || '<div class="hint" style="grid-column:1/-1;padding:8px">当前分类暂无可建项</div>';
+
+        const sws = state.superweapons || [];
+        $('swList').innerHTML = sws
+          .map(
+            (sw, idx) => `
+              <button class="sw-btn ${sw.ready ? 'ready' : ''}" data-sw="${idx}">
+                <div class="row">
+                  <span class="grow" style="font-size:11.5px;font-weight:700">${escapeHtml(sw.display_name)}</span>
+                  <span class="mono hint">${sw.ready ? '就绪！点击发射' : `${sw.progress_pct}%`}</span>
+                </div>
+                <div class="progress-track"><div class="progress-bar" style="width:${sw.progress_pct}%;background:${sw.ready ? '#f43f5e' : 'var(--accent)'}"></div></div>
+              </button>
+            `
+          )
+          .join('');
+      }
+
+      function renderState(state) {
+        if (!state) return;
+        latestState = state;
+        populateEditionSelectors(state);
+
+        $('engineVersionBadge').textContent = `v${state.engine_version || '0.1'}`;
+        const ver = state.edition_info ? state.edition_info.version_tag : '';
+        $('activeEditionBadge').textContent = `${state.edition_name} ${ver}`;
+        $('modeBadge').textContent =
+          state.mode === 'campaign' ? '闯关战役' : state.mode === 'multiplayer' ? '联机对战' : '遭遇战';
+
+        $('renderBackendVal').textContent = (state.render_backend || 'wasm').toUpperCase();
+        $('fpsVal').textContent = String(state.fps || 60);
+        $('tickVal').textContent = String(state.tick || 0);
+        $('tickRateLabel').textContent = `${state.game_speed_hz || 30} Hz`;
+        $('creditsVal').textContent = String(state.credits || 0);
+        $('powerVal').textContent = `${state.power_output}/${state.power_drain}`;
+        const ratio = state.power_drain > 0 ? Math.min(100, Math.round((state.power_output / state.power_drain) * 100)) : 100;
+        const pFill = $('powerFill');
+        pFill.style.width = `${ratio}%`;
+        pFill.classList.toggle('low', Boolean(state.low_power));
+
+        $('unitCountVal').textContent = `${state.unit_count}/${state.enemy_count}`;
+        $('triggerVal').textContent = String(state.active_triggers || 0);
+        $('hashVal').textContent = (state.world_hash || '').slice(0, 12);
+        $('missionTitle').textContent = state.mission_name || '';
+        $('missionSub').textContent = state.mission_subtitle || '';
+        $('audioModeBadge').textContent = `Audio: ${state.audio_mode || 'idle'}`;
+        $('luaGenBadge').textContent = `Gen #${state.hot_reload_gen || 0}`;
+        $('packCountBadge').textContent = `${(state.mounted_packs || []).length} 包`;
+
+        $('btnToggleShroud').classList.toggle('active', Boolean(state.shroud_revealed));
+        $('btnInstantBuild').classList.toggle('active', Boolean(state.instant_build));
+        $('btnDebugOverlay').classList.toggle('active', Boolean(state.debug_overlay));
+        $('btnPause').classList.toggle('active', Boolean(state.paused));
+        $('btnMute').classList.toggle('active', Boolean(state.muted));
+        $('radarStatus').textContent = state.radar_online ? '雷达在线 · 点击跳转视角' : '低电/无雷达离线';
+
+        const subEl = $('subtitleBanner');
+        if (state.active_subtitle && state.active_subtitle.text) {
+          subEl.textContent = state.active_subtitle.text;
+          subEl.classList.add('visible');
+        } else {
+          subEl.classList.remove('visible');
+        }
+
+        const feed = (state.eva_log || []).slice(-4);
+        $('evaFeed').innerHTML = feed.map((line) => `<div class="eva-line">${escapeHtml(line)}</div>`).join('');
+
+        renderSidebar(state);
+      }
+
+      function renderCodex() {
+        const listEl = $('codexList');
+        if (!latestCodex) {
+          listEl.innerHTML = '<div class="hint">正在载入阵营科技树图鉴...</div>';
+          return;
+        }
+        const q = ($('codexSearch').value || '').trim().toLowerCase();
+        const entries = Array.isArray(latestCodex.entries) ? latestCodex.entries : [];
+        const kindLabel = {
+          building: '建筑',
+          infantry: '步兵',
+          vehicle: '战车',
+          aircraft: '空军',
+          superweapon: '超级武器',
+        };
+
+        const cards = [];
+        for (const e of entries) {
+          const cat = String(e.kind || '').toLowerCase();
+          const isMod = Boolean(e.is_mod_injected);
+          if (codexFilter === 'mod' && !isMod) continue;
+          if (codexFilter !== 'all' && codexFilter !== 'mod' && cat !== codexFilter) continue;
+
+          const swTypeStr = typeof e.super_weapon_type === 'string'
+            ? e.super_weapon_type
+            : e.super_weapon_type && typeof e.super_weapon_type === 'object'
+              ? Object.keys(e.super_weapon_type).join(',')
+              : '';
+          const hay = `${e.id} ${e.display_name} ${e.primary_weapon || ''} ${swTypeStr} ${(e.owners || []).join(' ')} ${(e.prerequisites || []).join(' ')} ${e.armor || ''}`.toLowerCase();
+          if (q && !hay.includes(q)) continue;
+
+          if (cat === 'superweapon') {
+            cards.push(`
+              <div class="codex-item ${isMod ? 'mod' : ''}">
+                <div class="ci-head">
+                  <span class="ci-name">⚡ ${escapeHtml(e.display_name || e.id)}</span>
+                  <span class="badge warn">${isMod ? 'LUA SW' : '超级武器'}</span>
+                </div>
+                <div class="ci-id">${escapeHtml(e.id)}${swTypeStr ? ` · 类型 ${escapeHtml(swTypeStr)}` : ''}${e.prerequisites && e.prerequisites.length ? ` · 前置 ${escapeHtml(e.prerequisites.join(','))}` : ''}</div>
+              </div>
+            `);
+          } else {
+            cards.push(`
+              <div class="codex-item ${isMod ? 'mod' : ''}">
+                <div class="ci-head">
+                  <span class="ci-name">${escapeHtml(e.display_name || e.id)}</span>
+                  <span class="badge ${isMod ? 'ok' : ''}">${isMod ? 'LUA MOD' : (kindLabel[cat] || escapeHtml(cat || 'unit'))}</span>
+                </div>
+                <div class="ci-id">${escapeHtml(e.id)} · 护甲 ${escapeHtml(e.armor || 'none')} · 武器 ${escapeHtml(e.primary_weapon || '无')}</div>
+                <div class="codex-stats">
+                  <span>$${e.cost}</span>
+                  <span>HP ${e.strength}</span>
+                  <span>SPD ${e.speed}</span>
+                </div>
+              </div>
+            `);
+          }
+        }
+
+        $('codexCountBadge').textContent = `${cards.length} 项`;
+        listEl.innerHTML = cards.join('') || '<div class="hint" style="padding:10px">无匹配科技树条目</div>';
+      }
+
+      function bindUiEvents() {
+        // Edition hot switcher
+        document.querySelectorAll('.edition-btn').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            const slug = btn.dataset.edition;
+            const res = await window.Module.mountEdition(slug);
+            $('switchTiming').textContent = `?edition=${res.edition} · ${res.elapsedMs}ms`;
+          });
+        });
+
+        // Skirmish & Campaign
+        $('btnStartSkirmish').addEventListener('click', () => {
+          const facIdx = Number($('factionSelect').value || 0);
+          window.RaEngine.startSkirmish(facIdx, 0);
+        });
+        $('btnStartCampaign').addEventListener('click', () => {
+          const misIdx = Number($('missionSelect').value || 0);
+          window.RaEngine.startCampaign(misIdx);
+        });
+        $('btnSelectAll').addEventListener('click', () => window.RaEngine.uiCommand(4, 12, 0));
+        $('btnAttackEnemy').addEventListener('click', () => window.RaEngine.uiCommand(4, 13, 0));
+        $('btnHomeBase').addEventListener('click', () => window.RaEngine.uiCommand(4, 14, 0));
+        $('btnDeploy').addEventListener('click', () => window.RaEngine.uiCommand(4, 10, 0));
+
+        // Practice & Debug
+        $('btnToggleShroud').addEventListener('click', () => window.RaEngine.uiCommand(4, 0, 0));
+        $('btnAddCredits').addEventListener('click', () => window.RaEngine.uiCommand(4, 1, 0));
+        $('btnInstantBuild').addEventListener('click', () => window.RaEngine.uiCommand(4, 2, 0));
+        $('btnDebugOverlay').addEventListener('click', () => window.RaEngine.uiCommand(4, 3, 0));
+        $('btnPause').addEventListener('click', () => window.RaEngine.uiCommand(4, 4, 0));
+        $('btnStepTick').addEventListener('click', () => window.RaEngine.uiCommand(4, 5, 0));
+        document.querySelectorAll('[data-speed]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const hz = Number(btn.dataset.speed);
+            window.RaEngine.uiCommand(4, 9, hz);
+            document.querySelectorAll('[data-speed]').forEach((b) => b.classList.toggle('active', b === btn));
+          });
+        });
+
+        // Sidebar queues, cameos & superweapons
+        $('queueTabs').addEventListener('click', (ev) => {
+          const tab = ev.target.closest('.queue-tab');
+          if (!tab) return;
+          activeQueueIdx = Number(tab.dataset.q);
+          if (latestState) renderSidebar(latestState);
+        });
+        $('cameoGrid').addEventListener('click', (ev) => {
+          const btn = ev.target.closest('.cameo-btn');
+          if (!btn) return;
+          window.RaEngine.uiCommand(0, Number(btn.dataset.q), Number(btn.dataset.idx));
+        });
+        $('btnPlaceReady').addEventListener('click', () => window.RaEngine.uiCommand(1, activeQueueIdx, 0));
+        $('btnHoldQueue').addEventListener('click', () => window.RaEngine.uiCommand(2, activeQueueIdx, 0));
+        $('btnCancelQueue').addEventListener('click', () => window.RaEngine.uiCommand(2, activeQueueIdx, 1));
+        $('swList').addEventListener('click', (ev) => {
+          const btn = ev.target.closest('.sw-btn');
+          if (!btn) return;
+          window.RaEngine.uiCommand(3, Number(btn.dataset.sw), 0);
+        });
+
+        // Lua 5.4 Hot-Reload Workbench
+        const tplSel = $('luaTemplateSelect');
+        const editor = $('luaEditor');
+        editor.value = LUA_TEMPLATES[tplSel.value] || '';
+        tplSel.addEventListener('change', () => {
+          editor.value = LUA_TEMPLATES[tplSel.value] || '';
+        });
+        $('btnEvalLua').addEventListener('click', () => {
+          const name = tplSel.value || 'custom_mod.lua';
+          const res = window.Module.evalLuaMod(name, editor.value);
+          if (res.ok) {
+            $('luaStatusMsg').textContent = `✓ 热重载成功（${res.elapsedMs} ms）· 图鉴与建造列已实时更新`;
+          } else {
+            $('luaStatusMsg').textContent = `✗ 已安全回滚（${res.elapsedMs} ms）：${res.error}`;
+          }
+        });
+        $('btnSpawnLuaUnit').addEventListener('click', () => {
+          const ok = window.RaEngine.uiCommand(4, 6, 0);
+          $('luaStatusMsg').textContent = ok
+            ? '✓ 已在基地前线召唤 Lua 自定义单位！'
+            : '请先点击“热重载生效”注册自定义单位';
+        });
+
+        // Remote CAS Mod Pack Mount
+        $('btnMountPack').addEventListener('click', async () => {
+          const url = ($('remotePackUrl').value || '').trim();
+          if (!url) {
+            $('packStatusMsg').textContent = '请输入远程 pack.json 清单 URL';
+            return;
+          }
+          $('packStatusMsg').textContent = '正在执行四层安全校验并挂载...';
+          try {
+            const res = await window.Module.mountRemotePack(url);
+            $('packStatusMsg').textContent = res.ok
+              ? `✓ 已挂载 ${res.packId}（${res.mountedAssets} 项资产，${res.elapsedMs} ms）`
+              : `✗ 挂载被拒绝：${res.error}`;
+          } catch (err) {
+            $('packStatusMsg').textContent = `✗ 获取失败：${err.message || err}`;
+          }
+        });
+
+        // Keybind presets & Audio controls
+        $('keybindSelect').addEventListener('change', (ev) => {
+          window.RaEngine.setKeybindPreset(ev.target.value);
+        });
+        $('volumeSlider').addEventListener('input', (ev) => {
+          window.RaEngine.setAudioVolume(ev.target.value);
+        });
+        $('btnMute').addEventListener('click', () => window.RaEngine.toggleMute());
+        $('btnTestEva').addEventListener('click', () => window.RaEngine.uiCommand(4, 16, 0));
+        $('btnRefreshSinks').addEventListener('click', async () => {
+          const list = await window.RaEngine.listAudioOutputs();
+          const sel = $('audioSinkSelect');
+          sel.innerHTML =
+            '<option value="">默认音频输出设备</option>' +
+            list.map((d) => `<option value="${escapeHtml(d.deviceId)}">${escapeHtml(d.label || d.deviceId)}</option>`).join('');
+        });
+        $('audioSinkSelect').addEventListener('change', (ev) => {
+          if (ev.target.value) {
+            window.RaEngine.setAudioSink(ev.target.value);
+          }
+        });
+        $('btnCloseCutscene').addEventListener('click', () => window.RaEngine.closeCutscene());
+
+        // Codex live search + ⌘K / Ctrl+K
+        $('codexSearch').addEventListener('input', renderCodex);
+        $('codexFilters').addEventListener('click', (ev) => {
+          const pill = ev.target.closest('.pill');
+          if (!pill) return;
+          codexFilter = pill.dataset.cat || 'all';
+          document.querySelectorAll('.pill').forEach((p) => p.classList.toggle('active', p === pill));
+          renderCodex();
+        });
+        window.addEventListener('keydown', (ev) => {
+          if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'k') {
+            ev.preventDefault();
+            $('codexSearch').focus();
+            $('codexSearch').select();
+          }
+        });
+
+        // Online multiplayer room controls
+        $('btnCreateRoom').addEventListener('click', () => {
+          window.RaOnline.createRoom($('playerNameInput').value, $('relayUrlInput').value);
+        });
+        $('btnJoinRoom').addEventListener('click', () => {
+          window.RaOnline.joinRoom($('roomCodeInput').value, $('playerNameInput').value, $('relayUrlInput').value);
+        });
+        $('btnResumeRoom').addEventListener('click', () => {
+          window.RaOnline.resumeSavedRoom($('relayUrlInput').value);
+        });
+        $('btnExportReplay').addEventListener('click', () => {
+          window.RaOnline.requestReplayExport();
+        });
+        window.RaOnline.subscribe((snap) => {
+          const badge = $('onlineRttBadge');
+          if (!snap.connected) {
+            badge.textContent = '离线';
+            badge.className = 'badge';
+          } else {
+            badge.textContent = `${snap.transport.toUpperCase()} · ${snap.rttMs}ms`;
+            badge.className = snap.rttMs > 60 ? 'badge warn' : 'badge ok';
+          }
+          $('onlineStatusMsg').textContent = snap.lastError
+            ? `✗ ${snap.lastError}`
+            : `${snap.statusText}${snap.connected ? ` · ${snap.syncLabel}` : ''}`;
+          if (snap.seat && snap.seat.code) {
+            $('roomCodeInput').value = snap.seat.code;
+          }
+        });
+      }
+
+      async function main() {
+        bindUiEvents();
+        window.RaEngine.on('state', renderState);
+        window.RaEngine.on('codex', (codex) => {
+          latestCodex = codex;
+          renderCodex();
+        });
+
+        try {
+          const bootInfo = await window.RaEngine.boot({
+            wasmUrl: 'ra_web.wasm',
+            canvas: $('battleCanvas'),
+            radarCanvas: $('radarCanvas'),
+            videoEl: $('cutsceneVideo'),
+            cutsceneContainer: $('cutsceneOverlay'),
+            width: 960,
+            height: 540,
+          });
+          $('switchTiming').textContent = `?edition=${bootInfo.edition} · ${(bootInfo.wasmBytes / 1024).toFixed(0)} KiB`;
+        } catch (err) {
+          $('missionTitle').textContent = 'Wasm 引擎启动失败';
+          $('missionSub').textContent = String(err && err.message ? err.message : err);
+        }
+      }
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', main);
+      } else {
+        main();
+      }
+    })();
+  </script>
+</body>
+</html>
